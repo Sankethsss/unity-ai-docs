@@ -1,18 +1,27 @@
 #!/usr/bin/env bash
-# Agentic Documentation hooks for Claude Code (Unity projects).
+# Agentic Documentation hooks for AI coding agents in Unity projects.
 #
-# Hook commands (wired up in .claude/settings.json):
+# Claude Code hooks (.claude/settings.json):
 #   session    SessionStart      archive old log entries, print a docs summary + stale-map warnings
 #   start      UserPromptSubmit  snapshot the project for this turn
 #   track      PostToolUse       record each file the agent edits (and whether it used Bash)
 #   check      Stop              block until the changes are logged well and the map isn't stale
+# Same steps for other agents' hooks (input/output in each tool's format):
+#   cursor-prompt | cursor-edit | cursor-shell | cursor-stop      (.cursor/hooks.json, experimental)
+#   gemini-session | gemini-start | gemini-tool | gemini-stop    (.gemini/settings.json)
+# For agents without hooks (Codex, Copilot, Windsurf, Aider, ...), AGENTS.md tells them to run:
+#   brief        the session summary (what the SessionStart hook would show)
+#   verify       check uncommitted changes against the changelog/map rules; exit 1 if something's missing
+# Git hooks (any person or tool):
+#   pre-commit   block commits that delete/move files the map lists, or that break the map
+#   commit-msg   block AI-made commits (AI-Agent: trailer or agent co-author) that change project files without
+#                a changelog entry. .ai/config REQUIRE_LOG_FOR=ai|all|off (default ai)
 # Manual commands (run from the project root):
 #   lint         list paths and code names in the map that no longer exist (exit 1 if any)
 #   unity-facts  regenerate .ai/generated/unity-facts.md (also done at session start when assets change)
 #   stale        list map sections whose listed files changed since the section was last updated
 #   coverage     list project scripts, prefabs and scenes the map doesn't mention
-#   git-hooks    install the git pre-commit check for this clone (the installer does this too)
-#   pre-commit   (run by git) block commits that delete/move files the map lists, or that break the map
+#   git-hooks    install the git pre-commit and commit-msg checks for this clone (the installer does this too)
 #   archive    move changelog entries beyond the newest KEEP_ENTRIES into .ai/changelog/YYYY-MM.md
 #   split-map  move each feature in PROJECT_MAP.md into .ai/features/<name>.md (map becomes an index)
 #
@@ -25,7 +34,16 @@ RECENT_ENTRIES=5                               # changelog titles shown to the a
 MAX_BLOCKS=2                                   # reminders before letting the agent stop anyway
 
 MODE="${1:-}"
-ROOT="${CLAUDE_PROJECT_DIR:-$(pwd)}"; ROOT="${ROOT%/}"
+INPUT=""
+case "$MODE" in session|start|track|check|cursor-*|gemini-*) INPUT="$(cat)" ;; esac
+# Project root: Claude Code and Gemini CLI set an env var; Cursor passes workspace_roots; otherwise the cwd.
+ROOT="${CLAUDE_PROJECT_DIR:-${GEMINI_PROJECT_DIR:-}}"
+if [ -z "$ROOT" ]; then
+  ROOT="$(printf '%s' "$INPUT" | grep -o '"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"' | head -n1 \
+          | sed 's/.*"\([^"]*\)"$/\1/; s#\\\\#/#g')"
+  ROOT="${ROOT:-$(pwd)}"; case "$ROOT" in */.cursor) ROOT="${ROOT%/.cursor}" ;; esac
+fi
+ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
 CHANGELOG="$AI/AI_CHANGELOG.md"
@@ -43,10 +61,16 @@ TAB="$(printf '\t')"
 
 # Fail safe: hooks must never break or block a session by accident. They exit 0 on anything unexpected
 # (settings.json also adds "|| true" and a timeout). Only "check" ever blocks, by printing its JSON.
-INPUT=""
-case "$MODE" in session|start|track|check)
-  INPUT="$(cat)"
-  [ -d "$AI" ] || exit 0          # docs removed or never installed: stay silent
+# Which agent's format the hook speaks, and which step it is
+case "$MODE" in
+  cursor-prompt) FMT=cursor ACTION=start ;;  cursor-edit|cursor-shell) FMT=cursor ACTION=track ;;
+  cursor-stop)   FMT=cursor ACTION=check ;;
+  gemini-session) FMT=gemini ACTION=session ;; gemini-start) FMT=gemini ACTION=start ;;
+  gemini-tool)   FMT=gemini ACTION=track ;;  gemini-stop) FMT=gemini ACTION=check ;;
+  *) FMT=claude ACTION="$MODE" ;;
+esac
+case "$ACTION" in session|start|track|check)
+  if [ ! -d "$AI" ]; then [ "$FMT" = gemini ] && echo '{}'; exit 0; fi   # docs removed or never installed
   trap 'exit 0' TERM INT HUP ;;
 esac
 
@@ -254,16 +278,16 @@ entry_commit() {  # short hash of the commit that added a changelog heading line
   git -C "$ROOT" log --format=%h --reverse -S"$1" -- .ai/AI_CHANGELOG.md 2>/dev/null | head -n1
 }
 
-install_git_hooks() {  # add our pre-commit check to this clone's hooks, keeping any existing hook
-  is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
-  local dir hook line pre
+install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line, keeping any existing hook
+  local name="$1" dir hook line pre arg=""
   dir="$(git -C "$ROOT" rev-parse --git-path hooks)"; case "$dir" in /*) ;; *) dir="$ROOT/$dir" ;; esac
-  mkdir -p "$dir"; hook="$dir/pre-commit"; pre="$(git_prefix)"
+  mkdir -p "$dir"; hook="$dir/$name"; pre="$(git_prefix)"
+  [ "$name" = commit-msg ] && arg=' "$1"'
   # Runs from the repo root; the project may be a subfolder. If the kit is removed, the line does nothing.
-  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.claude/hooks/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.claude/hooks/ai-log.sh" pre-commit || exit 1; fi  # ai-docs'
-  if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line (e.g. one without the folder)
+  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.claude/hooks/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.claude/hooks/ai-log.sh" '"$name$arg"' || exit 1; fi  # ai-docs'
+  if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line
     awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
-    echo "git pre-commit check is installed."; return 0
+    echo "git $name check is installed."; return 0
   fi
   if [ ! -f "$hook" ]; then
     printf '#!/usr/bin/env bash\n%s\n' "$line" > "$hook"; chmod +x "$hook"
@@ -271,11 +295,16 @@ install_git_hooks() {  # add our pre-commit check to this clone's hooks, keeping
     # shell hook: run our check first, right after the shebang, so an "exit 0" later can't skip it
     awk -v l="$line" 'NR == 1 { print; print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
   else
-    echo "An existing pre-commit hook ($hook) isn't a shell script, so it was left alone."
+    echo "An existing $name hook ($hook) isn't a shell script, so it was left alone."
     echo "  To add the check, run this from it:  $(printf '%s' "$line" | sed 's/  # ai-docs$//')"
     return 0
   fi
-  echo "Installed the git pre-commit check ($hook)."
+  echo "Installed the git $name check ($hook)."
+}
+
+install_git_hooks() {
+  is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
+  install_git_hook pre-commit; install_git_hook commit-msg
 }
 
 pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with AI_DOCS_SKIP=1 git commit ...
@@ -341,6 +370,187 @@ is_generated() {
   return 1
 }
 
+config() {  # value of KEY=value in .ai/config, or $2 as the default
+  local v; v="$(grep -E "^$1=" "$AI/config" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '"'"'"' \r')"
+  printf '%s' "${v:-$2}"
+}
+
+evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking), NOTE (advice only)
+  local f base e when list missing=() stale=() unmapped=() eol=()
+  PROBLEMS=""; NOTE=""
+  for f in "${FILES[@]+"${FILES[@]}"}"; do
+    base="$(basename "$f")"
+    [ -n "$NEWTEXT" ] && ! printf '%s' "$NEWTEXT" | grep -qF -- "$base" && missing+=("$f")
+    if [ -e "$ROOT/$f" ]; then
+      in_map "$f" || unmapped+=("$f")
+      e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
+    else
+      in_map "$f" && stale+=("$f")
+    fi
+  done
+  if [ ${#FILES[@]} -eq 0 ]; then
+    :
+  elif [ -z "$NEWTEXT" ] && [ ${#FILES[@]} -le 2 ]; then
+    when="$(date '+%Y-%m-%d %H:%M')"
+    list=""; for f in "${FILES[@]}"; do list="$list
+- \`$f\` - <what changed and why>"; done
+    PROBLEMS="$PROBLEMS
+You changed project files but did not log them. It's a small change, so a short entry is enough. Add this to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace the <...> placeholders (also update the map if this changes how a feature works or where its files are):
+
+## $when - <short task title>$list
+"
+  elif [ -z "$NEWTEXT" ]; then
+    when="$(date '+%Y-%m-%d %H:%M')"
+    list=""; for f in "${FILES[@]:0:40}"; do list="$list
+  - \`$f\` - <what changed>"; done
+    [ ${#FILES[@]} -gt 40 ] && list="$list
+  - ...and $(( ${#FILES[@]} - 40 )) more"
+    PROBLEMS="$PROBLEMS
+You changed project files but did not log them. Add this entry to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace every <...> placeholder:
+
+## $when - <short task title>
+- **Agent:** $AGENT_NAME
+- **Requested by:** <person or ticket>
+- **Feature(s):** <feature names from PROJECT_MAP.md>
+- **Changes:**$list
+- **Why:** <why>
+- **Map updated:** <yes: which feature / no: why not needed>
+- **Follow-ups / risks:** <risks or \"none\">
+"
+  else
+    if [ ${#missing[@]} -gt 0 ]; then
+      PROBLEMS="$PROBLEMS
+Your changelog entry does not mention these changed files. Add each one to its Changes list:"
+      for f in "${missing[@]}"; do PROBLEMS="$PROBLEMS
+  - $f"; done
+    fi
+    if printf '%s' "$NEWTEXT" | grep -qE '<(short task title|person or ticket|feature names|what changed|why>|yes: which|risks or)'; then
+      PROBLEMS="$PROBLEMS
+Your changelog entry still contains template placeholders like <what changed>. Replace them with real text."
+    fi
+  fi
+  if [ ${#GEN[@]} -gt 0 ]; then
+    PROBLEMS="$PROBLEMS
+You edited files that Unity generates; they are overwritten on the next refresh, so the change won't last. Revert them (for example with git checkout) and make the change in the real source instead:"
+    for f in "${GEN[@]}"; do PROBLEMS="$PROBLEMS
+  - $f"; done
+  fi
+  if [ ${#eol[@]} -gt 0 ]; then
+    PROBLEMS="$PROBLEMS
+These files had all their line endings converted, so every line shows as changed in the diff. Restore the original line endings and keep only your real edits:"
+    for f in "${eol[@]}"; do PROBLEMS="$PROBLEMS
+  - $f"; done
+  fi
+  if [ ${#stale[@]} -gt 0 ]; then
+    PROBLEMS="$PROBLEMS
+These files were deleted or moved but .ai/PROJECT_MAP.md (or .ai/features/) still lists them. Update the map:"
+    for f in "${stale[@]}"; do PROBLEMS="$PROBLEMS
+  - $f"; done
+  fi
+  if [ ${#unmapped[@]} -gt 0 ]; then
+    NOTE="
+Not in the map yet (add them to the right feature if they belong to one):"
+    for f in "${unmapped[@]:0:15}"; do NOTE="$NOTE
+  - $f"; done
+  fi
+  PROBLEMS="${PROBLEMS#?}"
+}
+
+collect_porcelain() {  # stdout: project-relative paths that git status lists for the given pathspecs (renames: both)
+  # shellcheck disable=SC2086
+  git -C "$ROOT" status --porcelain=v1 -z --untracked-files=all -- "$@" 2>/dev/null |
+  while IFS= read -r -d '' e; do
+    printf '%s\n' "${e:3}"
+    case "${e:0:2}" in R*|C*) IFS= read -r -d '' old; printf '%s\n' "$old" ;; esac
+  done | from_repo_root | sort -u
+}
+
+verify() {  # for agents without hooks: check this working tree's uncommitted changes. exit 1 if something's missing
+  is_git || { echo "verify needs git (it compares with the last commit). Nothing checked."; return 0; }
+  STATE="$AI/.state/verify"; rm -rf "$STATE"; mkdir -p "$STATE"
+  git -C "$ROOT" show "HEAD:./.ai/AI_CHANGELOG.md" > "$STATE/changelog.base" 2>/dev/null || : > "$STATE/changelog.base"
+  FILES=(); GEN=()
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do in_watch "$f" && FILES+=("$f"); done < <(collect_porcelain $WATCH_DIRS)
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do GEN+=("$f"); done < <(collect_porcelain $GENERATED_GLOBS)
+  NEWTEXT=""; [ -f "$CHANGELOG" ] && NEWTEXT="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
+  AGENT_NAME="<your tool and model>"
+  evaluate
+  rm -rf "$STATE"
+  if [ -z "$PROBLEMS" ]; then
+    echo "OK: ${#FILES[@]} changed project file(s), all logged; nothing for the map to fix.${NOTE}"; return 0
+  fi
+  printf '%s\n%s\n' "$PROBLEMS" "$NOTE"
+  return 1
+}
+
+is_ai_commit() {  # $1 = commit message file
+  grep -qiE '^(AI-Agent:|Co-authored-by:.*(claude|anthropic|copilot|cursor|codex|openai|gemini|google-labs|devin|aider|windsurf|codeium|cline|jules|amp|junie))' "$1" 2>/dev/null && return 0
+  printf '%s' "$(git var GIT_AUTHOR_IDENT 2>/dev/null)" | grep -qiE '\((aider)\)|^(Claude|Copilot|Cursor|Codex|Gemini|Devin)'
+}
+
+commit_msg() {  # git commit-msg: AI-made commits that change project files need a changelog entry in the same commit
+  [ -n "${AI_DOCS_SKIP:-}" ] && return 0
+  is_git || return 0
+  local policy; policy="$(config REQUIRE_LOG_FOR ai)"
+  case "$policy" in off) return 0 ;; all) ;; *) is_ai_commit "$1" || return 0 ;; esac
+  STATE="$AI/.state/commit"; rm -rf "$STATE"; mkdir -p "$STATE"
+  FILES=(); GEN=()
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do in_watch "$f" && FILES+=("$f"); done < <(git -C "$ROOT" diff --cached --name-only --relative --no-renames -- $WATCH_DIRS 2>/dev/null)
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do GEN+=("$f"); done < <(git -C "$ROOT" diff --cached --name-only --relative -- $GENERATED_GLOBS 2>/dev/null)
+  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && { rm -rf "$STATE"; return 0; }
+  git -C "$ROOT" show "HEAD:./.ai/AI_CHANGELOG.md" > "$STATE/changelog.base" 2>/dev/null || : > "$STATE/changelog.base"
+  git -C "$ROOT" show ":./.ai/AI_CHANGELOG.md" > "$STATE/changelog.staged" 2>/dev/null || : > "$STATE/changelog.staged"
+  NEWTEXT="$(diff "$STATE/changelog.base" "$STATE/changelog.staged" | sed -n 's/^> //p')"
+  AGENT_NAME="$(grep -iE '^AI-Agent:' "$1" | head -n1 | sed 's/^[^:]*:[[:space:]]*//')"; AGENT_NAME="${AGENT_NAME:-<your tool and model>}"
+  evaluate
+  rm -rf "$STATE"
+  [ -z "$PROBLEMS" ] && return 0
+  printf 'This AI-made commit changes project files, but the agent docs are not up to date (stage .ai/ too):\n\n%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$PROBLEMS" >&2
+  return 1
+}
+
+session_text() {  # the summary shown at session start (and by "brief")
+  local facts_msg feats cov recent stale outdated
+  facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .claude/hooks/ai-log.sh unity-facts)"
+  facts_msg="$(printf '%s' "$facts_msg" | grep -v '^Wrote ')"
+  echo "## Project docs (.ai/)"
+  echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
+  echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."
+  [ -n "$facts_msg" ] && echo "$facts_msg"
+  if [ -f "$MAP" ]; then
+    feats="$( { grep -E '^## ' "$MAP" | sed 's/^## //' | grep -vE '^(Project overview|Features)$'
+                grep -oE '^- \[[^]]+\]\(features/' "$MAP" | sed 's/^- \[//; s/\](features\/$//'; } | awk 'NR>1{printf " | "} {printf "%s", $0}')"
+    [ -n "$feats" ] && echo "Mapped features: $feats"
+    cov="$(coverage_summary)"
+    [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. If your task touches an unmapped file, add it to the right feature."
+  fi
+  if [ -f "$CHANGELOG" ]; then
+    recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
+      index($0, marker) { on = 1; next }
+      on && /^## / { if (++n > max) exit; print }' "$CHANGELOG" | while IFS= read -r h; do
+        c="$(entry_commit "$h")"; printf -- '- %s%s\n' "${h#\#\# }" "${c:+ ($c)}"; done)"
+    if [ -n "$recent" ]; then echo; echo "Recent changes (newest first; details in .ai/AI_CHANGELOG.md):"; printf '%s\n' "$recent"; fi
+  fi
+  stale="$(lint_paths)"
+  if [ -n "$stale" ]; then
+    echo; echo "Warning: the map mentions paths that no longer exist. Fix them when you work in that area:"
+    printf '%s\n' "$stale" | head -n 15 | sed 's/^/  - /'
+  fi
+  outdated="$(stale_units)"
+  if [ -n "$outdated" ]; then
+    echo; echo "Possibly out of date (files these sections list changed after the section was last updated; verify before relying on them):"
+    printf '%s\n' "$outdated" | awk -F '\t' '{ printf "  - %s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
+  fi
+}
+
+emit_quiet() {  # a hook with nothing to say, in the agent's format
+  case "$FMT" in gemini) echo '{}' ;; cursor) [ "$MODE" = cursor-prompt ] && echo '{"continue":true}' || echo '{}' ;; esac
+}
+
 split_map() {
   [ -f "$MAP" ] || { echo "No $MAP"; exit 1; }
   grep -q '^## Features' "$MAP" || { echo "PROJECT_MAP.md needs a '## Features' heading above the feature blocks."; exit 1; }
@@ -395,57 +605,32 @@ split_map() {
 
 # ---------------------------------------------------------------- state
 
-SID="$(json_field session_id)"; SID="${SID:-default}"
+SID="$(json_field session_id)"; [ -n "$SID" ] || SID="$(json_field conversation_id)"; SID="${SID:-default}"
 STATE="$AI/.state/$SID"
 
-case "$MODE" in
+case "$ACTION" in
 
-# SessionStart: whatever we print is added to the agent's context.
+# Session start: the summary is added to the agent's context.
 session)
   mkdir -p "$STATE"
   model="$(json_field model)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
+  printf '%s' "$FMT" > "$STATE/agent"
   find "$AI/.state" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
   archive >/dev/null
-
-  facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .claude/hooks/ai-log.sh unity-facts)"
-  facts_msg="$(printf '%s' "$facts_msg" | grep -v '^Wrote ')"
-
-  echo "## Project docs (.ai/)"
-  echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
-  echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."
-  [ -n "$facts_msg" ] && echo "$facts_msg"
-  if [ -f "$MAP" ]; then
-    feats="$( { grep -E '^## ' "$MAP" | sed 's/^## //' | grep -vE '^(Project overview|Features)$'
-                grep -oE '^- \[[^]]+\]\(features/' "$MAP" | sed 's/^- \[//; s/\](features\/$//'; } | awk 'NR>1{printf " | "} {printf "%s", $0}')"
-    [ -n "$feats" ] && echo "Mapped features: $feats"
-    cov="$(coverage_summary)"
-    [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. If your task touches an unmapped file, add it to the right feature."
-  fi
-  if [ -f "$CHANGELOG" ]; then
-    recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
-      index($0, marker) { on = 1; next }
-      on && /^## / { if (++n > max) exit; print }' "$CHANGELOG" | while IFS= read -r h; do
-        c="$(entry_commit "$h")"; printf -- '- %s%s\n' "${h#\#\# }" "${c:+ ($c)}"; done)"
-    if [ -n "$recent" ]; then echo; echo "Recent changes (newest first; details in .ai/AI_CHANGELOG.md):"; printf '%s\n' "$recent"; fi
-  fi
-  stale="$(lint_paths)"
-  if [ -n "$stale" ]; then
-    echo; echo "Warning: the map mentions paths that no longer exist. Fix them when you work in that area:"
-    printf '%s\n' "$stale" | head -n 15 | sed 's/^/  - /'
-  fi
-  outdated="$(stale_units)"
-  if [ -n "$outdated" ]; then
-    echo; echo "Possibly out of date (files these sections list changed after the section was last updated; verify before relying on them):"
-    printf '%s\n' "$outdated" | awk -F '\t' '{ printf "  - %s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
+  text="$(session_text)"
+  if [ "$FMT" = gemini ]; then
+    printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$(json_escape "$text")"
+  else
+    printf '%s\n' "$text"
   fi
   exit 0
   ;;
 
-# UserPromptSubmit: snapshot. Print nothing (stdout would be added to context).
+# Prompt submitted: snapshot the project for this turn.
 start)
   mkdir -p "$STATE"
   rm -f "$STATE/touched" "$STATE/bash_used" "$STATE/blocks" "$STATE/generated"
-  touch "$STATE/start"
+  touch "$STATE/start"; printf '%s' "$FMT" > "$STATE/agent"
   if [ -f "$CHANGELOG" ]; then cp "$CHANGELOG" "$STATE/changelog.base"; else : > "$STATE/changelog.base"; fi
   if is_git; then
     git -C "$ROOT" rev-parse HEAD > "$STATE/head" 2>/dev/null || : > "$STATE/head"
@@ -457,30 +642,32 @@ start)
     # shellcheck disable=SC2086
     git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null > "$STATE/gen.base"
   fi
-  exit 0
+  emit_quiet; exit 0
   ;;
 
-# PostToolUse (Edit|Write|MultiEdit|NotebookEdit|Bash)
+# A tool ran: record edited files, or that a shell command ran.
 track)
-  [ -f "$STATE/start" ] || exit 0
+  [ -f "$STATE/start" ] || { emit_quiet; exit 0; }
   tool="$(json_field tool_name)"
-  if [ "$tool" = "Bash" ]; then touch "$STATE/bash_used"; exit 0; fi
+  case "$MODE:$tool" in
+    cursor-shell:*|*:Bash|*:run_shell_command) touch "$STATE/bash_used"; emit_quiet; exit 0 ;;
+  esac
   p="$(json_field file_path)"; [ -n "$p" ] || p="$(json_field notebook_path)"
-  [ -n "$p" ] || exit 0
+  [ -n "$p" ] || { emit_quiet; exit 0; }
   rel="$(to_rel "$p")"
   in_watch "$rel" && printf '%s\n' "$rel" >> "$STATE/touched"
   is_generated "$rel" && printf '%s\n' "$rel" >> "$STATE/generated"
-  exit 0
+  emit_quiet; exit 0
   ;;
 
-# Stop: print {"decision":"block","reason":...} to keep the agent working.
+# The agent wants to stop: ask it to keep working until the docs are right (at most MAX_BLOCKS times).
 check)
-  [ -f "$STATE/start" ] || exit 0
+  [ -f "$STATE/start" ] || { emit_quiet; exit 0; }
   changed="$STATE/changed"; : > "$changed"
   [ -f "$STATE/touched" ] && cat "$STATE/touched" >> "$changed"
 
-  # Files changed through Bash (scripts, git mv/rm, commits). Only looked at if the agent used Bash,
-  # so files the Unity Editor saves on its own don't count against an agent that only used Edit/Write.
+  # Files changed through a shell (scripts, git mv/rm, commits). Only looked at if the agent used one,
+  # so files the Unity Editor saves on its own don't count against an agent that only used edit tools.
   if [ -f "$STATE/bash_used" ]; then
     if is_git && [ -f "$STATE/git.base" ]; then
       git_snapshot > "$STATE/git.now"
@@ -499,124 +686,52 @@ check)
     fi
   fi
 
-  commit="uncommitted"
-  if is_git && [ -f "$STATE/head" ]; then
-    h="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)"; b="$(cut -c1-${#h} "$STATE/head" 2>/dev/null)"
-    [ -n "$h" ] && [ "$h" != "$b" ] && commit="$h"
-  fi
-
-  files=()
-  while IFS= read -r f; do in_watch "$f" && files+=("$f"); done < <(sort -u "$changed")
-
-  # Files Unity regenerates (project files, Library/...): edited with Edit/Write, or changed via Bash.
-  gen=()
-  [ -f "$STATE/generated" ] && while IFS= read -r f; do gen+=("$f"); done < <(sort -u "$STATE/generated")
+  FILES=()
+  while IFS= read -r f; do in_watch "$f" && FILES+=("$f"); done < <(sort -u "$changed")
+  # Files Unity regenerates (project files, Library/...): edited with an edit tool, or changed via a shell.
+  GEN=()
+  [ -f "$STATE/generated" ] && while IFS= read -r f; do GEN+=("$f"); done < <(sort -u "$STATE/generated")
   if [ -f "$STATE/bash_used" ] && is_git; then
     # shellcheck disable=SC2086
-    while IFS= read -r f; do gen+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
+    while IFS= read -r f; do GEN+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
       | grep -Fvxf "$STATE/gen.base" | cut -c4- | sed 's/.* -> //' | from_repo_root)
   fi
-  [ ${#files[@]} -eq 0 ] && [ ${#gen[@]} -eq 0 ] && { rm -f "$STATE/blocks"; exit 0; }
+  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && { rm -f "$STATE/blocks"; emit_quiet; exit 0; }
 
   # What did the agent add to the changelog this turn?
-  newtext=""
-  [ -f "$CHANGELOG" ] && newtext="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
+  NEWTEXT=""
+  [ -f "$CHANGELOG" ] && NEWTEXT="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
+  model="$(cat "$STATE/model" 2>/dev/null)"
+  case "$FMT" in cursor) AGENT_NAME="Cursor" ;; gemini) AGENT_NAME="Gemini CLI" ;; *) AGENT_NAME="Claude Code" ;; esac
+  AGENT_NAME="$AGENT_NAME${model:+ ($model)}"
+  evaluate
 
-  problems=""
-  missing=(); stale=(); unmapped=(); eol=()
-  for f in "${files[@]}"; do
-    base="$(basename "$f")"
-    [ -n "$newtext" ] && ! printf '%s' "$newtext" | grep -qF -- "$base" && missing+=("$f")
-    if [ -e "$ROOT/$f" ]; then
-      in_map "$f" || unmapped+=("$f")
-      e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
-    else
-      in_map "$f" && stale+=("$f")
-    fi
-  done
-
-  if [ ${#files[@]} -eq 0 ]; then
-    :
-  elif [ -z "$newtext" ] && [ ${#files[@]} -le 2 ]; then
-    when="$(date '+%Y-%m-%d %H:%M')"
-    list=""; for f in "${files[@]}"; do list="$list
-- \`$f\` - <what changed and why>"; done
-    problems="$problems
-You changed project files this turn but did not log them. It's a small change, so a short entry is enough. Add this to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace the <...> placeholders (also update the map if this changes how a feature works or where its files are):
-
-## $when - <short task title>$list
-"
-  elif [ -z "$newtext" ]; then
-    when="$(date '+%Y-%m-%d %H:%M')"
-    model="$(cat "$STATE/model" 2>/dev/null)"; agent="Claude Code${model:+ ($model)}"
-    list=""; for f in "${files[@]:0:40}"; do list="$list
-  - \`$f\` - <what changed>"; done
-    [ ${#files[@]} -gt 40 ] && list="$list
-  - ...and $(( ${#files[@]} - 40 )) more"
-    problems="$problems
-You changed project files this turn but did not log them. Add this entry to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace every <...> placeholder:
-
-## $when - <short task title>
-- **Agent:** $agent
-- **Requested by:** <person or ticket>
-- **Feature(s):** <feature names from PROJECT_MAP.md>
-- **Changes:**$list
-- **Why:** <why>
-- **Map updated:** <yes: which feature / no: why not needed>
-- **Follow-ups / risks:** <risks or \"none\">
-"
-  else
-    if [ ${#missing[@]} -gt 0 ]; then
-      problems="$problems
-Your changelog entry does not mention these changed files. Add each one to its Changes list:"
-      for f in "${missing[@]}"; do problems="$problems
-  - $f"; done
-    fi
-    if printf '%s' "$newtext" | grep -qE '<(short task title|person or ticket|feature names|what changed|why>|yes: which|risks or)'; then
-      problems="$problems
-Your changelog entry still contains template placeholders like <what changed>. Replace them with real text."
-    fi
-  fi
-
-  if [ ${#gen[@]} -gt 0 ]; then
-    problems="$problems
-You edited files that Unity generates; they are overwritten on the next refresh, so the change won't last. Revert them (for example with git checkout) and make the change in the real source instead:"
-    for f in "${gen[@]}"; do problems="$problems
-  - $f"; done
-  fi
-
-  if [ ${#eol[@]} -gt 0 ]; then
-    problems="$problems
-These files had all their line endings converted, so every line shows as changed in the diff. Restore the original line endings and keep only your real edits:"
-    for f in "${eol[@]}"; do problems="$problems
-  - $f"; done
-  fi
-
-  if [ ${#stale[@]} -gt 0 ]; then
-    problems="$problems
-These files were deleted or moved but .ai/PROJECT_MAP.md (or .ai/features/) still lists them. Update the map:"
-    for f in "${stale[@]}"; do problems="$problems
-  - $f"; done
-  fi
-
-  [ -z "$problems" ] && { rm -f "$STATE/blocks"; exit 0; }
-
+  [ -z "$PROBLEMS" ] && { rm -f "$STATE/blocks"; emit_quiet; exit 0; }
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
   if [ "$count" -ge "$MAX_BLOCKS" ]; then
     echo "ai-log: documentation still incomplete after $MAX_BLOCKS reminders; letting the agent stop." >&2
-    rm -f "$STATE/blocks"; exit 0
+    rm -f "$STATE/blocks"; emit_quiet; exit 0
   fi
   echo $((count + 1)) > "$STATE/blocks"
-
-  if [ ${#unmapped[@]} -gt 0 ]; then
-    problems="$problems
-Not in the map yet (add them to the right feature if they belong to one):"
-    for f in "${unmapped[@]:0:15}"; do problems="$problems
-  - $f"; done
-  fi
-
-  printf '{"decision":"block","reason":"%s"}\n' "$(json_escape "${problems#?}")"
+  msg="$(json_escape "$PROBLEMS$NOTE")"
+  case "$FMT" in
+    cursor) printf '{"followup_message":"%s"}\n' "$msg" ;;
+    gemini) printf '{"decision":"deny","reason":"%s"}\n' "$msg" ;;
+    *)      printf '{"decision":"block","reason":"%s"}\n' "$msg" ;;
+  esac
   exit 0
+  ;;
+
+brief)
+  session_text
+  ;;
+
+verify)
+  verify || exit 1
+  ;;
+
+commit-msg)
+  commit_msg "${2:-}" || exit 1
   ;;
 
 git-hooks)
@@ -670,7 +785,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh session|start|track|check|lint|unity-facts|stale|coverage|git-hooks|pre-commit|archive|split-map" >&2
+  echo "usage: ai-log.sh brief|verify|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

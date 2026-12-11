@@ -1,0 +1,11 @@
+# Agentic Documentation kit settings (kept on re-install)
+
+# Which commits must carry a changelog entry when they change project files:
+#   ai  = commits made by AI agents (AI-Agent: trailer or a known agent co-author), the default
+#   all = every commit, also by people
+#   off = no commit check
+REQUIRE_LOG_FOR=ai
+
+# Agents install.sh sets up; re-running install.sh without --agents keeps this list.
+# Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
+AGENTS=claude

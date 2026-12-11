@@ -1,4 +1,4 @@
-# Agentic Documentation Tool (Unity + Claude Code)
+# Agentic Documentation Tool (Unity + AI coding agents)
 
 Kit version: see `VERSION`. This is a prototype, so versions stay below 1.0.0.
 
@@ -14,7 +14,28 @@ and a map of where each feature lives, so later agents (and people) can find the
 | `.ai/AI_CHANGELOG.md` | Log of agent changes, newest first (latest 20 entries). Older ones move to `.ai/changelog/YYYY-MM.md`. |
 | `.ai/generated/unity-facts.md` | **Generated** from the scenes, prefabs and Build Settings (text or binary): build scenes and whether they're enabled, what each scene/prefab uses, where each script is attached, unattached MonoBehaviours. Regenerated at session start when assets change. Needs `python3`. |
 | `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
-| `.claude/hooks/ai-log.sh`, `.claude/hooks/ai-unity-facts.py` + `.claude/settings.json` | The hooks and the facts generator (below). |
+| `.claude/hooks/ai-log.sh`, `.claude/hooks/ai-unity-facts.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (They live under `.claude/` for history; other agents call them from there too.) |
+| `.ai/config` | Kit settings: which agents are set up, and which commits must carry a changelog entry (`REQUIRE_LOG_FOR=ai\|all\|off`). |
+| Per-agent files | Only for the agents you choose, see below. |
+
+## Supported agents
+`AGENTS.md` is always installed and is the single source of the rules; each tool's own rules file gets the same block (between markers, replaced on re-install). Choose tools with `--agents` (comma-separated, or `all`); the choice is saved in `.ai/config`.
+
+| Agent (`--agents` name) | Reads the rules from | Checks run automatically | Files added |
+|---|---|---|---|
+| Claude Code (`claude`) | `CLAUDE.md` → `@AGENTS.md` | Yes: session summary, tracking, Stop hook | `CLAUDE.md`, `.claude/settings.json` |
+| Gemini CLI (`gemini`) | `GEMINI.md` → `@AGENTS.md` | Yes: `SessionStart`, `BeforeAgent`, `AfterTool`, `AfterAgent` hooks (Gemini asks you to trust project hooks once) | `GEMINI.md`, `.gemini/settings.json` |
+| Cursor (`cursor`) | `.cursor/rules/ai-docs.mdc` (always applied) and `AGENTS.md` | **Experimental**: `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution`, `stop` hooks. Cursor's `stop` follow-up has been unreliable in some versions, so the git check is the backstop. | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json` |
+| OpenAI Codex (`codex`) | `AGENTS.md` (native) | No hooks: runs `brief` / `verify` as `AGENTS.md` tells it, plus the git checks | none |
+| GitHub Copilot (`copilot`) | `.github/copilot-instructions.md` (its coding agent also reads `AGENTS.md`) | No hooks: `brief` / `verify` + git checks | `.github/copilot-instructions.md` |
+| Windsurf (`windsurf`) | `.windsurf/rules/ai-docs.md` (always on) | No hooks: `brief` / `verify` + git checks | `.windsurf/rules/ai-docs.md` |
+| Aider (`aider`) | `AGENTS.md` via `.aider.conf.yml` `read:` | No hooks: `brief` / `verify` + git checks | `.aider.conf.yml` (only if you have none) |
+| Any other tool that reads `AGENTS.md` | `AGENTS.md` | `brief` / `verify` + git checks | none |
+
+**How enforcement works for every tool:**
+- **Hooks** (Claude Code, Gemini CLI, Cursor): the agent is stopped before it finishes and told exactly what to log, as described below. All three use the same checks.
+- **`brief` and `verify`** (tools without hooks): `AGENTS.md` tells the agent to run `bash .claude/hooks/ai-log.sh brief` at the start of a task and `... verify` before finishing; `verify` exits with an error and a pre-filled entry until the work is logged.
+- **git `commit-msg` check** (everyone): a commit made by an AI agent that changes project files must include its changelog entry. AI commits are recognised by an `AI-Agent:` trailer (which `AGENTS.md` asks every agent to add) or a known agent co-author (Claude, Copilot, Cursor, Codex, Gemini, Devin, aider, ...). Set `REQUIRE_LOG_FOR=all` in `.ai/config` to apply it to people too, or `off`.
 
 ## Works with
 - A Unity project at the root of its git repository, or in a subfolder of a bigger repository (`repo/Game/Assets/...`): install into the project folder.
@@ -23,9 +44,15 @@ and a map of where each feature lives, so later agents (and people) can find the
 
 ## Install, upgrade, uninstall
 ```bash
-./install.sh /path/to/YourUnityProject
+./install.sh /path/to/YourUnityProject                                 # Claude Code (default)
 ```
-Safe to re-run, and re-running is how you upgrade:
+```bash
+./install.sh /path/to/YourUnityProject --agents claude,cursor,copilot  # several tools
+```
+```bash
+./install.sh /path/to/YourUnityProject --agents all
+```
+Needs `jq` and `bash`; `python3` for the Unity facts. Safe to re-run, and re-running is how you upgrade:
 - It never overwrites an existing map or changelog.
 - It replaces only its own block in `AGENTS.md`, including blocks from earlier versions that had no markers.
 - It swaps its own entries in `.claude/settings.json` for the current ones and keeps any other hooks (needs `jq`).
@@ -73,6 +100,12 @@ When it blocks for any reason, it also lists changed files that aren't in the ma
 
 ## Manual commands (run from the project root)
 ```bash
+bash .claude/hooks/ai-log.sh brief       # the session summary (for tools without hooks)
+```
+```bash
+bash .claude/hooks/ai-log.sh verify      # are this working tree's changes logged? exit 1 + pre-filled entry if not
+```
+```bash
 bash .claude/hooks/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
 ```
 ```bash
@@ -98,7 +131,8 @@ Split the map when it gets long. Agents then read only the feature file they nee
 
 The map template and `AGENTS.md` tell agents to name the file when referring to another feature, so new text doesn't need fixing later.
 
-### Checks for everyone, not just Claude Code
+### Git checks (everyone, every tool)
+- **git commit-msg** (AI-made commits): see "How enforcement works for every tool" above.
 - **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names. Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
 - **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It fails a PR on map lint errors and reports possibly-out-of-date sections and coverage.
 
@@ -125,12 +159,13 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-113 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, and the benchmark runner (with a fake `claude`). Run it before every change.
+159 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
 - The "mentions every file" check matches file names, not what the entry says about them.
-- Claude Code only. Other agents follow `AGENTS.md` voluntarily, nothing enforces it.
+- Tools without hooks (Codex, Copilot, Windsurf, Aider) are checked only when they run `verify` as told, and at commit time; an agent that never commits and skips `verify` isn't stopped.
+- Cursor hooks are experimental (their `stop` follow-up has been unreliable in some Cursor versions); Gemini CLI project hooks need to be trusted once in Gemini.
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored for this check.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
 

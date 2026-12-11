@@ -15,6 +15,43 @@ for f in ai-log.sh ai-unity-facts.py ai-docs.version; do
 done
 rmdir "$DEST/.claude/hooks" 2>/dev/null
 
+unhook_json() {  # $1 = file: remove our hook entries (those mentioning ai-log.sh); delete the file if nothing is left
+  local S="$1" rel="${1#"$DEST"/}"
+  [ -f "$S" ] && grep -q "ai-log.sh" "$S" || return 0
+  command -v jq >/dev/null || { echo "  !! jq not installed: remove the ai-log.sh entries from $rel by hand"; return 0; }
+  jq '(.hooks // {}) |= (with_entries(.value |= map(select(((.hooks // [.]) | map(.command // "") | join(" ")) | contains("ai-log.sh") | not)))
+                       | with_entries(select(.value | length > 0)))
+      | if .hooks == {} then del(.hooks) else . end
+      | if (keys == ["version"]) then {} else . end' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
+  if [ "$(jq -c . "$S")" = "{}" ]; then rm "$S"; echo "  removed  $rel (nothing else in it)"
+  else echo "  removed  our hooks from $rel"; fi
+}
+unhook_json "$DEST/.cursor/hooks.json"
+unhook_json "$DEST/.gemini/settings.json"
+
+unblock() {  # $1 = file: remove our rules block; delete the file if only our block (and front matter) was in it
+  local f="$DEST/$1"
+  [ -f "$f" ] && grep -q "ai-docs:start" "$f" || return 0
+  awk '/ai-docs:start/ { skip = 1; next } /ai-docs:end/ { skip = 0; next } !skip' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  if ! grep -v -e '^---$' -e '^description: Agentic Documentation' -e '^alwaysApply:' -e '^trigger: always_on' "$f" | grep -q '[^[:space:]]'; then
+    rm "$f"; echo "  removed  $1"
+  else echo "  removed  our rules block from $1 (your own text kept)"; fi
+}
+unblock .cursor/rules/ai-docs.mdc
+unblock .windsurf/rules/ai-docs.md
+unblock .github/copilot-instructions.md
+for d in .cursor/rules .cursor .windsurf/rules .windsurf .gemini .github; do rmdir "$DEST/$d" 2>/dev/null; done
+
+G="$DEST/GEMINI.md"
+if [ -f "$G" ] && grep -q '^@AGENTS\.md$' "$G"; then
+  grep -v '^@AGENTS\.md$' "$G" > "$G.tmp"; mv "$G.tmp" "$G"
+  if grep -q '[^[:space:]]' "$G"; then echo "  removed  @AGENTS.md from GEMINI.md"; else rm "$G"; echo "  removed  GEMINI.md (only the import was in it)"; fi
+fi
+Y="$DEST/.aider.conf.yml"
+if [ -f "$Y" ] && grep -q "^# Agentic Documentation kit: give aider the project rules" "$Y" && [ "$(grep -c . "$Y")" -le 3 ]; then
+  rm "$Y"; echo "  removed  .aider.conf.yml"
+fi
+
 S="$DEST/.claude/settings.json"
 if [ -f "$S" ] && grep -q "ai-log.sh" "$S"; then
   if command -v jq >/dev/null; then
@@ -41,12 +78,14 @@ if [ -f "$A" ] && grep -q "ai-docs:start" "$A"; then
 fi
 
 if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  H="$(git -C "$DEST" rev-parse --git-path hooks)/pre-commit"; case "$H" in /*) ;; *) H="$DEST/$H" ;; esac
-  if [ -f "$H" ] && grep -q "# ai-docs" "$H"; then
-    grep -v "# ai-docs" "$H" > "$H.tmp"; mv "$H.tmp" "$H"; chmod +x "$H"
-    if [ "$(grep -cv '^#!' "$H")" -eq 0 ]; then rm "$H"; fi
-    echo "  removed  git pre-commit check"
-  fi
+  for hk in pre-commit commit-msg; do
+    H="$(git -C "$DEST" rev-parse --git-path hooks)/$hk"; case "$H" in /*) ;; *) H="$DEST/$H" ;; esac
+    if [ -f "$H" ] && grep -q "# ai-docs" "$H"; then
+      grep -v "# ai-docs" "$H" > "$H.tmp"; mv "$H.tmp" "$H"; chmod +x "$H"
+      if [ "$(grep -cv '^#!' "$H")" -eq 0 ]; then rm "$H"; fi
+      echo "  removed  git $hk check"
+    fi
+  done
 fi
 
 GI="$DEST/.gitignore"

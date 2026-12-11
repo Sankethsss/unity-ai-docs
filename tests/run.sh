@@ -361,6 +361,107 @@ EOF
   has  "leaves errored sessions out"                  "$out" "1 session(s) ended in an error"
 fi
 
+# ---------------------------------------------------------------- other agents
+
+section "agents"
+if ! skip; then
+  P=$(new_project agents)
+  mkdir -p "$P/.cursor"; echo '{"version":1,"hooks":{"stop":[{"command":"echo team-stop"}]}}' > "$P/.cursor/hooks.json"
+  "$ROOT/install.sh" "$P" --agents all > "$P.install.log" 2>&1; rc=$?
+  equals "install --agents all succeeds"               "$rc" "0"
+  has  "remembers the agents in .ai/config"            "$(cat "$P/.ai/config")" "AGENTS=claude,codex,cursor,copilot,gemini,windsurf,aider"
+  has  "Cursor rule is always applied"                 "$(cat "$P/.cursor/rules/ai-docs.mdc")" "alwaysApply: true"
+  has  "Cursor rule carries the rules block"           "$(cat "$P/.cursor/rules/ai-docs.mdc")" "ai-docs:start"
+  equals "Cursor hooks: 4 events + the team's stop"    "$(jq -c '[.version, (.hooks|keys), (.hooks.stop|length)]' "$P/.cursor/hooks.json")" '[1,["afterFileEdit","afterShellExecution","beforeSubmitPrompt","stop"],2]'
+  has  "Copilot instructions carry the rules"          "$(cat "$P/.github/copilot-instructions.md")" "ai-docs:start"
+  equals "GEMINI.md imports AGENTS.md"                 "$(cat "$P/GEMINI.md")" "@AGENTS.md"
+  equals "Gemini hooks: 4 events, ms timeouts"         "$(jq -c '[(.hooks|keys), .hooks.AfterTool[0].matcher, .hooks.SessionStart[0].hooks[0].timeout]' "$P/.gemini/settings.json")" '[["AfterAgent","AfterTool","BeforeAgent","SessionStart"],"write_file|replace|run_shell_command",60000]'
+  has  "Windsurf rule is always on"                    "$(cat "$P/.windsurf/rules/ai-docs.md")" "trigger: always_on"
+  has  "aider reads AGENTS.md"                         "$(cat "$P/.aider.conf.yml")" "AGENTS.md"
+  [ -f "$P/.git/hooks/commit-msg" ] && ok "installs the commit-msg check" || bad "installs the commit-msg check"
+  "$ROOT/install.sh" "$P" > "$P.install.log" 2>&1
+  has  "re-install without --agents keeps the list"    "$(cat "$P.install.log")" "agents:  claude,codex,cursor,copilot,gemini,windsurf,aider"
+  equals "re-install doesn't duplicate Cursor hooks"   "$(jq '[.hooks[][]] | length' "$P/.cursor/hooks.json")" "5"
+  equals "re-install doesn't duplicate Gemini hooks"   "$(jq '[.hooks[][]] | length' "$P/.gemini/settings.json")" "4"
+  equals "re-install keeps one rules block per file"   "$(grep -c 'ai-docs:start' "$P/.cursor/rules/ai-docs.mdc")" "1"
+  out="$("$ROOT/install.sh" "$P" --agents claude,vim 2>&1)"; rc=$?
+  equals "unknown agent names are rejected"            "$rc" "1"
+  write_map "$P"
+
+  # Cursor, through the exact command in .cursor/hooks.json (no env var; root from workspace_roots or the cwd)
+  cc() { jq -r ".hooks.$1[] | select(.command | contains(\"ai-log.sh\")) | .command" "$P/.cursor/hooks.json"; }
+  cin='{"conversation_id":"c1","generation_id":"g","hook_event_name":"x","workspace_roots":["'"$P"'"]}'
+  out="$(cd "$P" && printf '%s' "$cin" | env -u CLAUDE_PROJECT_DIR sh -c "$(cc beforeSubmitPrompt)")"
+  equals "Cursor prompt hook lets the prompt through"  "$out" '{"continue":true}'
+  echo "// c" >> "$P/Assets/Scripts/Util.cs"
+  ( cd "$P/.cursor" && printf '%s' '{"conversation_id":"c1","file_path":"'"$P"'/Assets/Scripts/Util.cs","edits":[]}' | env -u CLAUDE_PROJECT_DIR sh -c "$(cc afterFileEdit)" ) >/dev/null
+  out="$(cd "$P" && printf '%s' '{"conversation_id":"c1","status":"completed","loop_count":0}' | env -u CLAUDE_PROJECT_DIR sh -c "$(cc stop)")"
+  has  "Cursor stop asks for the log (followup_message)" "$(printf '%s' "$out" | jq -r .followup_message)" "Assets/Scripts/Util.cs"
+  reset_tree "$P"
+
+  # Gemini CLI, through the exact commands in .gemini/settings.json
+  gc() { jq -r ".hooks.$1[0].hooks[0].command" "$P/.gemini/settings.json"; }
+  gin() { printf '{"session_id":"g1","cwd":"%s","hook_event_name":"%s"%s}' "$P" "$1" "${2:-}"; }
+  out="$(gin SessionStart ',"source":"startup"' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc SessionStart)")"
+  has  "Gemini session: JSON additionalContext"         "$(printf '%s' "$out" | jq -r .hookSpecificOutput.additionalContext)" "## Project docs (.ai/)"
+  out="$(gin BeforeAgent ',"prompt":"x"' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc BeforeAgent)")"
+  equals "Gemini start prints only JSON"                "$out" "{}"
+  echo "// g" >> "$P/Assets/Scripts/Util.cs"
+  out="$(gin AfterTool ',"tool_name":"replace","tool_input":{"file_path":"'"$P"'/Assets/Scripts/Util.cs"}' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc AfterTool)")"
+  equals "Gemini tool hook prints only JSON"            "$out" "{}"
+  out="$(gin AfterAgent ',"prompt":"x","prompt_response":"y","stop_hook_active":false' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc AfterAgent)")"
+  equals "Gemini stop asks for a retry (deny)"          "$(printf '%s' "$out" | jq -r .decision)" "deny"
+  has  "Gemini stop names the file"                     "$(printf '%s' "$out" | jq -r .reason)" "Assets/Scripts/Util.cs"
+  add_entry "$P" "## 2026-12-11 10:00 - util
+- \`Assets/Scripts/Util.cs\` - helper for the save system"
+  out="$(gin AfterAgent ',"stop_hook_active":true' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc AfterAgent)")"
+  equals "Gemini stop passes once logged"               "$out" "{}"
+  reset_tree "$P"
+
+  # Tools without hooks: brief + verify
+  has  "brief prints the session summary"               "$(cli "$P" brief)" "Mapped features: Player"
+  out="$(cli "$P" verify)"; rc=$?
+  equals "verify: clean tree passes"                    "$rc" "0"
+  has  "verify says OK"                                 "$out" "OK:"
+  echo "// v" >> "$P/Assets/Scripts/Util.cs"; echo '<Project>v</Project>' > "$P/Game.csproj"
+  out="$(cli "$P" verify)"; rc=$?
+  equals "verify: unlogged change fails"                "$rc" "1"
+  has  "verify gives a pre-filled entry"                "$out" '`Assets/Scripts/Util.cs` - <what changed and why>'
+  has  "verify flags generated files"                   "$out" "Game.csproj"
+  ( cd "$P" && git checkout -q -- Game.csproj )
+  add_entry "$P" "## 2026-12-11 10:05 - util
+- \`Assets/Scripts/Util.cs\` - helper"
+  out="$(cli "$P" verify)"; rc=$?
+  equals "verify: logged change passes"                 "$rc" "0"
+
+  # commit-msg: AI commits need the changelog in the same commit
+  out="$(cd "$P" && git add Assets && git commit -qm "util helper" -m "AI-Agent: Codex (gpt-5)" 2>&1)"; rc=$?
+  equals "AI commit without the changelog is blocked"   "$rc" "1"
+  has  "and says what to add"                           "$out" "Assets/Scripts/Util.cs"
+  out="$(cd "$P" && git add -A && git commit -qm "util helper" -m "Co-authored-by: Claude <noreply@anthropic.com>" 2>&1)"; rc=$?
+  equals "AI commit with the changelog passes"          "$rc" "0"
+  echo "// h" >> "$P/Assets/Scripts/Util.cs"
+  out="$(cd "$P" && git commit -qam "human tweak" 2>&1)"; rc=$?
+  equals "a person's commit isn't checked (policy ai)"  "$rc" "0"
+  sed -i.bak 's/^REQUIRE_LOG_FOR=.*/REQUIRE_LOG_FOR=all/' "$P/.ai/config"; rm -f "$P/.ai/config.bak"
+  echo "// a" >> "$P/Assets/Scripts/Util.cs"
+  out="$(cd "$P" && git commit -qam "human tweak 2" 2>&1)"; rc=$?
+  equals "policy all: a person's commit is checked"     "$rc" "1"
+  out="$(cd "$P" && AI_DOCS_SKIP=1 git commit -qam "human tweak 2" 2>&1)"; rc=$?
+  equals "AI_DOCS_SKIP=1 skips the commit check"        "$rc" "0"
+  sed -i.bak 's/^REQUIRE_LOG_FOR=.*/REQUIRE_LOG_FOR=off/' "$P/.ai/config"; rm -f "$P/.ai/config.bak"
+  echo "// o" >> "$P/Assets/Scripts/Util.cs"
+  out="$(cd "$P" && git commit -qam "x" -m "AI-Agent: Codex" 2>&1)"; rc=$?
+  equals "policy off: nothing is checked"               "$rc" "0"
+
+  # uninstall removes every agent's files, keeps the team's Cursor hook
+  "$ROOT/uninstall.sh" "$P" > "$TMP/ua.log" 2>&1
+  for f in .cursor/rules/ai-docs.mdc .windsurf/rules/ai-docs.md .github/copilot-instructions.md GEMINI.md .gemini/settings.json .aider.conf.yml .git/hooks/commit-msg; do
+    [ ! -e "$P/$f" ] && ok "uninstall removes $f" || bad "uninstall removes $f"
+  done
+  equals "uninstall keeps the team's Cursor hook"       "$(jq -c .hooks "$P/.cursor/hooks.json")" '{"stop":[{"command":"echo team-stop"}]}'
+fi
+
 # ---------------------------------------------------------------- code-review fixes
 
 section "review"
