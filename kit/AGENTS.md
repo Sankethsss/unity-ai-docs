@@ -7,7 +7,7 @@ This project keeps a shared memory for AI agents in `.ai/`:
 |---|---|
 | `.ai/PROJECT_MAP.md` | Where each feature lives: scripts, prefabs, scenes, ScriptableObjects, and how to extend it. In big projects it is an index that links to `.ai/features/<name>.md`. |
 | `.ai/AI_CHANGELOG.md` | Append-only log of agent changes, newest first. Older entries are in `.ai/changelog/YYYY-MM.md`. |
-| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, which scenes name which (page order), which scripts load scenes, and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
+| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, scene-name field values (next/previous page, button targets) with the page order and any mismatches, which scripts load scenes, and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
 | `.ai/templates/` | The exact format for new entries. |
 
 At the start of each session you are shown the mapped features, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
@@ -19,13 +19,16 @@ At the start of each session you are shown the mapped features, the latest chang
 2. Check the recent changelog entries for work on the same area.
 
 ## After you change anything under `Assets/`, `Packages/` or `ProjectSettings/`
-1. **Add one entry to `.ai/AI_CHANGELOG.md`**, directly below the `NEW ENTRIES BELOW` marker, in the format of `.ai/templates/changelog-entry.md`. For a small change (1–2 files, map unaffected) the short form at the bottom of that template is enough.
-   - Mention **every** file you changed by path. For `.unity` / `.prefab` / `.asset` edits, also name the GameObject path and component (e.g. `Player/Weapon Socket › WeaponHolder.damage`).
-   - Say *why*, not just *what*. Leave no `<...>` placeholders.
-2. **Update the map** if you added a feature, added/moved/renamed/deleted files, or changed how a feature is extended. Use `.ai/templates/map-feature.md` for new features. Write paths in full from `Assets/` so they can be checked automatically. To refer to another feature, name its file (`.ai/features/<name>.md`), not "see above". Update the `Last updated` line of any feature you touched.
-3. Keep entries short and factual. No code dumps.
+1. **Log it with one command** (it adds the entry below the `NEW ENTRIES BELOW` marker with the current time; don't read or edit the changelog yourself):
+   ```
+   bash .ai/bin/ai-log.sh log "<short title>" "<path> - <what changed and why>" ["<path> - ..."]
+   ```
+   For 3+ files, or to record more, add `--why "<why>"` and optionally `--by "<person or ticket>"`, `--risks "<risks>"`, `--map "<yes: which feature / no: why not>"`. It fills in the agent and the mapped features. Agents without hooks add `--agent "<tool (model)>"`.
+   - Name **every** file you changed. For `.unity` / `.prefab` / `.asset` edits, also name the GameObject path and component (e.g. `Player/Weapon Socket › WeaponHolder.damage`).
+   - Say *why*, not just *what*. No `<...>` placeholders, no code dumps.
+2. **Edit the map only when it's needed**: you added a feature; you added, moved, renamed or deleted files; you changed how a feature is extended; or something the map says is now wrong. A fix inside files the map already lists needs no map edit. When you do edit it, use `.ai/templates/map-feature.md` for new features, write paths in full from `Assets/`, refer to other features by file (`.ai/features/<name>.md`), and update that feature's `Last updated` line.
 
-A Stop hook checks this before you can finish. If something is missing, it tells you exactly what, and gives you a pre-filled entry when there is none yet. It blocks when:
+A Stop hook checks this before you can finish. If something is missing, it tells you exactly what, and gives you a ready-to-run `log` command when there is no entry yet. It blocks when:
 - you changed files and wrote no entry,
 - your entry leaves out a changed file or still has placeholders,
 - you deleted or moved a file that the map still lists,

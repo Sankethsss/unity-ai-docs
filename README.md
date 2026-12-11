@@ -95,21 +95,24 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 ### When the Stop hook blocks
 | Situation | What the agent is told |
 |---|---|
-| Files changed, no new changelog entry | A **pre-filled entry** (a short one-line-per-file form for 1–2 files) with the date, agent/model, every changed file, and the commit hash if it already committed. The agent only fills in the "what" and "why". |
+| Files changed, no new changelog entry | A **ready-to-run `log` command** listing every changed file. The agent only fills in the "what" and "why"; the command adds the entry with the real time, the agent/model and the mapped features. For 1–2 files it also says that no map edit is needed unless files were added, moved or deleted, or the map is now wrong. |
 | Entry doesn't mention a changed file | Which files are missing. |
 | Entry still has `<...>` placeholders | To fill them in. |
 | A file the map lists was deleted or moved | Which map paths to fix. |
 | A file Unity generates was edited (`*.csproj`, `*.sln`, `Library/`, ...) | To revert it and change the real source. |
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
 
-When it blocks for any reason, it also lists changed files that aren't in the map yet, as a suggestion only. After 2 reminders in one turn it lets the agent stop, so it can never loop.
+When it blocks for any reason, it also lists **new** files that aren't in the map yet, as a suggestion only (edits to existing unmapped files aren't nagged about). After 2 reminders in one turn it lets the agent stop, so it can never loop.
 
 ## Manual commands (run from the project root)
+```bash
+bash .ai/bin/ai-log.sh log "Fix arrows" "Assets/Scripts/UI/PageNavigationButton.cs - stop music on page change"   # write a changelog entry
+```
 ```bash
 bash .ai/bin/ai-log.sh brief       # the session summary (for tools without hooks)
 ```
 ```bash
-bash .ai/bin/ai-log.sh verify      # are this working tree's changes logged? exit 1 + pre-filled entry if not
+bash .ai/bin/ai-log.sh verify      # are this working tree's changes logged? exit 1 + a log command to run if not
 ```
 ```bash
 bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
@@ -153,9 +156,11 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 - **Names:** every backticked code-like name (`AdFlow`, `AdFlow.ShowInterstitialThen`, `UNITY_EDITOR`) must appear somewhere in the project: in the C# code, an asset file name (scene, prefab), a tag or a package name. This catches renamed or deleted classes and methods. External names that appear nowhere (e.g. a Unity API the project doesn't call yet) go in `.ai/lint-ignore.txt`, one per line; listing `Foo` also covers `Foo.Bar`.
 
 ### Unity facts generator
-`ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. It sees *which* scripts and prefabs are used, not object names or field values. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
+`ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
 
 **Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Carousel1` names `Prototype`, which names `Carousel1` and `Carousel3`.
+
+**Scene fields:** the values of string fields that hold a scene name or are named `*scene*`, read with each file's type tree (text files, and binary files saved by the Unity Editor 5.x to 6; files without type trees are listed as not read). A script with both a `next…` and a `prev…` scene field gets a **page-order table** (every simple field of that component, per scene), the chain followed from the first page, and **mismatches**: A's next is B but B's prev isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. Other scene fields are summarised (e.g. `StoryTimeController.nextSceneName: empty in all 286 components`), and so are prefab instances that override a scene field.
 
 **Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("Title")`), that name scenes in strings or constants (a prefix such as `"Carousel"` shows as the `Carousel*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
 
@@ -169,14 +174,14 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-203 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+233 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
 - The "mentions every file" check matches file names, not what the entry says about them.
 - Tools without hooks (Codex, Copilot, Windsurf, Aider) are checked only when they run `verify` as told, and at commit time; an agent that never commits and skips `verify` isn't stopped.
 - Cursor hooks are experimental (their `stop` follow-up has been unreliable in some Cursor versions); Gemini CLI project hooks need to be trusted once in Gemini.
-- "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored for this check.
+- "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
 
 ## Measuring whether it helps (the R&D part)

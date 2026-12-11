@@ -9,6 +9,6 @@ Build or refresh this Unity project's map for AI agents.
 4. For each feature, write or update a section in the format of `.ai/templates/map-feature.md`: purpose, entry points, scripts, prefabs, scenes, data, how to extend it, and gotchas (things that break silently). Write every path in full from `Assets/`. Mark anything you couldn't verify as unverified rather than guessing.
 5. Add the unmapped project files to the right feature (or a new one), and rewrite the sections reported as stale.
 6. If the map is longer than about 200 lines, run `bash .ai/bin/ai-log.sh split-map` and fix the cross-references it lists.
-7. Run `bash .ai/bin/ai-log.sh lint` and fix everything until it passes. Then add a short entry to `.ai/AI_CHANGELOG.md` describing what you mapped.
+7. Run `bash .ai/bin/ai-log.sh lint` and fix everything until it passes. Then log it: `bash .ai/bin/ai-log.sh log "Map the project" ".ai/PROJECT_MAP.md - <what you mapped>"`.
 
 Finish with a summary: features mapped or updated, map coverage before and after, and anything you couldn't verify.

@@ -125,6 +125,11 @@ if ! skip; then
   has  "shows changelog titles with their commit"     "$out" "Add player map ($(cd "$P" && git log --format=%h -S'Add player map' -- .ai/AI_CHANGELOG.md | tail -n1))"
   has  "flags sections whose files changed"           "$out" "Player: 1 changed file"
   hasnt "skips broad folders for staleness"           "$out" "Project overview: "
+  echo "// documented" >> "$P/Assets/Scripts/Player/Player.cs"
+  add_entry "$P" "## 2026-12-10 12:05 - tweak player
+- \`Assets/Scripts/Player/Player.cs\` - tweak"
+  ( cd "$P" && git commit -qam "player tweak" )
+  has  "documented commits don't make the map stale"  "$(hook "$P" session '{"session_id":"s"}')" "Player: 1 changed file"
   echo '- `Assets/Scripts/Gone.cs`' >> "$P/.ai/PROJECT_MAP.md"
   has  "warns about paths that no longer exist"       "$(hook "$P" session '{"session_id":"s"}')" "Assets/Scripts/Gone.cs"
 fi
@@ -137,15 +142,18 @@ if ! skip; then
   turn "$P"; equals "nothing changed: allows"         "$(check "$P")" ""
   turn "$P"; echo "// x" >> "$P/Assets/Scripts/Util.cs"; edited "$P" Assets/Scripts/Util.cs
   r="$(check "$P")"
-  has  "no entry: blocks with a short form for 1 file" "$r" "a short entry is enough"
-  has  "short form lists the file"                    "$r" '`Assets/Scripts/Util.cs` - <what changed and why>'
+  has  "no entry: blocks with a short form for 1 file" "$r" "one command is enough"
+  has  "short form lists the file"                    "$r" '"Assets/Scripts/Util.cs - <what changed and why>"'
+  has  "small change: says the map needs no edit"     "$r" "Don't edit the map unless"
+  hasnt "existing unmapped file: no map suggestion"   "$r" "Not in the map yet"
   add_entry "$P" "## 2026-12-10 12:01 - util
 - \`Assets/Scripts/Util.cs\` - <what changed and why>"
   has  "placeholders left: blocks"                    "$(check "$P")" "template placeholders"
   reset_tree "$P"
   turn "$P"; for f in A B C; do echo "class $f{}" > "$P/Assets/Scripts/$f.cs"; edited "$P" "Assets/Scripts/$f.cs"; done
   r="$(check "$P")"
-  has  "3 files: full pre-filled entry"               "$r" "- **Agent:** Claude Code"
+  has  "3 files: a log command with --why"            "$r" '--why "<why>"'
+  hasnt "hook agents get no --agent placeholder"      "$r" "--agent"
   hasnt "pre-filled entry has no commit line"         "$r" "**Commit:**"
   has  "unmapped new files are suggested"             "$r" "Not in the map yet"
   add_entry "$P" "## 2026-12-10 12:02 - abc
@@ -216,6 +224,47 @@ if ! skip; then
   hasnt "generator errors have no traceback"           "$out" "Traceback"
 fi
 
+# ---------------------------------------------------------------- log command
+
+section "log"
+if ! skip; then
+  P=$(new_project logcmd); install_kit "$P"; write_map "$P"
+  CL="$P/.ai/AI_CHANGELOG.md"
+  out="$(cli "$P" log "Fix util" "Assets/Scripts/Util.cs - guard against null, it crashed on load" 2>&1)"; rc=$?
+  equals "short entry: succeeds"                        "$rc" "0"
+  has  "short entry: says what it logged"               "$out" "Logged in .ai/AI_CHANGELOG.md"
+  has  "short entry: heading with the current time"     "$(cat "$CL")" "## $(date '+%Y-%m-%d %H:')"
+  has  "short entry: path in backticks"                 "$(cat "$CL")" '- `Assets/Scripts/Util.cs` - guard against null, it crashed on load'
+  equals "short entry: directly below the marker"       "$(grep -A2 'NEW ENTRIES BELOW' "$CL" | sed -n 3p | cut -c1-3)" "## "
+  before="$(cat "$CL")"
+  cli "$P" log "Fix" "Assets/Scripts/Util.cs - <what changed>" >/dev/null 2>&1; rc=$?
+  equals "placeholders: refused"                        "$rc" "1"
+  equals "placeholders: changelog unchanged"            "$(cat "$CL")" "$before"
+  cli "$P" log "Fix" "just some text" >/dev/null 2>&1; rc=$?
+  equals "change without a path: refused"               "$rc" "1"
+  cli "$P" log "Three" "Assets/Scripts/Util.cs - a" "Assets/Scripts/Unused.cs - b" "Assets/Scripts/Player/Player.cs - c" >/dev/null 2>&1; rc=$?
+  equals "3 changes without --why: refused"             "$rc" "1"
+  hook "$P" session '{"session_id":"lg","model":"m9"}' >/dev/null
+  cli "$P" log "Three" --why "loader rework" "Assets/Scripts/Util.cs - a" "./Assets/Scripts/Unused.cs - b" "$P/Assets/Scripts/Player/Player.cs - c" >/dev/null 2>&1; rc=$?
+  equals "full entry: succeeds"                         "$rc" "0"
+  e="$(sed -n '/- Three$/,/Follow-ups/p' "$CL")"
+  has  "full entry: agent from the hook state"          "$e" "- **Agent:** Claude Code (m9)"
+  has  "full entry: features found from the map"        "$e" "- **Feature(s):** Player"
+  has  "full entry: map not touched"                    "$e" "- **Map updated:** no: not affected"
+  has  "full entry: relative and absolute paths"        "$e" '  - `Assets/Scripts/Player/Player.cs` - c'
+  has  "full entry: ./ paths cleaned"                   "$e" '  - `Assets/Scripts/Unused.cs` - b'
+  has  "full entry: why"                                "$e" "- **Why:** loader rework"
+  ( cd "$TMP" && env -u CLAUDE_PROJECT_DIR bash "$P/.ai/bin/ai-log.sh" log "From elsewhere" "Assets/Scripts/Util.cs - x" >/dev/null 2>&1 )
+  has  "works when run from another folder"             "$(cat "$CL")" "- From elsewhere"
+  sed 's/$/\r/' "$CL" > "$CL.tmp" && mv "$CL.tmp" "$CL"
+  cli "$P" log "CRLF" "Assets/Scripts/Util.cs - y" >/dev/null 2>&1
+  equals "keeps CRLF line endings"                      "$(grep -c $'\r$' "$CL")" "$(wc -l < "$CL" | tr -d ' ')"
+  ( cd "$P" && git checkout -q -- .ai/AI_CHANGELOG.md )
+  turn "$P"; echo "// z" >> "$P/Assets/Scripts/Util.cs"; edited "$P" Assets/Scripts/Util.cs; bashed "$P"
+  cli "$P" log "Util tweak" "Assets/Scripts/Util.cs - z, for the loader" >/dev/null 2>&1
+  equals "Stop hook accepts an entry written by log"    "$(check "$P")" ""
+fi
+
 # ---------------------------------------------------------------- lint / stale / coverage
 
 section "lint"
@@ -275,6 +324,28 @@ open(sys.argv[1], "wb").write(b"\x00\x01binary" + bytes.fromhex("".join(g[i+1] +
 EOF
   cli "$P" unity-facts >/dev/null
   has  "finds scripts in binary scenes"               "$(cat "$P/.ai/generated/unity-facts.md")" '- `Enemy`: scenes: Bin'
+fi
+
+# ---------------------------------------------------------------- scene fields in the facts
+
+section "scenefields"
+if ! skip; then
+  P=$(new_project scenefields)
+  printf 'using UnityEngine;\npublic class PageInfo : MonoBehaviour { public string nextScene; public string prevScene; public int index; }\n' > "$P/Assets/Scripts/PageInfo.cs"
+  printf 'fileFormatVersion: 2\nguid: 44444444444444444444444444444444\n' > "$P/Assets/Scripts/PageInfo.cs.meta"
+  printf 'using UnityEngine;\npublic class Loader : MonoBehaviour { public string targetScene; }\n' > "$P/Assets/Scripts/Loader.cs"
+  printf 'fileFormatVersion: 2\nguid: 55555555555555555555555555555555\n' > "$P/Assets/Scripts/Loader.cs.meta"
+  page() {  # $1 scene, $2 prev, $3 next, $4 index
+    printf '%%YAML 1.1\n--- !u!1 &100\nGameObject:\n  m_Name: Page Info\n--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n  m_Father: {fileID: 0}\n--- !u!114 &102\nMonoBehaviour:\n  m_GameObject: {fileID: 100}\n  m_Script: {fileID: 11500000, guid: 44444444444444444444444444444444, type: 3}\n  nextScene: %s\n  prevScene: %s\n  index: %s\n--- !u!114 &103\nMonoBehaviour:\n  m_GameObject: {fileID: 100}\n  m_Script: {fileID: 11500000, guid: 55555555555555555555555555555555, type: 3}\n  targetScene:\n' "$3" "$2" "$4" > "$P/Assets/Scenes/$1.unity"
+  }
+  page Level1 "" Level2 1; page Level2 Level1 Level3 2; page Level3 Level1 "" 3
+  install_kit "$P"; F="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "page order table from next/prev fields"       "$F" "### Page order from \`PageInfo\` (\`prevScene\` / \`nextScene\`)"
+  has  "table row with values"                        "$F" "| Level2 | Page Info | \`Level1\` | \`Level3\` | 2 |"
+  has  "follows the chain"                            "$F" "\`Level1\` → \`Level2\` → \`Level3\`"
+  has  "flags a next/prev mismatch"                   "$F" "\`Level2\`.nextScene = \`Level3\`, but \`Level3\`.prevScene = \`Level1\`"
+  has  "flags pages that aren't enabled in the build" "$F" "\`Level2\` is reached by \`nextScene\` but is not enabled in Build Settings"
+  has  "reports always-empty scene fields"            "$F" "\`Loader.targetScene\`: empty in all 3 components in 3 files"
 fi
 
 # ---------------------------------------------------------------- changelog + map tools
@@ -431,7 +502,10 @@ if ! skip; then
   echo "// v" >> "$P/Assets/Scripts/Util.cs"; echo '<Project>v</Project>' > "$P/Game.csproj"
   out="$(cli "$P" verify)"; rc=$?
   equals "verify: unlogged change fails"                "$rc" "1"
-  has  "verify gives a pre-filled entry"                "$out" '`Assets/Scripts/Util.cs` - <what changed and why>'
+  has  "verify gives a pre-filled log command"         "$out" '"Assets/Scripts/Util.cs - <what changed and why>"'
+  echo "class N1{}" > "$P/Assets/Scripts/N1.cs"; echo "class N2{}" > "$P/Assets/Scripts/N2.cs"
+  has  "verify, 3 files: asks the agent to name itself" "$(cli "$P" verify)" '--agent "<your tool and model>"'
+  rm -f "$P/Assets/Scripts/N1.cs" "$P/Assets/Scripts/N2.cs"
   has  "verify flags generated files"                   "$out" "Game.csproj"
   ( cd "$P" && git checkout -q -- Game.csproj )
   add_entry "$P" "## 2026-12-11 10:05 - util

@@ -12,7 +12,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 
 - **A project map** (`.ai/PROJECT_MAP.md`, optionally split into `.ai/features/*.md`): where each feature lives (scripts, prefabs, scenes, data), how to extend it, and what silently breaks. Agents read it before they start, instead of searching the whole project.
 - **An AI changelog** (`.ai/AI_CHANGELOG.md`): every change an agent makes, with the files it touched and why. Old entries are archived by month.
-- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which (the real page order), and which scripts load scenes. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
+- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which, the values of scene-name fields (next/previous page, button targets) with the page order and any mismatches, and which scripts load scenes. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
 In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).
@@ -211,7 +211,7 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 1. **Session start.** The agent is shown a short summary: the "check before trusting" rule, the mapped features, map coverage, the latest changelog titles (with the commit that added each), map paths that no longer exist, and map sections that may be out of date because files they list changed since. The Unity facts are regenerated first if scenes, prefabs or scripts changed.
 2. **While working.** Each file the agent edits is recorded, and so is any shell command it runs.
 3. **When it tries to finish.** If it changed files under `Assets/`, `Packages/` or `ProjectSettings/` (`.meta` files don't count), the agent is stopped and told exactly what's missing:
-   - no changelog entry: it gets a pre-filled entry with every changed file (a one-line-per-file short form for 1–2 files);
+   - no changelog entry: it gets a ready-to-run `log` command listing every changed file; it fills in what changed and why, and the command writes the entry;
    - the entry leaves out a changed file, or still has `<...>` placeholders;
    - it deleted or moved a file the map still lists;
    - it edited a file Unity generates (`*.csproj`, `*.sln`) or converted a whole file's line endings.
@@ -220,11 +220,23 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 
 Files the Unity Editor saves on its own don't count against an agent that only used edit tools.
 
+**Logging is one command.** Agents don't edit the changelog themselves; they run:
+
+```bash
+bash .ai/bin/ai-log.sh log "Fix jump sound" "Assets/Scripts/Player/PlayerMovement.cs - play the jump sound on the second jump too"
+```
+
+It writes the entry below the marker with the real time (agents can't make up timestamps), keeps the file's line endings, and refuses `<...>` placeholders or changes without a path. With 3+ files, or extra options, it writes the full form (`--why` is then required) and fills in the agent/model and the features whose map files list those paths.
+
+**The map is edited only when needed:** a new feature; files added, moved, renamed or deleted; a change to how a feature is extended; or something the map says that is now wrong. A fix inside files the map already lists needs only the changelog entry. Commits that include a changelog entry don't make their map sections show as "possibly out of date".
+
+**Claude Code asks permission** the first time an agent runs the `log` command. Choose "always allow" for this project, or add `"Bash(bash .ai/bin/ai-log.sh log:*)"` to `permissions.allow` in `.claude/settings.json` yourself (the installer doesn't change permissions).
+
 ### Agents without hooks (Codex, Copilot, Windsurf, Aider, others)
 
 `AGENTS.md` tells them to:
 1. run `bash .ai/bin/ai-log.sh brief` at the start of a task (the same summary as above);
-2. run `bash .ai/bin/ai-log.sh verify` before finishing, and fix what it reports until it prints `OK`;
+2. log their changes with `bash .ai/bin/ai-log.sh log ... --agent "<tool (model)>"`, then run `bash .ai/bin/ai-log.sh verify` before finishing and fix what it reports until it prints `OK`;
 3. end their commit messages with a trailer naming themselves, e.g. `AI-Agent: Codex (gpt-5)`.
 
 ### Git checks (everyone)
@@ -317,8 +329,9 @@ Run from the project folder:
 
 | Command | What it does |
 |---|---|
+| `bash .ai/bin/ai-log.sh log "<title>" "<path> - <what and why>" ...` | Write a changelog entry with the current time. Options: `--why`, `--by`, `--feature`, `--map`, `--risks`, `--agent` |
 | `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |
-| `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a pre-filled entry if not |
+| `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a `log` command to run if not |
 | `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
 | `bash .ai/bin/ai-log.sh stale` | Map sections whose files changed since the section was last updated |
 | `bash .ai/bin/ai-log.sh coverage` | Project scripts, prefabs and scenes the map doesn't mention |

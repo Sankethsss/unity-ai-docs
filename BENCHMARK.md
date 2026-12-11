@@ -51,6 +51,7 @@ The code tasks cost more with the docs because those agents also did the documen
 - Subagents, not real Claude Code sessions: the startup context was injected, and the hooks did not run (so the Stop hook's extra round is not counted). The live tests confirmed the hooks work in real sessions.
 - Haiku only; benchmark 1 used Opus, so the two benchmarks differ in model as well as kit version.
 - The grader required both halves of T4's criterion 4; treating the second half as implied raises T4 to 10/10 with docs and 9/10 without.
+- **Rubric correction (found later by kit 0.9.0's scene-field facts):** T1 criterion 4 credited mentioning `StoryTimeController.nextSceneName`, but that field is empty on every page; navigation uses `CarouselInformation`. Both "with" answers and one "without" answer said to set it on the new page, which would add an auto-advance no other page has. Re-scored with the corrected criterion, T1 is 14/16 with docs vs 11/16 without, and the totals are **52/56 vs 47/56** (93% vs 84%). The conclusion doesn't change.
 
 
 ---

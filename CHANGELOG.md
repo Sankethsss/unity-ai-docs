@@ -6,6 +6,25 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.9.0 (2026-12-11)
+
+From the second benchmark (Haiku): documentation upkeep made code tasks cost 21–31% more tokens, and agents without docs got page wiring wrong. This version makes logging cheaper and the facts more exact.
+
+### Added
+- **`ai-log.sh log`: write a changelog entry with one command.** `bash .ai/bin/ai-log.sh log "<title>" "<path> - <what changed and why>" ...` adds the entry below the marker with the real time (agents could make up timestamps when editing by hand), keeps the file's line endings, and refuses `<...>` placeholders or changes without a path. With 3+ files or any option it writes the full form (`--why` required; `--by`, `--feature`, `--map`, `--risks`, `--agent` optional) and fills in the agent/model from the hooks and the features whose map files list the paths. It always writes to the project it lives in, so it works from any folder and in worktrees.
+- **Scene field values in the generated facts.** The facts generator now reads scenes and prefabs through their type trees (text files, and binary files saved by Unity 5.x to 6) and lists the values of string fields that hold scene names or are named `*scene*`. A script with `next…`/`prev…` scene fields gets a page-order table (all its simple fields per scene), the chain from the first page, and mismatches (A's next is B but B's prev isn't A, a next that isn't a scene, pages reached but disabled in Build Settings, pages nothing points to). Other scene fields and prefab overrides are summarised. On mlp-movie this shows the real chain `Carousel1 → Prototype → Carousel3 … Carousel30 → MusicPage`, the `CarouselButton` targets in the page menu, and that `StoryTimeController.nextSceneName` is empty on every page.
+
+### Changed
+- **Map edits only when needed.** `AGENTS.md` now says to edit the map only for a new feature; files added, moved, renamed or deleted; a change to how a feature is extended; or a map statement that is now wrong. A fix inside mapped files needs only the changelog entry.
+- The Stop hook and `verify` give a ready-to-run `log` command instead of a pre-filled entry to paste, and for 1–2 files say that no map edit is needed. They suggest adding files to the map only for **new** files.
+- "Possibly out of date" map sections ignore commits that also added a changelog entry; only undocumented changes (e.g. by people outside the agents) flag a section.
+- The facts generator accepts a relative output path.
+
+### Upgrade note
+- Re-run `install.sh`. In Claude Code, the first `log` run asks for permission: choose "always allow", or add `"Bash(bash .ai/bin/ai-log.sh log:*)"` to `permissions.allow` in `.claude/settings.json` (the installer doesn't change permissions).
+
+---
+
 ## 0.8.2 (2026-12-11)
 
 ### Fixed (found in the first live test)

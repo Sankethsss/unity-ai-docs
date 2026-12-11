@@ -9,9 +9,10 @@ What it finds, by scanning scene and prefab files for script/prefab asset IDs
   - which project scripts and prefabs each scene and prefab uses
   - where each project script is used
   - project MonoBehaviours attached nowhere (dead-code candidates)
-It does not see object names, hierarchy or field values.
+  - field values that hold scene names (next/previous page, button targets), with the page order and mismatches.
+    Read with each file's type tree: text files, and binary files saved by the Unity Editor 5.x to 6.
 """
-import os, re, sys, time
+import os, re, struct, sys, time
 
 
 def _one_line_errors(kind, err, tb):  # never dump a traceback into an agent's context
@@ -20,6 +21,271 @@ def _one_line_errors(kind, err, tb):  # never dump a traceback into an agent's c
 
 
 sys.excepthook = _one_line_errors
+
+# ================================================================ reading serialized Unity files
+# Minimal reader for Unity scene/prefab files: binary (serialized file format 15-23, with type trees) and text.
+
+
+class R:
+    def __init__(s, b, le=False):
+        s.b, s.p, s.e = b, 0, "<" if le else ">"
+
+    def u(s, fmt):
+        v = struct.unpack_from(s.e + fmt, s.b, s.p)[0]
+        s.p += struct.calcsize(fmt)
+        return v
+
+    def cstr(s):
+        i = s.b.index(b"\0", s.p)
+        v = s.b[s.p:i].decode("utf-8", "replace")
+        s.p = i + 1
+        return v
+
+    def align(s):
+        s.p = (s.p + 3) & ~3
+
+
+# Unity's shared type-tree strings, in table order (a name offset with the high bit set points into this table)
+COMMON_STRINGS = ('AABB|AnimationClip|AnimationCurve|AnimationState|Array|Base|BitField|bitset|bool|char|ColorRGBA|'
+                  'Component|data|deque|double|dynamic_array|FastPropertyName|first|float|Font|GameObject|'
+                  'Generic Mono|GradientNEW|GUID|GUIStyle|int|list|long long|map|Matrix4x4f|MdFour|MonoBehaviour|'
+                  'MonoScript|m_ByteSize|m_Curve|m_EditorClassIdentifier|m_EditorHideFlags|m_Enabled|'
+                  'm_ExtensionPtr|m_GameObject|m_Index|m_IsArray|m_IsStatic|m_MetaFlag|m_Name|m_ObjectHideFlags|'
+                  'm_PrefabInternal|m_PrefabParentObject|m_Script|m_StaticEditorFlags|m_Type|m_Version|Object|pair|'
+                  'PPtr<Component>|PPtr<GameObject>|PPtr<Material>|PPtr<MonoBehaviour>|PPtr<MonoScript>|'
+                  'PPtr<Object>|PPtr<Prefab>|PPtr<Sprite>|PPtr<TextAsset>|PPtr<Texture>|PPtr<Texture2D>|'
+                  'PPtr<Transform>|Prefab|Quaternionf|Rectf|RectInt|RectOffset|second|set|short|size|SInt16|SInt32|'
+                  'SInt64|SInt8|staticvector|string|TextAsset|TextMesh|Texture|Texture2D|Transform|TypelessData|'
+                  'UInt16|UInt32|UInt64|UInt8|unsigned int|unsigned long long|unsigned short|vector|Vector2f|'
+                  'Vector3f|Vector4f|m_ScriptingClassIdentifier|Gradient|Type*|int2_storage|int3_storage|BoundsInt|'
+                  'm_CorrespondingSourceObject|m_PrefabInstance|m_PrefabAsset|FileSize|Hash128|RenderingLayerMask').split("|")
+COMMON_NAMES, _o = {}, 0
+for _s in COMMON_STRINGS:
+    COMMON_NAMES[_o] = _s; _o += len(_s) + 1
+
+
+def _name(buf, off):
+    if off & 0x80000000:
+        return COMMON_NAMES.get(off & 0x7FFFFFFF, "?")
+    i = buf.index(b"\0", off)
+    return buf[off:i].decode("utf-8", "replace")
+
+
+class Node:
+    __slots__ = ("type", "name", "size", "flags", "kids", "array")
+
+    def __init__(s, t, n, size, flags, array):
+        s.type, s.name, s.size, s.flags, s.kids, s.array = t, n, size, flags, [], array
+
+
+def _read_tree(r, v):
+    n, sl = r.u("i"), r.u("i")
+    raw = []
+    for _ in range(n):
+        r.u("H"); level = r.u("B"); tflags = r.u("B")
+        to, no, size = r.u("I"), r.u("I"), r.u("i")
+        r.u("i"); meta = r.u("i")
+        if v >= 19: r.u("Q")
+        raw.append((level, tflags, to, no, size, meta))
+    buf = r.b[r.p:r.p + sl]; r.p += sl
+    stack, root = [], None
+    for level, tflags, to, no, size, meta in raw:
+        node = Node(_name(buf, to), _name(buf, no), size, meta, bool(tflags & 1))
+        while len(stack) > level: stack.pop()
+        if stack: stack[-1].kids.append(node)
+        else: root = node
+        stack.append(node)
+    return root
+
+
+PRIM = {"bool": "?", "char": "c", "SInt8": "b", "UInt8": "B", "SInt16": "h", "short": "h", "UInt16": "H",
+        "unsigned short": "H", "int": "i", "SInt32": "i", "UInt32": "I", "unsigned int": "I", "Type*": "i",
+        "float": "f", "double": "d", "SInt64": "q", "long long": "q", "UInt64": "Q", "unsigned long long": "Q",
+        "FileSize": "Q"}
+
+
+def read_value(r, node):
+    if node.type == "string":
+        n = r.u("i"); v = r.b[r.p:r.p + n].decode("utf-8", "replace"); r.p += n
+        r.align(); return v
+    if node.type in PRIM:
+        v = r.u(PRIM[node.type])
+        if node.type == "char": v = v.decode("latin-1")
+    elif node.array or (node.kids and node.kids[0].array):
+        arr = node if node.array else node.kids[0]
+        n = r.u("i")
+        if n < 0 or n > 10_000_000: raise ValueError("bad array size")
+        item = arr.kids[1]
+        if item.type in ("UInt8", "char", "SInt8") and not item.kids:
+            v = r.b[r.p:r.p + n]; r.p += n
+        else:
+            v = [read_value(r, item) for _ in range(n)]
+        if arr is not node and arr.flags & 0x4000: r.align()
+    elif node.type == "TypelessData":
+        n = r.u("i"); v = r.b[r.p:r.p + n]; r.p += n
+    else:
+        v = {k.name: read_value(r, k) for k in node.kids}
+    if node.flags & 0x4000: r.align()
+    return v
+
+
+def guid_hex(b):
+    return "".join("%x%x" % (c & 15, c >> 4) for c in b)
+
+
+def parse(data):
+    """-> (externals [guid hex], objects [(pathID, classID, tree, bytes)], little-endian) or None."""
+    h = R(data)
+    msize, fsize, v, doff = h.u("I"), h.u("I"), h.u("I"), h.u("I")
+    if v < 15 or v > 23: return None
+    le = data[16] == 0
+    h.p = 20
+    if v >= 22:
+        msize, fsize, doff = h.u("I"), h.u("q"), h.u("q"); h.u("q")
+    r = R(data, le); r.p = h.p
+    r.cstr(); r.u("i"); has_tree = r.u("?")
+    if not has_tree: return None
+    types = []
+    for _ in range(r.u("i")):
+        cid = r.u("i")
+        if v >= 16: r.u("B")
+        if v >= 17: r.u("h")
+        if (v < 16 and cid < 0) or (v >= 16 and cid == 114): r.p += 16
+        r.p += 16
+        tree = _read_tree(r, v)
+        if v >= 21: k = r.u("i"); r.p += 4 * k
+        types.append((cid, tree))
+    objs = []
+    for _ in range(r.u("i")):
+        r.align(); pid = r.u("q")
+        start = r.u("q") if v >= 22 else r.u("I")
+        size = r.u("I"); ti = r.u("i")
+        if v < 17:
+            cid = r.u("H"); r.u("h")
+            if v >= 15: r.u("B")
+            tree = next((t for c, t in types if c == ti), None)
+        else:
+            cid, tree = types[ti]
+        if tree is not None:
+            objs.append((pid, cid, tree, data[doff + start: doff + start + size]))
+    for _ in range(r.u("i")):
+        r.u("i"); r.align(); r.u("q")
+    ext = []
+    for _ in range(r.u("i")):
+        r.cstr(); g = r.b[r.p:r.p + 16]; r.p += 16; r.u("i"); r.cstr()
+        ext.append(guid_hex(g))
+    return ext, objs, le
+
+
+def objects(data):
+    """Yield (pathID, classID, dict) for every object, read through its type tree."""
+    res = parse(data)
+    if not res: return None
+    ext, objs, le = res
+    out = []
+    for pid, cid, tree, b in objs:
+        try:
+            out.append((pid, cid, read_value(R(b, le), tree)))
+        except Exception:
+            out.append((pid, cid, None))
+    return ext, out
+
+
+# ---------------------------------------------------------------- text (YAML) scenes and prefabs
+_DOC = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n(.*?)(?=^--- !u!|\Z)", re.S | re.M)
+_REF = re.compile(r"\{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}))?")
+
+
+def _yaml_scalar(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"": return v[1:-1]
+    if re.fullmatch(r"-?\d+", v): return int(v)
+    if re.fullmatch(r"-?\d*\.\d+(e[-+]?\d+)?", v): return float(v)
+    return v
+
+
+def yaml_objects(text):
+    """Same shape as objects(): externals list + (pathID, classID, dict). PPtrs keep a 'guid' key instead of a file index."""
+    out = []
+    for cid, pid, stripped, body in _DOC.findall(text):
+        if stripped: continue
+        d = {}
+        lines = body.split("\n")[1:]
+        for i, line in enumerate(lines):
+            m = re.match(r"^  (\w+):(?: (.*))?$", line)
+            if not m: continue
+            k, v = m.group(1), m.group(2)
+            if v is None:
+                nxt = lines[i + 1] if i + 1 < len(lines) else ""
+                if not nxt.startswith(("   ", "  - ")):
+                    d[k] = ""; continue   # "field:" with nothing after it is an empty string
+                if k == "m_Modification" or k == "m_Modifications":
+                    mods, cur = [], None
+                    for l2 in lines[i + 1:]:
+                        if re.match(r"^  \w", l2): break
+                        t = re.match(r"^\s*- target: (.*)$", l2)
+                        if t:
+                            r = _REF.search(t.group(1)); cur = {"target": {"m_PathID": int(r.group(1)) if r else 0}}
+                            mods.append(cur); continue
+                        f = re.match(r"^\s+(propertyPath|value): ?(.*)$", l2)
+                        if f and cur is not None: cur[f.group(1)] = str(_yaml_scalar(f.group(2)))
+                    d["m_Modification"] = {"m_Modifications": mods}
+                continue
+            r = _REF.match(v)
+            if r:
+                d[k] = {"m_FileID": 0, "m_PathID": int(r.group(1)), "guid": r.group(2)}
+            else:
+                d[k] = _yaml_scalar(v)
+        out.append((int(pid), int(cid), d))
+    return [], out
+
+
+# ---------------------------------------------------------------- field values of project components
+BASE_KEYS = {"m_ObjectHideFlags", "m_PrefabParentObject", "m_PrefabInternal", "m_CorrespondingSourceObject",
+             "m_PrefabInstance", "m_PrefabAsset", "m_GameObject", "m_Enabled", "m_EditorHideFlags", "m_Script",
+             "m_Name", "m_EditorClassIdentifier"}
+
+
+def component_fields(data):
+    """-> (components [(object path, script guid, {field: simple value})], prefab overrides [(prefab guid, propertyPath, value)])"""
+    res = yaml_objects(data.decode("utf-8", "replace")) if data[:5] == b"%YAML" else objects(data)
+    if not res: return None
+    ext, objs = res
+    def guid_of(pp):
+        if not isinstance(pp, dict): return None
+        if pp.get("guid"): return pp["guid"]
+        fid = pp.get("m_FileID", 0)
+        return ext[fid - 1] if 0 < fid <= len(ext) else None
+    by = {pid: (cid, v) for pid, cid, v in objs if v is not None}
+    go_name = {pid: v.get("m_Name", "") for pid, (cid, v) in by.items() if cid == 1}
+    go_tf = {}; tf_parent = {}
+    for pid, (cid, v) in by.items():
+        if cid in (4, 224):
+            g = v.get("m_GameObject", {}).get("m_PathID"); go_tf[g] = pid
+            tf_parent[pid] = v.get("m_Father", {}).get("m_PathID", 0)
+    def path(g):
+        names, t, seen = [go_name.get(g, "?")], go_tf.get(g), set()
+        while t and tf_parent.get(t) and t not in seen:
+            seen.add(t); t = tf_parent[t]
+            pg = next((k for k, x in go_tf.items() if x == t), None)
+            if pg is None: break
+            names.append(go_name.get(pg, "?"))
+        return "/".join(reversed(names))
+    comps, overrides = [], []
+    for pid, (cid, v) in by.items():
+        if cid == 114:
+            g = guid_of(v.get("m_Script"))
+            if not g: continue
+            fields = {k: x for k, x in v.items() if k not in BASE_KEYS and isinstance(x, (str, int, float, bool))}
+            comps.append((path(v.get("m_GameObject", {}).get("m_PathID")), g, fields))
+        elif cid == 1001:
+            src = guid_of(v.get("m_SourcePrefab") or v.get("m_ParentPrefab"))
+            for m in v.get("m_Modification", {}).get("m_Modifications", []) or []:
+                if isinstance(m, dict) and m.get("propertyPath"):
+                    overrides.append((src, m["propertyPath"], m.get("value", "")))
+    return comps, overrides
+
+# ================================================================ facts
 
 # Folders treated as third-party: their scripts/prefabs are not reported (edit to taste).
 THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
@@ -173,6 +439,34 @@ for p, text in sorted(code_src.items()):
     for n in named:
         named_by.setdefault(n, set()).add(p)
 
+# ---- field values: string fields of project scripts that hold scene names (or are named *scene*)
+script_name = {g: os.path.basename(p)[:-3] for g, p in scripts.items()}
+field_rows, overrides, unread = [], [], []   # (container, object path, script, fields); (container, prefab, path, value)
+for c in scenes + sorted(proj_prefabs.values()):
+    try:
+        res = component_fields(open(os.path.join(root, c), "rb").read())
+    except Exception:
+        res = None
+    if res is None:
+        unread.append(c); continue
+    comps, ovs = res
+    for opath, g, f in comps:
+        if g in proj_scripts: field_rows.append((c, opath, script_name[g], f))
+    for g, pp, val in ovs:
+        last = pp.split(".")[-1]
+        if val in scene_names or re.search("scene", last, re.I):
+            overrides.append((c, os.path.basename(prefabs[g])[:-7] if g in prefabs else "a prefab", pp, val))
+scene_fields = {}   # (script, field) -> [(container, object path, value, all fields)]
+for c, opath, cls, f in field_rows:
+    for k, val in f.items():
+        if isinstance(val, str) and (val in scene_names or re.search("scene", k, re.I)):
+            scene_fields.setdefault((cls, k), []).append((c, opath, val, f))
+nav = {}   # script -> (prev field, next field) for scripts with both
+for cls in {c for c, _ in scene_fields}:
+    ks = [k for c, k in scene_fields if c == cls]
+    pk = [k for k in ks if re.search("prev", k, re.I)]; nk = [k for k in ks if re.search("next", k, re.I)]
+    if pk and nk: nav[cls] = (pk[0], nk[0])
+
 # ---- write
 L = []
 w = L.append
@@ -229,6 +523,74 @@ if lonely:
     w("\nNo other scene, prefab or script names these (unreachable by name, or entered another way): "
       + ", ".join(f"`{n}`" + (" (not in the build)" if n not in enabled else "") for n in lonely))
 
+w("\n## Scene fields (values read from the scene and prefab files)\n")
+w("String fields of project scripts that hold a scene name or are named like one (`*scene*`), as saved in the files. "
+  "These are the Inspector values; code can still change them at runtime.\n")
+def cname(c): return sname(c) if c.endswith(".unity") else f"{os.path.basename(c)} (prefab)"
+def short(v): return f"`{v}`" if v != "" else "*empty*"
+for cls, (pk, nk) in sorted(nav.items()):
+    rows = {}
+    for c, opath, k, f in field_rows:
+        if k == cls: rows.setdefault(c, (opath, f))
+    cols = [k for k, v in next(iter(rows.values()))[1].items() if k not in (pk, nk)]
+    w(f"### Page order from `{cls}` (`{pk}` / `{nk}`)\n")
+    w("| Scene | Object | " + f"{pk} | {nk} | " + " | ".join(cols) + " |")
+    w("|---" * (4 + len(cols)) + "|")
+    for c in sorted(rows, key=lambda x: natural(cname(x))):
+        opath, f = rows[c]
+        w(f"| {cname(c)} | {opath} | {short(f.get(pk, ''))} | {short(f.get(nk, ''))} | "
+          + " | ".join(str(f.get(k, '')) for k in cols) + " |")
+    by_scene = {sname(c): f for c, (o, f) in rows.items() if c.endswith(".unity")}
+    starts = [n for n, f in by_scene.items() if f.get(pk, "") not in by_scene]
+    for st in sorted(starts, key=natural):
+        chain, n = [st], by_scene[st].get(nk, "")
+        while n in by_scene and n not in chain:
+            chain.append(n); n = by_scene[n].get(nk, "")
+        tail = f" \u2192 `{n}`" if n and n not in chain else (" \u2192 (loops back)" if n in chain else "")
+        w(f"\n- Following `{nk}` from `{st}` ({len(chain)} scenes): " + " \u2192 ".join(f"`{x}`" for x in chain) + tail)
+    bad = []
+    for n, f in sorted(by_scene.items(), key=lambda x: natural(x[0])):
+        nx = f.get(nk, "")
+        if nx in by_scene and by_scene[nx].get(pk, "") != n:
+            bad.append(f"`{n}`.{nk} = `{nx}`, but `{nx}`.{pk} = {short(by_scene[nx].get(pk, ''))}")
+        if nx and nx not in scene_names: bad.append(f"`{n}`.{nk} = `{nx}`, which is not a scene in the project")
+    off = [n for n in by_scene if enabled and n not in enabled and any(f.get(nk) == n for f in by_scene.values())]
+    for n in sorted(off, key=natural): bad.append(f"`{n}` is reached by `{nk}` but is not enabled in Build Settings")
+    unreached = [n for n in by_scene if n not in starts and not any(f.get(nk) == n for f in by_scene.values())]
+    for n in sorted(unreached, key=natural): bad.append(f"`{n}` has a `{cls}` but no scene's `{nk}` points to it")
+    w("- Mismatches: " + ("none" if not bad else ""))
+    for b in bad: w(f"  - {b}")
+    w("")
+other = [(k, v) for k, v in scene_fields.items() if not (k[0] in nav and k[1] in nav[k[0]])]
+if other:
+    w("### Other scene fields\n")
+for (cls, k), vals in sorted(other):
+    containers = {c for c, *_ in vals}
+    where = f"{len(vals)} component{'s' if len(vals) != 1 else ''} in {len(containers)} file{'s' if len(containers) != 1 else ''}"
+    if all(v == "" for _, _, v, _ in vals):
+        w(f"- `{cls}.{k}`: empty in all {where}"); continue
+    if all(c.endswith(".unity") and v == sname(c) for c, _, v, _ in vals):
+        w(f"- `{cls}.{k}`: always the scene it is in ({where})"); continue
+    w(f"- `{cls}.{k}` ({where}):")
+    groups = {}
+    for c, opath, v, _ in vals:
+        if v == "" or (c.endswith(".unity") and v == sname(c)): continue
+        groups.setdefault(c, []).append(f"{opath.split('/')[-1]} \u2192 `{v}`")
+    for c in sorted(groups, key=lambda x: natural(cname(x))):
+        items = sorted(groups[c], key=natural)
+        w(f"  - {cname(c)}: " + ", ".join(items[:40]) + (f", ...and {len(items) - 40} more" if len(items) > 40 else ""))
+    rest = [v for c, _, v, _ in vals if v == "" or (c.endswith(".unity") and v == sname(c))]
+    if rest: w(f"  - the other {len(rest)} are empty or name their own scene")
+if overrides:
+    w("\n### Prefab instances that override a scene field\n")
+    for c, pf, pp, val in sorted(overrides, key=lambda x: (natural(cname(x[0])), x[2])):
+        w(f"- {cname(c)}: `{pf}` instance sets `{pp}` = {short(val)}")
+if not scene_fields and not overrides:
+    w("- no project script stores a scene name in a field")
+if unread:
+    w(f"\nNot read (no type information, e.g. saved by a player build or an unsupported version): "
+      + ", ".join(f"`{x}`" for x in unread[:10]) + (f" and {len(unread) - 10} more" if len(unread) > 10 else ""))
+
 w("\n## Scenes named in code\n")
 w("Scene names that project scripts load or mention. Scripts that load from a variable get the name from a field "
   "(often set in the Inspector, so it lives in the scene or prefab data above) or from another script.\n")
@@ -262,7 +624,7 @@ new_text = "\n".join(L) + "\n"
 def without_stamp(t):  # the "Generated ... on <date>" line alone must not count as a change
     return re.sub(r"^(Generated by `[^`]*`) on [0-9: -]+\. ", r"\1. ", t, flags=re.M)
 old_text = open(out_path, errors="ignore").read() if os.path.exists(out_path) else None
-os.makedirs(os.path.dirname(out_path), exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 if old_text is not None and without_stamp(old_text) == without_stamp(new_text):
     os.utime(out_path, None)   # same facts: leave the file (no git change), just mark it as checked now
     print(f"Unchanged {rel(out_path)}: {len(scenes)} scenes, {len(prefab_refs)} prefabs, {len(proj_scripts)} project scripts.")

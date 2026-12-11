@@ -7,3 +7,4 @@ Verified facts about mlp-movie for graders:
 - IronSourceAdManager / IAPManager / AdManager / PurchaseManager exist only in SplashScreen.unity (DontDestroyOnLoad).
 - StoryTimeAnimator wrapper exists (StoryTimeEvent.StoryTimeObject<Animator>).
 - PageNavigationButton.cs uses CRLF line endings.
+- StoryTimeController.nextSceneName (and nextSceneAssetBundle) is empty in all 286 components in every scene and prefab (read from the files by kit 0.9.0). Page navigation is CarouselInformation.nextName/prevName plus the CarouselButton targets in Scene Selection - Canvas.prefab.

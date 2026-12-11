@@ -1,4 +1,5 @@
-<!-- No commit line needed: the commit that added an entry is looked up from git automatically. -->
+<!-- Easiest: bash .ai/bin/ai-log.sh log "<title>" "<path> - <what changed and why>" ... [--why "<why>"] writes this for you.
+     No commit line needed: the commit that added an entry is looked up from git automatically. -->
 ## YYYY-MM-DD HH:MM - <short task title>
 - **Agent:** <e.g. Claude Code (claude-opus-5-5)>
 - **Requested by:** <person or ticket>

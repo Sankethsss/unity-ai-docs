@@ -12,6 +12,9 @@
 # For agents without hooks (Codex, Copilot, Windsurf, Aider, ...), AGENTS.md tells them to run:
 #   brief        the session summary (what the SessionStart hook would show)
 #   verify       check uncommitted changes against the changelog/map rules; exit 1 if something's missing
+# Any agent or person:
+#   log "<title>" "<path> - <what changed and why>" ... [--why ..] [--by ..] [--feature ..] [--map ..] [--risks ..]
+#                write a changelog entry below the marker, with the current time (one command instead of editing)
 # Git hooks (any person or tool):
 #   pre-commit   block commits that delete/move files the map lists, or that break the map
 #   commit-msg   block AI-made commits (AI-Agent: trailer or agent co-author) that change project files without
@@ -55,6 +58,8 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
     _d="$(dirname "$_d")"
   done
 fi
+# "log" writes to the project the script was run from (also right in a worktree or a subfolder project)
+[ "$MODE" = log ] && ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)"
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -215,7 +220,8 @@ stale_units() {  # "name<TAB>count" for map files whose listed paths changed in 
   min=$(cut -f1 "$tmp.units" | sort -n | head -n1)
   [ -n "$min" ] || { rm -f "$tmp.units"; return 0; }
   # shellcheck disable=SC2086
-  git -C "$ROOT" log --since="@$min" --format='@%ct' --name-only --relative -- $WATCH_DIRS > "$tmp.log" 2>/dev/null
+  # commits that also added to the changelog are left out: their author was asked to fix the map if needed
+  git -C "$ROOT" log --since="@$min" --format='@%ct' --name-only --relative -- $WATCH_DIRS .ai/AI_CHANGELOG.md > "$tmp.log" 2>/dev/null
   # "ts<TAB>section<TAB>path" for every rooted path; sections of an unsplit map are reported separately
   while IFS="$TAB" read -r fts f; do
     awk -v ts="$fts" -v unit="$(unit_name "$f")" -v ismap="$([ "$f" = "$MAP" ] && echo 1)" '
@@ -229,9 +235,13 @@ stale_units() {  # "name<TAB>count" for map files whose listed paths changed in 
           line = substr(line, RSTART + RLENGTH) } }' "$f"
   done < "$tmp.units" | sort -u > "$tmp.pairs"
   awk -F '\t' -v logf="$tmp.log" '
+    function flush(   i) { if (!logged) for (i = 1; i <= nf; i++) if (!(fl[i] in last) || ts > last[fl[i]]) last[fl[i]] = ts
+                          nf = 0; logged = 0 }
     BEGIN { while ((getline l < logf) > 0) {
-              if (l ~ /^@/) ts = substr(l, 2) + 0
-              else if (l != "" && l !~ /\.meta$/ && (!(l in last) || ts > last[l])) last[l] = ts } }
+              if (l ~ /^@/) { flush(); ts = substr(l, 2) + 0 }
+              else if (l == ".ai/AI_CHANGELOG.md") logged = 1
+              else if (l != "" && l !~ /\.meta$/) fl[++nf] = l }
+            flush() }
     { for (f in last) if (last[f] > $1 && (f == $3 || index(f, $3 "/") == 1) && !((($2) SUBSEP f) in hit)) {
         hit[$2, f] = 1; c[$2]++; if (!($2 in order)) { order[$2] = ++n; name[n] = $2 } } }
     END { for (i = 1; i <= n; i++) print name[i] "\t" c[name[i]] }' "$tmp.pairs"
@@ -390,14 +400,19 @@ config() {  # value of KEY=value in .ai/config, or $2 as the default
   printf '%s' "${v:-$2}"
 }
 
+is_new_file() {  # not in the last commit (or no git to tell): only new files are suggested for the map
+  is_git || return 0
+  ! git -C "$ROOT" cat-file -e "HEAD:$(git_prefix)$1" 2>/dev/null
+}
+
 evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking), NOTE (advice only)
-  local f base e when list missing=() stale=() unmapped=() eol=()
+  local f base e list agent_opt missing=() stale=() unmapped=() eol=()
   PROBLEMS=""; NOTE=""
   for f in "${FILES[@]+"${FILES[@]}"}"; do
     base="$(basename "$f")"
     [ -n "$NEWTEXT" ] && ! printf '%s' "$NEWTEXT" | grep -qF -- "$base" && missing+=("$f")
     if [ -e "$ROOT/$f" ]; then
-      in_map "$f" || unmapped+=("$f")
+      in_map "$f" || ! is_new_file "$f" || unmapped+=("$f")
       e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
     else
       in_map "$f" && stale+=("$f")
@@ -405,33 +420,28 @@ evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking
   done
   if [ ${#FILES[@]} -eq 0 ]; then
     :
-  elif [ -z "$NEWTEXT" ] && [ ${#FILES[@]} -le 2 ]; then
-    when="$(date '+%Y-%m-%d %H:%M')"
-    list=""; for f in "${FILES[@]}"; do list="$list
-- \`$f\` - <what changed and why>"; done
-    PROBLEMS="$PROBLEMS
-You changed project files but did not log them. It's a small change, so a short entry is enough. Add this to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace the <...> placeholders (also update the map if this changes how a feature works or where its files are):
-
-## $when - <short task title>$list
-"
   elif [ -z "$NEWTEXT" ]; then
-    when="$(date '+%Y-%m-%d %H:%M')"
-    list=""; for f in "${FILES[@]:0:40}"; do list="$list
-  - \`$f\` - <what changed>"; done
-    [ ${#FILES[@]} -gt 40 ] && list="$list
-  - ...and $(( ${#FILES[@]} - 40 )) more"
-    PROBLEMS="$PROBLEMS
-You changed project files but did not log them. Add this entry to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace every <...> placeholder:
+    list=""; for f in "${FILES[@]:0:40}"; do list="$list \\
+  \"$f - <what changed>\""; done
+    [ ${#FILES[@]} -gt 40 ] && list="$list \\
+  ...and $(( ${#FILES[@]} - 40 )) more"
+    agent_opt=""   # agents without hooks are asked to name themselves
+    case "${AGENT_NAME:-}" in "<"*) agent_opt=" --agent \"$AGENT_NAME\"" ;; esac
+    if [ ${#FILES[@]} -le 2 ]; then
+      PROBLEMS="$PROBLEMS
+You changed project files but did not log them. It's a small change, so one command is enough (it adds the entry with the current time; put the why in each line):
 
-## $when - <short task title>
-- **Agent:** $AGENT_NAME
-- **Requested by:** <person or ticket>
-- **Feature(s):** <feature names from PROJECT_MAP.md>
-- **Changes:**$list
-- **Why:** <why>
-- **Map updated:** <yes: which feature / no: why not needed>
-- **Follow-ups / risks:** <risks or \"none\">
-"
+bash .ai/bin/ai-log.sh log \"<short task title>\"${list//<what changed>/<what changed and why>}
+
+Don't edit the map unless you added, moved or deleted files, or the map now says something wrong."
+    else
+      PROBLEMS="$PROBLEMS
+You changed project files but did not log them. Log them with one command (it adds the entry with the current time and fills in the agent and the mapped features):
+
+bash .ai/bin/ai-log.sh log \"<short task title>\" --why \"<why>\"$agent_opt$list
+
+Optional: --by \"<person or ticket>\" --risks \"<risks>\" --map \"<yes: which feature / no: why not>\". Or write the entry by hand in the format of .ai/templates/changelog-entry.md."
+    fi
   else
     if [ ${#missing[@]} -gt 0 ]; then
       PROBLEMS="$PROBLEMS
@@ -541,7 +551,7 @@ session_text() {  # the summary shown at session start (and by "brief")
                 grep -oE '^- \[[^]]+\]\(features/' "$MAP" | sed 's/^- \[//; s/\](features\/$//'; } | awk 'NR>1{printf " | "} {printf "%s", $0}')"
     [ -n "$feats" ] && echo "Mapped features: $feats"
     cov="$(coverage_summary)"
-    [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. If your task touches an unmapped file, add it to the right feature."
+    [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. When you add a file, add it to the right feature."
   fi
   if [ -f "$CHANGELOG" ]; then
     recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
@@ -560,6 +570,113 @@ session_text() {  # the summary shown at session start (and by "brief")
     echo; echo "Possibly out of date (files these sections list changed after the section was last updated; verify before relying on them):"
     printf '%s\n' "$outdated" | awk -F '\t' '{ printf "  - %s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
   fi
+}
+
+log_usage() {
+  cat >&2 <<'EOF'
+usage: bash .ai/bin/ai-log.sh log "<short title>" "<path> - <what changed and why>" ["<path> - ..."]
+         [--why "<why>"] [--by "<person or ticket>"] [--feature "<feature names>"]
+         [--map "<yes: which feature / no: why not needed>"] [--risks "<risks or none>"] [--agent "<name (model)>"]
+With 1-2 changes and no --why it writes the short form; otherwise the full entry (then --why is required).
+The time is taken from the clock. Paths are relative to the project root.
+EOF
+}
+
+detect_agent() {  # the agent whose hooks ran most recently (within 12 h), e.g. "Claude Code (claude-opus-5-5)"
+  local d best="" fmt model
+  for d in "$AI"/.state/*/; do
+    [ -f "$d/agent" ] || continue
+    [ -n "$(find "$d/agent" -mmin -720 2>/dev/null)" ] || continue
+    if [ -z "$best" ] || [ "$d/agent" -nt "$best/agent" ]; then best="$d"; fi
+  done
+  [ -n "$best" ] || { printf 'AI agent'; return; }
+  fmt="$(cat "$best/agent")"; model="$(cat "$best/model" 2>/dev/null)"
+  case "$fmt" in cursor) printf 'Cursor' ;; gemini) printf 'Gemini CLI' ;; *) printf 'Claude Code' ;; esac
+  [ -n "$model" ] && printf ' (%s)' "$model"
+}
+
+map_features_for() {  # $1 = path -> names of map files that list it (one per line)
+  local f
+  map_files | while IFS= read -r f; do
+    if [ "$f" = "$MAP" ]; then   # an unsplit map: the "## Feature" section that lists the path
+      awk -v p="\`$1\`" '/^## / { sec = substr($0, 4) } index($0, p) && sec != "" && sec != "Features" && sec != "Project overview" { print sec }' "$f"
+    else
+      grep -qF -- "\`$1\`" "$f" 2>/dev/null && unit_name "$f"
+    fi
+  done
+}
+
+log_entry() {
+  local title="" why="" by="" feature="" mapnote="" risks="" agent="" changes=() a p rest when crlf tmp
+  [ -f "$CHANGELOG" ] || { echo "ai-log: $CHANGELOG not found (is the kit installed here?)" >&2; return 1; }
+  grep -qF -- "$MARKER" "$CHANGELOG" || { echo "ai-log: the line $MARKER is missing from $CHANGELOG" >&2; return 1; }
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --why) why="${2:-}"; shift 2 ;;  --by) by="${2:-}"; shift 2 ;;  --feature) feature="${2:-}"; shift 2 ;;
+      --map) mapnote="${2:-}"; shift 2 ;;  --risks) risks="${2:-}"; shift 2 ;;  --agent) agent="${2:-}"; shift 2 ;;
+      -h|--help) log_usage; return 1 ;;
+      --*) echo "ai-log: unknown option $1" >&2; log_usage; return 1 ;;
+      *) if [ -z "$title" ]; then title="$1"; else changes+=("$1"); fi; shift ;;
+    esac
+  done
+  [ -n "$title" ] && [ ${#changes[@]} -gt 0 ] || { log_usage; return 1; }
+  for a in "$title" "$why" "$by" "$feature" "$mapnote" "$risks" "${changes[@]}"; do
+    case "$a" in *"<"*">"*) echo "ai-log: replace the <...> placeholder in: $a" >&2; return 1 ;; esac
+  done
+  case "$title" in *"
+"*) echo "ai-log: the title must be one line" >&2; return 1 ;; esac
+  # "path - text": the path comes first and is put in backticks
+  local paths=() texts=()
+  for a in "${changes[@]}"; do
+    case "$a" in
+      *" - "*) p="${a%% - *}"; rest="${a#* - }" ;;
+      *) echo "ai-log: write each change as \"<path> - <what changed>\": $a" >&2; return 1 ;;
+    esac
+    p="${p#\`}"; p="${p%\`}"; p="$(norm_path "$p")"
+    case "$p" in /*|[a-z]:/*) p="$(to_rel "$p")" ;; *) p="${p#./}" ;; esac
+    [ -n "$rest" ] || { echo "ai-log: say what changed in $p" >&2; return 1; }
+    [ -e "$ROOT/$p" ] || echo "ai-log: note: $p does not exist (fine if you deleted or moved it)" >&2
+    paths+=("$p"); texts+=("$rest")
+  done
+  local short=""; [ ${#changes[@]} -le 2 ] && [ -z "$why$by$feature$mapnote$risks" ] && short=1
+  if [ -z "$short" ] && [ -z "$why" ]; then
+    echo "ai-log: add --why \"<why>\" (needed with more than 2 changes or any other option)" >&2; return 1
+  fi
+  if [ -z "$short" ]; then
+    if [ -z "$feature" ]; then
+      feature="$(for p in "${paths[@]}"; do map_features_for "$p"; done | awk '!seen[$0]++' | paste -sd, - | sed 's/,/, /g')"
+    fi
+    if [ -z "$mapnote" ]; then
+      if is_git && [ -n "$(git -C "$ROOT" status --porcelain -- "$MAP" "$FEATURES" 2>/dev/null)" ]; then mapnote="yes"
+      else mapnote="no: not affected"; fi
+    fi
+  fi
+  when="$(date '+%Y-%m-%d %H:%M')"
+  tmp="$AI/.state/log.$$"; mkdir -p "$AI/.state"
+  {
+    printf '## %s - %s\n' "$when" "$title"
+    if [ -n "$short" ]; then
+      for a in "${!paths[@]}"; do printf -- '- `%s` - %s\n' "${paths[$a]}" "${texts[$a]}"; done
+    else
+      printf -- '- **Agent:** %s\n' "${agent:-$(detect_agent)}"
+      printf -- '- **Requested by:** %s\n' "${by:-not given}"
+      printf -- '- **Feature(s):** %s\n' "${feature:-none mapped}"
+      printf -- '- **Changes:**\n'
+      for a in "${!paths[@]}"; do printf -- '  - `%s` - %s\n' "${paths[$a]}" "${texts[$a]}"; done
+      printf -- '- **Why:** %s\n' "$why"
+      printf -- '- **Map updated:** %s\n' "$mapnote"
+      printf -- '- **Follow-ups / risks:** %s\n' "${risks:-none}"
+    fi
+  } > "$tmp"
+  crlf=""; [ "$(head -c 4096 "$CHANGELOG" | cr_count)" -gt 0 ] && crlf=1
+  awk -v m="$MARKER" -v ef="$tmp" -v crlf="$crlf" '
+    { print }
+    !done && index($0, m) == 1 {
+      cr = crlf ? "\r" : ""
+      print cr; while ((getline l < ef) > 0) print l cr; done = 1 }' "$CHANGELOG" > "$tmp.new" \
+    && cat "$tmp.new" > "$CHANGELOG"
+  rm -f "$tmp" "$tmp.new"
+  echo "Logged in .ai/AI_CHANGELOG.md: ## $when - $title"
 }
 
 emit_quiet() {  # a hook with nothing to say, in the agent's format
@@ -741,6 +858,10 @@ brief)
   session_text
   ;;
 
+log)
+  shift; log_entry "$@" || exit 1
+  ;;
+
 verify)
   verify || exit 1
   ;;
@@ -800,7 +921,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac
