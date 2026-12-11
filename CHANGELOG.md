@@ -6,6 +6,13 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.10.0 (2026-12-11)
+
+### Added
+- **Missing scripts and broken references in the generated facts.** A new section lists, per project scene and prefab, components whose script no longer exists ("Missing (Mono Script)", including empty script slots) and fields that point to a deleted asset, with the object path and field. When a missing script's saved fields match an existing script, it names that script (its `.meta` guid probably changed). Prefab instances whose prefab was deleted, or that override a field with a deleted asset, are listed too. Package assets are recognised from `Library/PackageCache`, with their IDs cached in `.ai/.state/package-guids.txt`. Without that folder only empty script slots are checked, and the section says so. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported. On mlp-movie it finds `AgeGate` on 4 prefabs under an old guid (the script's `.meta` was regenerated), 3 other missing scripts, deleted sprites on the page-1 actors and the prototype levels, a deleted font in the credits and a deleted skybox in Carousel12.
+
+---
+
 ## 0.9.0 (2026-12-11)
 
 From the second benchmark (Haiku): documentation upkeep made code tasks cost 21–31% more tokens, and agents without docs got page wiring wrong. This version makes logging cheaper and the facts more exact.

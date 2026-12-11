@@ -162,6 +162,8 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 **Scene fields:** the values of string fields that hold a scene name or are named `*scene*`, read with each file's type tree (text files, and binary files saved by the Unity Editor 5.x to 6; files without type trees are listed as not read). A script with both a `next…` and a `prev…` scene field gets a **page-order table** (every simple field of that component, per scene), the chain followed from the first page, and **mismatches**: A's next is B but B's prev isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. Other scene fields are summarised (e.g. `StoryTimeController.nextSceneName: empty in all 286 components`), and so are prefab instances that override a scene field.
 
+**Missing scripts and broken references:** components whose script no longer exists ("Missing (Mono Script)" in the Inspector, including empty script slots) and fields that point to a deleted asset, in project scenes and prefabs, with the object path and field (e.g. `Prototype Level/FG_Twilight › SpriteRenderer.m_Sprite`). When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. Package assets are known from `Library/PackageCache` (their IDs are cached in `.ai/.state/package-guids.txt`); without that folder only empty script slots are checked. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported.
+
 **Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("Title")`), that name scenes in strings or constants (a prefix such as `"Carousel"` shows as the `Carousel*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
 
 ## Fail-safe
@@ -174,7 +176,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-233 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+247 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

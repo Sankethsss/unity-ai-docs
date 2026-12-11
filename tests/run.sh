@@ -346,6 +346,50 @@ if ! skip; then
   has  "flags a next/prev mismatch"                   "$F" "\`Level2\`.nextScene = \`Level3\`, but \`Level3\`.prevScene = \`Level1\`"
   has  "flags pages that aren't enabled in the build" "$F" "\`Level2\` is reached by \`nextScene\` but is not enabled in Build Settings"
   has  "reports always-empty scene fields"            "$F" "\`Loader.targetScene\`: empty in all 3 components in 3 files"
+  has  "no missing scripts in a clean project"        "$F" "- none found in 3 scenes and 0 prefabs"
+fi
+
+section "brokenrefs"
+if ! skip; then
+  P=$(new_project brokenrefs)
+  printf 'using UnityEngine;\npublic class Health : MonoBehaviour { public int maxHealth; public float regen; public string label; }\n' > "$P/Assets/Scripts/Health.cs"
+  printf 'fileFormatVersion: 2\nguid: 66666666666666666666666666666666\n' > "$P/Assets/Scripts/Health.cs.meta"
+  mkdir -p "$P/Assets/Art"; printf 'x' > "$P/Assets/Art/hero.png"
+  printf 'fileFormatVersion: 2\nguid: 77777777777777777777777777777777\n' > "$P/Assets/Art/hero.png.meta"
+  go() {  # $1 id, $2 name, $3 parent transform id
+    printf -- '--- !u!1 &%s\nGameObject:\n  m_Component:\n  - component: {fileID: %s1}\n  m_Name: %s\n--- !u!4 &%s1\nTransform:\n  m_GameObject: {fileID: %s}\n  m_Father: {fileID: %s}\n' "$1" "$1" "$2" "$1" "$1" "$3"
+  }
+  {
+    printf '%%YAML 1.1\n'
+    go 10 Player 0; go 20 Body 101
+    # a script whose .meta guid changed (same fields as Health.cs), on Player
+    printf -- '--- !u!114 &11\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}\n  maxHealth: 5\n  regen: 0.5\n'
+    # a sprite that exists, one that was deleted (in a nested list), and a built-in one, on Body
+    printf -- '--- !u!212 &21\nSpriteRenderer:\n  m_GameObject: {fileID: 20}\n  m_Sprite: {fileID: 21300000, guid: 77777777777777777777777777777777, type: 3}\n  m_Materials:\n  - {fileID: 10754, guid: 0000000000000000f000000000000000, type: 0}\n  - {fileID: 2100000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 2}\n'
+    # an old UnityEngine.UI.dll Image (Unity maps it to the UI package): not missing
+    printf -- '--- !u!114 &22\nMonoBehaviour:\n  m_GameObject: {fileID: 20}\n  m_Script: {fileID: -765806418, guid: f70555f144d8491a825f0804e09c671c, type: 3}\n  m_Sprite: {fileID: 21300000, guid: cccccccccccccccccccccccccccccccc, type: 3}\n'
+    # an empty script slot
+    printf -- '--- !u!114 &23\nMonoBehaviour:\n  m_GameObject: {fileID: 20}\n  m_Script: {fileID: 0}\n'
+  } > "$P/Assets/Scenes/Main.unity"
+  install_kit "$P"; F="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "missing script, with its object path"         "$F" "\`Player\` has a missing script (guid \`aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\`)"
+  has  "names the script whose .meta guid changed"     "$F" "\`Assets/Scripts/Health.cs\` declares the fields it saved"
+  has  "empty script slot"                             "$F" "\`Player/Body\` has a missing script"
+  has  "deleted asset in a list field"                 "$F" "\`Player/Body\` › \`SpriteRenderer.m_Materials\` points to a deleted asset (guid \`bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\`)"
+  has  "old UI library component is named"             "$F" "\`Player/Body\` › \`Image.m_Sprite\` points to a deleted asset (guid \`cccccccccccccccccccccccccccccccc\`)"
+  hasnt "old UI library script is not missing"         "$F" "guid \`f70555f144d8491a825f0804e09c671c\`"
+  hasnt "built-in resources are not missing"           "$F" "0000000000000000f000000000000000"
+  hasnt "existing assets are not missing"              "$F" "77777777777777777777777777777777"
+  mkdir -p "$P/Packages"; printf '{"dependencies":{"com.unity.ugui":"2.0.0"}}\n' > "$P/Packages/manifest.json"
+  cli "$P" unity-facts >/dev/null; F="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "without PackageCache, says refs weren't checked" "$F" "\`Library/PackageCache\` is missing"
+  has  "without PackageCache, empty slots still found"   "$F" "\`Player/Body\` has a missing script"
+  hasnt "without PackageCache, no guessed missing refs"  "$F" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mkdir -p "$P/Library/PackageCache/com.unity.ugui@1/Runtime"; printf 'x' > "$P/Library/PackageCache/com.unity.ugui@1/Runtime/M.mat"
+  printf 'fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$P/Library/PackageCache/com.unity.ugui@1/Runtime/M.mat.meta"
+  cli "$P" unity-facts >/dev/null; F="$(cat "$P/.ai/generated/unity-facts.md")"
+  hasnt "package assets are not missing"               "$F" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  has  "package guids are cached"                      "$(head -1 "$P/.ai/.state/package-guids.txt")" "com.unity.ugui@1"
 fi
 
 # ---------------------------------------------------------------- changelog + map tools

@@ -12,7 +12,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 
 - **A project map** (`.ai/PROJECT_MAP.md`, optionally split into `.ai/features/*.md`): where each feature lives (scripts, prefabs, scenes, data), how to extend it, and what silently breaks. Agents read it before they start, instead of searching the whole project.
 - **An AI changelog** (`.ai/AI_CHANGELOG.md`): every change an agent makes, with the files it touched and why. Old entries are archived by month.
-- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which, the values of scene-name fields (next/previous page, button targets) with the page order and any mismatches, and which scripts load scenes. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
+- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which, the values of scene-name fields (next/previous page, button targets) with the page order and any mismatches, which scripts load scenes, and missing scripts and references to deleted assets. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
 In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).

@@ -11,6 +11,7 @@ What it finds, by scanning scene and prefab files for script/prefab asset IDs
   - project MonoBehaviours attached nowhere (dead-code candidates)
   - field values that hold scene names (next/previous page, button targets), with the page order and mismatches.
     Read with each file's type tree: text files, and binary files saved by the Unity Editor 5.x to 6.
+  - missing scripts and fields that point to deleted assets (package assets are known from Library/PackageCache)
 """
 import os, re, struct, sys, time
 
@@ -178,16 +179,16 @@ def parse(data):
 
 
 def objects(data):
-    """Yield (pathID, classID, dict) for every object, read through its type tree."""
+    """-> (externals [guid hex], [(pathID, classID, type name, dict or None)]), read through each type tree."""
     res = parse(data)
     if not res: return None
     ext, objs, le = res
     out = []
     for pid, cid, tree, b in objs:
         try:
-            out.append((pid, cid, read_value(R(b, le), tree)))
+            out.append((pid, cid, tree.type, read_value(R(b, le), tree)))
         except Exception:
-            out.append((pid, cid, None))
+            out.append((pid, cid, tree.type, None))
     return ext, out
 
 
@@ -205,11 +206,13 @@ def _yaml_scalar(v):
 
 
 def yaml_objects(text):
-    """Same shape as objects(): externals list + (pathID, classID, dict). PPtrs keep a 'guid' key instead of a file index."""
+    """Same shape as objects(): externals list + (pathID, classID, type, dict). PPtrs keep a 'guid' key instead of a
+    file index, and '__refs' lists every reference to another asset as (field path, guid)."""
     out = []
     for cid, pid, stripped, body in _DOC.findall(text):
         if stripped: continue
-        d = {}
+        d = {"__refs": _yaml_refs(body)}
+        typ = body.split("\n", 1)[0].strip().rstrip(":")
         lines = body.split("\n")[1:]
         for i, line in enumerate(lines):
             m = re.match(r"^  (\w+):(?: (.*))?$", line)
@@ -236,18 +239,49 @@ def yaml_objects(text):
                 d[k] = {"m_FileID": 0, "m_PathID": int(r.group(1)), "guid": r.group(2)}
             else:
                 d[k] = _yaml_scalar(v)
-        out.append((int(pid), int(cid), d))
+        out.append((int(pid), int(cid), typ, d))
     return [], out
+
+
+_GREF = re.compile(r"\{fileID: -?\d+, guid: ([0-9a-f]{32})")
+
+
+def _yaml_refs(body):
+    out, stack = [], []   # stack of (indentation, key) down to the current line
+    for line in body.split("\n")[1:]:
+        m = re.match(r"^( *)(- )?(\w[\w ]*?):( |$)", line)
+        if m:
+            ind = len(m.group(1)) + (2 if m.group(2) else 0)
+            while stack and stack[-1][0] >= ind: stack.pop()
+            stack.append((ind, m.group(3)))
+        for g in _GREF.finditer(line):
+            out.append((".".join(k for _, k in stack), g.group(1)))
+    return out
 
 
 # ---------------------------------------------------------------- field values of project components
 BASE_KEYS = {"m_ObjectHideFlags", "m_PrefabParentObject", "m_PrefabInternal", "m_CorrespondingSourceObject",
              "m_PrefabInstance", "m_PrefabAsset", "m_GameObject", "m_Enabled", "m_EditorHideFlags", "m_Script",
-             "m_Name", "m_EditorClassIdentifier"}
+             "m_Name", "m_EditorClassIdentifier", "__refs"}
+BUILTIN_GUID = re.compile(r"^0{16}[0-9a-f]0{15}$")   # Unity's built-in resources (default sprites, shaders, ...)
+# The old UnityEngine.UI.dll (Unity 4.6 to 2019.1): Unity maps references to it onto the UI package when it loads them
+REMAPPED_GUIDS = {"f70555f144d8491a825f0804e09c671c", "f5f67c52d1564df4a8936ccd202a3bd8"}
+OLD_UI = {-765806418: "Image", 708705254: "Text", 1392445389: "Button", -1862395651: "EventTrigger"}   # its class IDs
 
 
-def component_fields(data):
-    """-> (components [(object path, script guid, {field: simple value})], prefab overrides [(prefab guid, propertyPath, value)])"""
+def _pptrs(v, path, out):  # every (field path, PPtr) inside a binary object's value
+    if isinstance(v, dict):
+        if len(v) == 2 and "m_FileID" in v and "m_PathID" in v:
+            out.append((path, v)); return
+        for k, x in v.items(): _pptrs(x, f"{path}.{k}" if path else k, out)
+    elif isinstance(v, list):
+        for x in v: _pptrs(x, path, out)
+
+
+def component_fields(data, known=None):
+    """-> (components [(object path, script guid, {field: simple value})], prefab overrides [(prefab guid, propertyPath, value)],
+    problems [(where, kind, component, field, guid, saved field names)]: missing scripts (kind "script") and references
+    to assets that no longer exist ("ref", "prefab", "override"). known: {guid: asset path} of every asset; None checks only for empty script slots."""
     res = yaml_objects(data.decode("utf-8", "replace")) if data[:5] == b"%YAML" else objects(data)
     if not res: return None
     ext, objs = res
@@ -256,7 +290,7 @@ def component_fields(data):
         if pp.get("guid"): return pp["guid"]
         fid = pp.get("m_FileID", 0)
         return ext[fid - 1] if 0 < fid <= len(ext) else None
-    by = {pid: (cid, v) for pid, cid, v in objs if v is not None}
+    by = {pid: (cid, v) for pid, cid, t, v in objs if v is not None}
     go_name = {pid: v.get("m_Name", "") for pid, (cid, v) in by.items() if cid == 1}
     go_tf = {}; tf_parent = {}
     for pid, (cid, v) in by.items():
@@ -283,7 +317,44 @@ def component_fields(data):
             for m in v.get("m_Modification", {}).get("m_Modifications", []) or []:
                 if isinstance(m, dict) and m.get("propertyPath"):
                     overrides.append((src, m["propertyPath"], m.get("value", "")))
-    return comps, overrides
+    problems = []   # (object path, kind, component, field, guid, saved field names)
+    gone = lambda g: known is not None and g not in known and not BUILTIN_GUID.match(g) and g not in REMAPPED_GUIDS
+    bad = {i + 1 for i, g in enumerate(ext) if gone(g)}
+    types = {pid: t for pid, cid, t, v in objs}
+    def prefab_name(src):
+        return os.path.basename(known[src])[:-7] if known and src in known else "a prefab"
+    def instance_name(stub):   # an object that stands in for one inside a nested prefab instance
+        v = by.get(stub, (0, {}))[1] or {}
+        inst = by.get((v.get("m_PrefabInstance") or v.get("m_PrefabInternal") or {}).get("m_PathID"), (0, {}))[1] or {}
+        return f"an object of the `{prefab_name(guid_of(inst.get('m_SourcePrefab') or inst.get('m_ParentPrefab')))}` instance"
+    for pid, cid, t, v in objs:
+        if v is None or t == "EditorExtension": continue   # EditorExtension: a stand-in for an object of a nested prefab
+        go = v.get("m_GameObject", {}).get("m_PathID") if isinstance(v.get("m_GameObject"), dict) else None
+        if go in go_name and types.get(go) != "EditorExtension": where = f"`{path(go)}`"
+        elif go and go in by: where = instance_name(go)
+        elif go: where = "an object of a nested prefab instance"   # text files leave out those stand-in objects
+        elif cid == 1: where = f"`{path(pid)}`"
+        else: where = ""
+        sg = guid_of(v.get("m_Script")) if cid == 114 else None
+        comp = os.path.splitext(os.path.basename(known[sg]))[0] if known and sg in known else t
+        if sg in REMAPPED_GUIDS: comp = OLD_UI.get(v["m_Script"].get("m_PathID"), "UI component")
+        if cid == 114 and isinstance(v.get("m_Script"), dict) and (not sg or gone(sg)):
+            saved = tuple(sorted(k for k in v if k not in BASE_KEYS and not k.startswith("m_")))
+            problems.append((where, "script", "", "", sg or "", saved))
+        if cid == 1001:
+            src = guid_of(v.get("m_SourcePrefab") or v.get("m_ParentPrefab"))
+            where = f"the `{prefab_name(src)}` prefab instance"
+        refs = v.get("__refs") if "__refs" in v else None
+        if refs is None:
+            found = []
+            if bad: _pptrs(v, "", found)
+            refs = [(f, ext[pp["m_FileID"] - 1]) for f, pp in found if pp["m_FileID"] in bad]
+        for f, g in refs:
+            if not gone(g) or f == "m_Script" or f.startswith("m_Modification.m_Modifications.target"): continue
+            if cid == 1001 and f in ("m_SourcePrefab", "m_ParentPrefab"): problems.append((where, "prefab", "", "", g, ()))
+            elif cid == 1001: problems.append((where, "override", "", "", g, ()))
+            else: problems.append((where, "ref", comp, f, g, ()))
+    return comps, overrides, sorted(set(problems), key=lambda x: (x[1] != "script", x[0], x[2], x[3], x[4]))
 
 # ================================================================ facts
 
@@ -301,7 +372,7 @@ rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
 third = lambda p: p.startswith(THIRD_PARTY) or "/Editor/" in p or p.startswith("Assets/Editor/")
 
 # ---- asset GUIDs from .meta files
-scripts, prefabs, scenes = {}, {}, []          # guid -> path ; list of scene paths
+scripts, prefabs, scenes, assets = {}, {}, [], {}   # guid -> path ; list of scene paths ; every asset's guid -> path
 for d, dirs, files in os.walk(os.path.join(root, "Assets")):
     for f in files:
         full = os.path.join(d, f)
@@ -312,16 +383,50 @@ for d, dirs, files in os.walk(os.path.join(root, "Assets")):
         if not f.endswith(".meta"):
             continue
         target = f[:-5]
-        if not target.endswith((".cs", ".prefab")):
-            continue
         try:
             m = re.search(r"guid: ([0-9a-f]{32})", open(full, errors="ignore").read(512))
         except OSError:
             continue
         if m:
             p = rel(os.path.join(d, target))
-            (scripts if target.endswith(".cs") else prefabs)[m.group(1)] = p
+            assets[m.group(1)] = p
+            if target.endswith((".cs", ".prefab")):
+                (scripts if target.endswith(".cs") else prefabs)[m.group(1)] = p
 scenes.sort()
+
+def meta_guids(top, out):
+    for d, dirs, files in os.walk(top):
+        for f in files:
+            if f.endswith(".meta"):
+                try: m = re.search(r"guid: ([0-9a-f]{32})", open(os.path.join(d, f), errors="ignore").read(512))
+                except OSError: continue
+                if m: out[m.group(1)] = rel(os.path.join(d, f[:-5]))
+    return out
+
+# package assets: embedded packages in Packages/, downloaded ones in Library/PackageCache (cached by folder names,
+# which change whenever a package version does)
+cache_dir = os.path.join(root, "Library", "PackageCache")
+packages_known = os.path.isdir(cache_dir) or not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
+if os.path.isdir(cache_dir):
+    sig = "|".join(sorted(os.listdir(cache_dir)))
+    cache_file = os.path.join(root, ".ai", ".state", "package-guids.txt")
+    pkg = {}
+    try:
+        lines = open(cache_file, errors="ignore").read().split("\n")
+        if lines[0] == sig: pkg = dict(l.split(" ", 1) for l in lines[1:] if " " in l)
+    except OSError:
+        pass
+    if not pkg:
+        meta_guids(cache_dir, pkg)
+        if os.path.isdir(os.path.join(root, ".ai")):
+            try:
+                os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+                open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in pkg.items()))
+            except OSError:
+                pass
+    assets.update(pkg)
+for d in (os.listdir(os.path.join(root, "Packages")) if os.path.isdir(os.path.join(root, "Packages")) else []):
+    if os.path.isdir(os.path.join(root, "Packages", d)): meta_guids(os.path.join(root, "Packages", d), assets)
 
 def swapped(g):  # binary serialization stores each hex pair nibble-swapped
     return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))
@@ -442,14 +547,16 @@ for p, text in sorted(code_src.items()):
 # ---- field values: string fields of project scripts that hold scene names (or are named *scene*)
 script_name = {g: os.path.basename(p)[:-3] for g, p in scripts.items()}
 field_rows, overrides, unread = [], [], []   # (container, object path, script, fields); (container, prefab, path, value)
+problems = {}   # container -> [(object path, component, field or None, guid or None)]
 for c in scenes + sorted(proj_prefabs.values()):
     try:
-        res = component_fields(open(os.path.join(root, c), "rb").read())
+        res = component_fields(open(os.path.join(root, c), "rb").read(), assets if packages_known else None)
     except Exception:
         res = None
     if res is None:
         unread.append(c); continue
-    comps, ovs = res
+    comps, ovs, probs = res
+    if probs: problems[c] = probs
     for opath, g, f in comps:
         if g in proj_scripts: field_rows.append((c, opath, script_name[g], f))
     for g, pp, val in ovs:
@@ -475,7 +582,8 @@ w(f"Generated by `.ai/bin/ai-unity-facts.py` on {time.strftime('%Y-%m-%d %H:%M')
   "regenerated at session start whenever scenes, prefabs, scripts or Build Settings change. Prefer these facts "
   "over hand-written notes when they disagree.\n")
 w("Found by scanning scene and prefab files for script and prefab asset IDs. It shows *which* project scripts and "
-  "prefabs a scene or prefab uses (third-party folders excluded), not object names, hierarchy or field values.\n")
+  "prefabs a scene or prefab uses (third-party folders excluded); the sections on scene fields and missing scripts "
+  "also read object names and field values.\n")
 if build:
     w(f"## Build Settings{build_note}\n")
     n = 0
@@ -590,6 +698,36 @@ if not scene_fields and not overrides:
 if unread:
     w(f"\nNot read (no type information, e.g. saved by a player build or an unsupported version): "
       + ", ".join(f"`{x}`" for x in unread[:10]) + (f" and {len(unread) - 10} more" if len(unread) > 10 else ""))
+
+w("\n## Missing scripts and broken references\n")
+w("Components whose script file no longer exists (\"Missing (Mono Script)\" in the Inspector) and fields that point to "
+  "an asset that was deleted. Unity loads these without an error: the component does nothing and the field is empty "
+  "at runtime. Checked in project scenes and prefabs.\n")
+def same_fields(saved):   # the project script that declares most of the fields a missing script saved
+    if len(saved) < 2: return []
+    score = {p: sum(1 for k in saved if re.search(r"\b%s\b" % re.escape(k), t)) for p, t in src.items()}
+    best = max(score.values(), default=0)
+    return [p for p, n in score.items() if n == best] if best >= 0.75 * len(saved) else []
+for c in sorted(problems, key=lambda x: natural(x)):
+    w(f"- `{c}`")
+    for i, (where, kind, comp, f, g, saved) in enumerate(problems[c]):
+        if i == 15:
+            w(f"  - ...and {len(problems[c]) - 15} more"); break
+        gtxt = f" (guid `{g}`)" if g else ""
+        if kind == "script":
+            match = same_fields(saved)
+            hint = (f"; `{match[0]}` declares the fields it saved, so that script's `.meta` guid probably changed"
+                    if len(match) == 1 else "")
+            w(f"  - {where} has a missing script{gtxt}{hint}")
+        elif kind == "prefab": w(f"  - {where}: its prefab was deleted{gtxt}")
+        elif kind == "override": w(f"  - {where} overrides a field with a deleted asset{gtxt}")
+        elif where: w(f"  - {where} \u203a `{comp}.{f}` points to a deleted asset{gtxt}")
+        else: w(f"  - `{comp}.{f}` points to a deleted asset{gtxt}")
+if not problems:
+    w(f"- none found in {len(scenes)} scenes and {len(proj_prefabs)} prefabs")
+if not packages_known:
+    w("\nReferences were not checked, only empty script slots: `Library/PackageCache` is missing, so package assets "
+      "can't be told apart from deleted ones. Open the project in Unity once, then run `bash .ai/bin/ai-log.sh unity-facts`.")
 
 w("\n## Scenes named in code\n")
 w("Scene names that project scripts load or mention. Scripts that load from a variable get the name from a field "
