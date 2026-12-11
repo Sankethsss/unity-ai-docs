@@ -13,6 +13,14 @@ It does not see object names, hierarchy or field values.
 """
 import os, re, sys, time
 
+
+def _one_line_errors(kind, err, tb):  # never dump a traceback into an agent's context
+    sys.stderr.write(f"ai-unity-facts: {kind.__name__}: {err}\n")
+    sys.exit(1)
+
+
+sys.excepthook = _one_line_errors
+
 # Folders treated as third-party: their scripts/prefabs are not reported (edit to taste).
 THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
                "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/Unity-Logs-Viewer/",

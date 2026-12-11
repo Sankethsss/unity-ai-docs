@@ -40,8 +40,14 @@ TAB="$(printf '\t')"
 
 # ---------------------------------------------------------------- helpers
 
+# Fail safe: hooks must never break or block a session by accident. They exit 0 on anything unexpected
+# (settings.json also adds "|| true" and a timeout). Only "check" ever blocks, by printing its JSON.
 INPUT=""
-case "$MODE" in session|start|track|check) INPUT="$(cat)" ;; esac
+case "$MODE" in session|start|track|check)
+  INPUT="$(cat)"
+  [ -d "$AI" ] || exit 0          # docs removed or never installed: stay silent
+  trap 'exit 0' TERM INT HUP ;;
+esac
 
 json_field() {  # first "key": "value" in the hook input
   printf '%s' "$INPUT" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -n1 \
@@ -368,7 +374,8 @@ session)
   find "$AI/.state" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
   archive >/dev/null
 
-  facts_msg="$(unity_facts 2>&1 | grep -v '^Wrote ')"
+  facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .claude/hooks/ai-log.sh unity-facts)"
+  facts_msg="$(printf '%s' "$facts_msg" | grep -v '^Wrote ')"
 
   echo "## Project docs (.ai/)"
   echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
