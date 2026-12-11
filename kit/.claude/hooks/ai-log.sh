@@ -25,7 +25,8 @@ RECENT_ENTRIES=5                               # changelog titles shown to the a
 MAX_BLOCKS=2                                   # reminders before letting the agent stop anyway
 
 MODE="${1:-}"
-ROOT="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+ROOT="${CLAUDE_PROJECT_DIR:-$(pwd)}"; ROOT="${ROOT%/}"
+ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
 CHANGELOG="$AI/AI_CHANGELOG.md"
 MAP="$AI/PROJECT_MAP.md"
@@ -64,11 +65,19 @@ norm_path() {  # JSON/Windows path -> forward slashes, C:/ drive form
     -e 's#^/\([a-zA-Z]\)/#\1:/#' -e 's#^\([a-zA-Z]\):/#\1:/#' | awk '{ if ($0 ~ /^[A-Za-z]:\//) $0 = tolower(substr($0,1,1)) substr($0,2); print }'
 }
 
-to_rel() {  # absolute path -> path relative to project root
-  local p root
-  p="$(norm_path "$1")"; root="$(norm_path "$ROOT")"
-  case "$p" in "$root"/*) p="${p#"$root"/}" ;; esac
-  printf '%s' "$p"
+to_rel() {  # absolute path -> path relative to project root (also through symlinks / other spellings)
+  local p r d
+  p="$(norm_path "$1")"
+  for r in "$ROOT" "$ROOT_REAL"; do
+    [ -n "$r" ] || continue; r="$(norm_path "$r")"
+    case "$p" in "$r"/*) printf '%s' "${p#"$r"/}"; return ;; esac
+  done
+  d="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P)"          # resolve the file's folder, then retry
+  if [ -n "$d" ] && [ -n "$ROOT_REAL" ]; then
+    p="$(norm_path "$d")/$(basename "$1")"; r="$(norm_path "$ROOT_REAL")"
+    case "$p" in "$r"/*) printf '%s' "${p#"$r"/}"; return ;; esac
+  fi
+  printf '%s' "$(norm_path "$1")"
 }
 
 in_watch() {
@@ -79,6 +88,12 @@ in_watch() {
 
 is_git() { git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
 
+git_prefix() { git -C "$ROOT" rev-parse --show-prefix 2>/dev/null; }   # "" at the repo root, "Game/" in a subfolder
+
+from_repo_root() {  # stdin: paths relative to the repo root -> paths relative to the project (others dropped)
+  awk -v pre="$(git_prefix)" 'pre == "" { print; next } index($0, pre) == 1 { print substr($0, length(pre) + 1) }'
+}
+
 git_snapshot() {  # "path<TAB>hash" for every dirty file under the watched dirs
   # shellcheck disable=SC2086
   git -C "$ROOT" status --porcelain=v1 -z --untracked-files=all -- $WATCH_DIRS 2>/dev/null |
@@ -87,10 +102,10 @@ git_snapshot() {  # "path<TAB>hash" for every dirty file under the watched dirs
     paths="$p"
     case "$st" in R*|C*) IFS= read -r -d '' old; paths="$p
 $old" ;; esac
-    printf '%s\n' "$paths" | while IFS= read -r q; do
-      if [ -f "$ROOT/$q" ]; then h="$(git -C "$ROOT" hash-object -- "$q" 2>/dev/null)"; else h="deleted"; fi
-      printf '%s\t%s\n' "$q" "$h"
-    done
+    printf '%s\n' "$paths"
+  done | from_repo_root | while IFS= read -r q; do       # porcelain paths are repo-root relative
+    if [ -f "$ROOT/$q" ]; then h="$(git -C "$ROOT" hash-object -- "$q" 2>/dev/null)"; else h="deleted"; fi
+    printf '%s\t%s\n' "$q" "$h"
   done | sort -u
 }
 
@@ -114,7 +129,8 @@ lint_paths() {  # rooted paths in the map that don't exist
 archive() {
   [ -f "$CHANGELOG" ] || return 0
   local n tmp part m dest
-  n=$(grep -cE '^## [0-9]{4}-[0-9]{2}-[0-9]{2}' "$CHANGELOG")
+  grep -qF "$MARKER" "$CHANGELOG" || { echo "No '$MARKER' line in AI_CHANGELOG.md: not archiving."; return 0; }
+  n=$(awk -v m="$MARKER" 'index($0, m) { on = 1; next } on && /^## [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ { c++ } END { print c + 0 }' "$CHANGELOG")
   [ "$n" -gt "$KEEP_ENTRIES" ] || return 0
   tmp="$AI/.state/archive.$$"; rm -rf "$tmp"; mkdir -p "$tmp" "$AI/changelog"
   awk -v keep="$KEEP_ENTRIES" -v dir="$tmp" -v marker="$MARKER" '
@@ -160,7 +176,7 @@ stale_units() {  # "name<TAB>count" for map files whose listed paths changed in 
   min=$(cut -f1 "$tmp.units" | sort -n | head -n1)
   [ -n "$min" ] || { rm -f "$tmp.units"; return 0; }
   # shellcheck disable=SC2086
-  git -C "$ROOT" log --since="@$min" --format='@%ct' --name-only -- $WATCH_DIRS > "$tmp.log" 2>/dev/null
+  git -C "$ROOT" log --since="@$min" --format='@%ct' --name-only --relative -- $WATCH_DIRS > "$tmp.log" 2>/dev/null
   # "ts<TAB>section<TAB>path" for every rooted path; sections of an unsplit map are reported separately
   while IFS="$TAB" read -r fts f; do
     awk -v ts="$fts" -v unit="$(unit_name "$f")" -v ismap="$([ "$f" = "$MAP" ] && echo 1)" '
@@ -240,13 +256,25 @@ entry_commit() {  # short hash of the commit that added a changelog heading line
 
 install_git_hooks() {  # add our pre-commit check to this clone's hooks, keeping any existing hook
   is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
-  local dir hook line
+  local dir hook line pre
   dir="$(git -C "$ROOT" rev-parse --git-path hooks)"; case "$dir" in /*) ;; *) dir="$ROOT/$dir" ;; esac
-  mkdir -p "$dir"; hook="$dir/pre-commit"
-  line='bash "$(git rev-parse --show-toplevel)/.claude/hooks/ai-log.sh" pre-commit || exit 1  # ai-docs'
-  if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then echo "git pre-commit check already installed."; return 0; fi
-  [ -f "$hook" ] || printf '#!/usr/bin/env bash\n' > "$hook"
-  printf '%s\n' "$line" >> "$hook"; chmod +x "$hook"
+  mkdir -p "$dir"; hook="$dir/pre-commit"; pre="$(git_prefix)"
+  # Runs from the repo root; the project may be a subfolder. If the kit is removed, the line does nothing.
+  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.claude/hooks/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.claude/hooks/ai-log.sh" pre-commit || exit 1; fi  # ai-docs'
+  if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line (e.g. one without the folder)
+    awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
+    echo "git pre-commit check is installed."; return 0
+  fi
+  if [ ! -f "$hook" ]; then
+    printf '#!/usr/bin/env bash\n%s\n' "$line" > "$hook"; chmod +x "$hook"
+  elif head -n1 "$hook" | grep -qE '^#!.*(/|env )(ba|z|da)?sh([[:space:]]|$)'; then
+    # shell hook: run our check first, right after the shebang, so an "exit 0" later can't skip it
+    awk -v l="$line" 'NR == 1 { print; print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
+  else
+    echo "An existing pre-commit hook ($hook) isn't a shell script, so it was left alone."
+    echo "  To add the check, run this from it:  $(printf '%s' "$line" | sed 's/  # ai-docs$//')"
+    return 0
+  fi
   echo "Installed the git pre-commit check ($hook)."
 }
 
@@ -258,8 +286,8 @@ pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with A
   # shellcheck disable=SC2086
   while IFS= read -r f; do
     [ -n "$f" ] && in_map "$f" && gone+=("$f")
-  done < <({ git -C "$ROOT" diff --cached --name-only --diff-filter=DR --no-renames -- $WATCH_DIRS 2>/dev/null; \
-           git -C "$ROOT" diff --cached --name-status --diff-filter=R -- $WATCH_DIRS 2>/dev/null | cut -f2; } | sort -u)
+  done < <({ git -C "$ROOT" diff --cached --name-only --relative --diff-filter=DR --no-renames -- $WATCH_DIRS 2>/dev/null; \
+           git -C "$ROOT" diff --cached --name-status --relative --diff-filter=R -- $WATCH_DIRS 2>/dev/null | cut -f2; } | sort -u)
   if [ ${#gone[@]} -gt 0 ]; then
     problems="This commit deletes or moves files that the project map (.ai/) still lists:"
     for f in "${gone[@]}"; do problems="$problems
@@ -293,12 +321,17 @@ is_text_file() {
   esac
 }
 
-eol_changed() {  # prints "CRLF -> LF" / "LF -> CRLF" if a tracked text file's line endings flipped vs HEAD
+cr_count() { tr -cd '\r' | wc -c | tr -d ' '; }
+
+eol_changed() {  # "CRLF -> LF" / "LF -> CRLF" if a text file's line endings flipped during this turn
   local f="$1" o n
   is_git && [ -f "$ROOT/$f" ] && is_text_file "$f" || return 0
-  git -C "$ROOT" cat-file -e "HEAD:$f" 2>/dev/null || return 0
-  o=$(git -C "$ROOT" show "HEAD:$f" 2>/dev/null | tr -cd '\r' | wc -c | tr -d ' ')
-  n=$(tr -cd '\r' < "$ROOT/$f" | wc -c | tr -d ' ')
+  o="$(awk -F '\t' -v f="$f" '$1 == f { print $2; exit }' "$STATE/eol.base" 2>/dev/null)"   # dirty at turn start
+  if [ -z "$o" ]; then
+    git -C "$ROOT" cat-file -e "HEAD:./$f" 2>/dev/null || return 0
+    o=$(git -C "$ROOT" show "HEAD:./$f" 2>/dev/null | cr_count)
+  fi
+  n=$(cr_count < "$ROOT/$f")
   if [ "$o" -gt 0 ] && [ "$n" -eq 0 ]; then echo "CRLF -> LF"; elif [ "$o" -eq 0 ] && [ "$n" -gt 1 ]; then echo "LF -> CRLF"; fi
 }
 
@@ -417,6 +450,10 @@ start)
   if is_git; then
     git -C "$ROOT" rev-parse HEAD > "$STATE/head" 2>/dev/null || : > "$STATE/head"
     git_snapshot > "$STATE/git.base"
+    # line endings of files that are already modified, so the Stop hook only flags flips made this turn
+    cut -f1 "$STATE/git.base" | while IFS= read -r f; do
+      [ -f "$ROOT/$f" ] && is_text_file "$f" && printf '%s\t%s\n' "$f" "$(cr_count < "$ROOT/$f")"
+    done > "$STATE/eol.base"
     # shellcheck disable=SC2086
     git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null > "$STATE/gen.base"
   fi
@@ -453,7 +490,7 @@ check)
       now_head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
       if [ -n "$base_head" ] && [ "$base_head" != "$now_head" ]; then
         # shellcheck disable=SC2086
-        git -C "$ROOT" diff --name-only --no-renames "$base_head" "$now_head" -- $WATCH_DIRS >> "$changed" 2>/dev/null
+        git -C "$ROOT" diff --name-only --relative --no-renames "$base_head" "$now_head" -- $WATCH_DIRS >> "$changed" 2>/dev/null
       fi
     else
       for d in $WATCH_DIRS; do
@@ -477,13 +514,13 @@ check)
   if [ -f "$STATE/bash_used" ] && is_git; then
     # shellcheck disable=SC2086
     while IFS= read -r f; do gen+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
-      | grep -Fvxf "$STATE/gen.base" | cut -c4-)
+      | grep -Fvxf "$STATE/gen.base" | cut -c4- | sed 's/.* -> //' | from_repo_root)
   fi
   [ ${#files[@]} -eq 0 ] && [ ${#gen[@]} -eq 0 ] && { rm -f "$STATE/blocks"; exit 0; }
 
   # What did the agent add to the changelog this turn?
   newtext=""
-  [ -f "$CHANGELOG" ] && newtext="$(grep -Fvxf "$STATE/changelog.base" "$CHANGELOG")"
+  [ -f "$CHANGELOG" ] && newtext="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
 
   problems=""
   missing=(); stale=(); unmapped=(); eol=()

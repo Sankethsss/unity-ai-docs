@@ -312,7 +312,7 @@ fi
 section "paths"
 if ! skip; then
   fns="$(sed -n '/^norm_path()/,/^in_watch()/p' "$ROOT/kit/.claude/hooks/ai-log.sh" | sed '$d')"
-  out="$(ROOT='C:\Users\dev\Proj'; eval "$fns"
+  out="$(ROOT='C:\Users\dev\Proj'; ROOT_REAL=''; eval "$fns"
          to_rel 'C:\\Users\\dev\\Proj\\Assets\\A.cs'; echo; to_rel '/c/Users/dev/Proj/Assets/B.cs')"
   equals "Windows paths become project-relative"      "$out" "Assets/A.cs
 Assets/B.cs"
@@ -359,6 +359,101 @@ EOF
   has  "averages cost with spread"                    "$out" "| T1 | with | 2 | 1.50 ± 0.71 | 200 |"
   has  "shows grader scores"                          "$out" "5.0/6"
   has  "leaves errored sessions out"                  "$out" "1 session(s) ended in an error"
+fi
+
+# ---------------------------------------------------------------- code-review fixes
+
+section "review"
+if ! skip; then
+  # 1+2: Unity project in a subfolder of the git repo
+  R="$TMP/mono"; mkdir -p "$R"; ( cd "$R" && git init -q -b main && echo "# repo" > README.md && git add -A && git commit -qm root )
+  G="$R/Game"; mkdir -p "$G/Assets/Scripts"; printf 'class A{}\r\n' > "$G/Assets/Scripts/A.cs"; printf 'class B{}\n' > "$G/Assets/Scripts/B.cs"
+  ( cd "$R" && git add -A && git commit -qm game ); install_kit "$G"
+  printf '# Map\n## Features\n## Core\n- `Assets/Scripts/A.cs`, `Assets/Scripts/B.cs`\n' > "$G/.ai/PROJECT_MAP.md"; ( cd "$R" && git add -A && git commit -qm map )
+  turn "$G"; ( cd "$G" && git rm -q Assets/Scripts/B.cs ); bashed "$G"
+  r="$(check "$G")"
+  has  "subfolder repo: Bash deletion is caught"       "$r" "Assets/Scripts/B.cs"
+  has  "subfolder repo: stale map is flagged"          "$r" "still lists them"
+  ( cd "$R" && git reset -q --hard ); rm -rf "$G/.ai/.state"
+  out="$(cd "$R" && git rm -q Game/Assets/Scripts/B.cs && git commit -qm rm 2>&1)"; rc=$?
+  equals "subfolder repo: pre-commit still blocks"     "$rc" "1"
+  ( cd "$R" && git reset -q --hard )
+  turn "$G"; tr -d '\r' < "$G/Assets/Scripts/A.cs" > "$TMP/x" && mv "$TMP/x" "$G/Assets/Scripts/A.cs"; edited "$G" Assets/Scripts/A.cs
+  add_entry "$G" "## 2026-12-11 10:00 - a
+- \`Assets/Scripts/A.cs\` - tidy"
+  has  "subfolder repo: line-ending check works"       "$(check "$G")" "A.cs (CRLF -> LF)"
+  ( cd "$R" && git checkout -q -- . ); rm -rf "$G/.ai/.state"
+  mv "$G/.claude/hooks/ai-log.sh" "$TMP/ai-log.sh.bak"
+  out="$(cd "$R" && echo x >> README.md && git commit -qam readme 2>&1)"; rc=$?
+  equals "missing kit script doesn't block commits"    "$rc" "0"
+  mv "$TMP/ai-log.sh.bak" "$G/.claude/hooks/ai-log.sh"
+  # 3: existing hooks
+  P=$(new_project pyhook); printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$P/.git/hooks/pre-commit"; chmod +x "$P/.git/hooks/pre-commit"
+  install_kit "$P"
+  hasnt "non-shell hook is left untouched"             "$(cat "$P/.git/hooks/pre-commit")" "ai-docs"
+  has  "and the installer says how to add it"          "$(cat "$P.install.log")" "isn't a shell script"
+  out="$(cd "$P" && git commit -q --allow-empty -m e 2>&1)"; equals "python hook still works" "$?" "0"
+  P=$(new_project exithook); printf '#!/bin/sh\necho team\nexit 0\n' > "$P/.git/hooks/pre-commit"; chmod +x "$P/.git/hooks/pre-commit"
+  install_kit "$P"; write_map "$P"
+  out="$(cd "$P" && git rm -q Assets/Scripts/Player/Enemy.cs && git commit -qm rm 2>&1)"; rc=$?
+  equals "check runs before a hook's 'exit 0'"          "$rc" "1"
+  # 4: old AGENTS.md block whose last line was edited
+  P=$(new_project oldagents)
+  printf '# Rules for AI agents working on this Unity project\nold rules\n- Log changes to everything (edited)\n\n## Team section\nKeep me.\n' > "$P/AGENTS.md"
+  install_kit "$P"
+  has  "old edited block: team text kept"             "$(cat "$P/AGENTS.md")" "Keep me."
+  has  "old edited block: warns to clean up"          "$(cat "$P.install.log")" "older, edited copy"
+  # 5: project opened through a symlink
+  P=$(new_project linked); install_kit "$P"; ln -s "$P" "$TMP/link"
+  hook "$TMP/link" start '{"session_id":"t"}'
+  echo "// y" >> "$P/Assets/Scripts/Util.cs"
+  hook "$TMP/link" track "{\"session_id\":\"t\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$P/Assets/Scripts/Util.cs\"}}"
+  has  "edits through a symlinked path are tracked"   "$(hook "$TMP/link" check '{"session_id":"t"}' | jq -r .reason)" "Assets/Scripts/Util.cs"
+  hook "$TMP/link/" start '{"session_id":"u"}'
+  hook "$TMP/link/" track "{\"session_id\":\"u\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$TMP/link/Assets/Scripts/Util.cs\"}}"
+  has  "a trailing slash in the project dir is fine"  "$(hook "$TMP/link/" check '{"session_id":"u"}' | jq -r .reason)" "Assets/Scripts/Util.cs"
+  # 6: entry line identical to an older one
+  P=$(new_project repeat); install_kit "$P"
+  add_entry "$P" "## 2026-12-10 09:00 - first
+- \`Assets/Scripts/Util.cs\` - tweak"
+  turn "$P"; echo "// z" >> "$P/Assets/Scripts/Util.cs"; edited "$P" Assets/Scripts/Util.cs
+  add_entry "$P" "## 2026-12-11 09:00 - second
+- \`Assets/Scripts/Util.cs\` - tweak"
+  equals "repeated entry line still counts"            "$(check "$P")" ""
+  # 8: file already converted before the turn
+  P=$(new_project predirty); install_kit "$P"
+  tr -d '\r' < "$P/Assets/Scripts/Player/Player.cs" > "$TMP/x" && mv "$TMP/x" "$P/Assets/Scripts/Player/Player.cs"
+  turn "$P"; echo "// w" >> "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
+  add_entry "$P" "## 2026-12-11 09:30 - p
+- \`Assets/Scripts/Player/Player.cs\` - note"
+  equals "line endings changed before the turn: allowed" "$(check "$P")" ""
+  # 9: installer stopping early doesn't stamp the version
+  P=$(new_project badsettings); mkdir -p "$P/.claude"; echo '{"bad": }' > "$P/.claude/settings.json"
+  install_kit "$P" || true
+  [ ! -f "$P/.claude/hooks/ai-docs.version" ] && ok "failed install isn't stamped as installed" || bad "failed install isn't stamped as installed"
+  # 10: archive without the marker
+  P=$(new_project nomarker); install_kit "$P"
+  printf '# Log\n' > "$P/.ai/AI_CHANGELOG.md"; for i in $(seq 1 25); do printf '\n## 2026-11-%02d 09:00 - t%d\n- x\n' $(( i % 28 + 1 )) "$i" >> "$P/.ai/AI_CHANGELOG.md"; done
+  before="$(cat "$P/.ai/AI_CHANGELOG.md")"; out="$(cli "$P" archive)"
+  has  "archive without marker says so"               "$out" "not archiving"
+  equals "archive without marker changes nothing"     "$(cat "$P/.ai/AI_CHANGELOG.md")" "$before"
+  # 7: benchmark timeouts and errored pairs (fake claude CLI)
+  FAKE="$TMP/fake-claude"; cat > "$FAKE" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  *"Reply with OK"*) echo '{"result":"OK","is_error":false}' ;;
+  *"You are grading"*) echo '{"result":"{\"A\":{\"points\":1,\"max\":1,\"deductions\":0,\"final\":1,\"notes\":\"x\"},\"B\":{\"points\":0,\"max\":1,\"deductions\":0,\"final\":0,\"notes\":\"y\"}}"}' ;;
+  *) sleep 5 ;;
+esac
+EOF
+  chmod +x "$FAKE"; mkdir -p "$TMP/btasks/T9-x"; echo "do x" > "$TMP/btasks/T9-x/prompt.md"; echo "1. x" > "$TMP/btasks/T9-x/rubric.md"
+  P=$(new_project benchproj)
+  out="$(CLAUDE_BIN="$FAKE" python3 "$ROOT/bench/bench.py" run --project "$P" --tasks "$TMP/btasks" --out "$TMP/bout" --timeout 1 2>&1)"; rc=$?
+  equals "bench run survives a timeout"               "$rc" "0"
+  has  "timed-out session is recorded as an error"    "$(cat "$TMP/bout/raw/T9-x__with__1.json")" "timed out"
+  out="$(CLAUDE_BIN="$FAKE" python3 "$ROOT/bench/bench.py" grade --tasks "$TMP/btasks" --out "$TMP/bout" 2>&1)"; rc=$?
+  equals "bench grade doesn't crash"                  "$rc" "0"
+  has  "errored pairs are skipped"                    "$out" "skipped"
 fi
 
 # ---------------------------------------------------------------- summary

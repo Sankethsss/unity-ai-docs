@@ -16,6 +16,11 @@ and a map of where each feature lives, so later agents (and people) can find the
 | `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
 | `.claude/hooks/ai-log.sh`, `.claude/hooks/ai-unity-facts.py` + `.claude/settings.json` | The hooks and the facts generator (below). |
 
+## Works with
+- A Unity project at the root of its git repository, or in a subfolder of a bigger repository (`repo/Game/Assets/...`): install into the project folder.
+- Projects opened through a symlinked path.
+- Projects without git (Bash changes are then found by file time; staleness and the pre-commit check need git).
+
 ## Install, upgrade, uninstall
 ```bash
 ./install.sh /path/to/YourUnityProject
@@ -94,7 +99,7 @@ Split the map when it gets long. Agents then read only the feature file they nee
 The map template and `AGENTS.md` tell agents to name the file when referring to another feature, so new text doesn't need fixing later.
 
 ### Checks for everyone, not just Claude Code
-- **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names. Skip once with `AI_DOCS_SKIP=1 git commit ...`. Existing pre-commit hooks are kept; ours is added as one line.
+- **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names. Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
 - **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It fails a PR on map lint errors and reports possibly-out-of-date sections and coverage.
 
 ### Commit links without editing history
@@ -109,6 +114,18 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 ### Unity facts generator
 `ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. It sees *which* scripts and prefabs are used, not object names or field values. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
+
+## Fail-safe
+Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/settings.json`, they stay silent in a project without `.ai/`, and a failing facts generator shows one short line, never a traceback. The only way a hook blocks is the Stop hook's deliberate "please log this" message, at most twice per turn.
+
+## Tests
+```bash
+bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
+```
+```bash
+bash tests/run.sh check    # only sections whose name contains "check"
+```
+113 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, and the benchmark runner (with a fake `claude`). Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

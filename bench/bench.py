@@ -78,10 +78,13 @@ def run(a):
             sh(c, cwd=wd)
         t0 = time.time()
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_PROJECT_DIR"}
-        p = subprocess.run([cli, "-p", prompt, "--permission-mode", "acceptEdits", "--output-format", "json"],
-                           cwd=wd, capture_output=True, text=True, env=env, timeout=a.timeout)
-        try: res = json.loads(p.stdout)
-        except ValueError: res = {"is_error": True, "result": (p.stdout + p.stderr)[-2000:]}
+        try:
+            p = subprocess.run([cli, "-p", prompt, "--permission-mode", "acceptEdits", "--output-format", "json"],
+                               cwd=wd, capture_output=True, text=True, env=env, timeout=a.timeout)
+            try: res = json.loads(p.stdout)
+            except ValueError: res = {"is_error": True, "result": (p.stdout + p.stderr)[-2000:]}
+        except subprocess.TimeoutExpired:
+            res = {"is_error": True, "result": f"timed out after {a.timeout}s"}
         res["wall_s"] = round(time.time() - t0, 1)
         sh(["git", "add", "-A", "-N"], cwd=wd, check=False)
         diff = sh(["git", "diff", "--", ".", ":(exclude).ai", ":(exclude).claude", ":(exclude)AGENTS.md"], cwd=wd, check=False).stdout
@@ -113,6 +116,9 @@ def grade(a):
         runs = sorted({int(f.split("__")[2][:-5]) for f in os.listdir(os.path.join(out, "raw")) if f.startswith(t + "__")})
         for r in runs:
             if (t, r) in done: continue
+            pair = [os.path.join(out, "raw", f"{t}__{c}__{r}.json") for c in ("with", "without")]
+            if not all(os.path.exists(x) for x in pair) or any(json.load(open(x)).get("is_error") for x in pair):
+                print(f"  {t} run {r}: skipped (a session is missing or ended in an error)"); continue
             order = ["with", "without"]; rng.shuffle(order)
             parts = []
             for label, cond in zip("AB", order):
