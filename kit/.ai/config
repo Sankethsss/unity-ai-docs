@@ -6,6 +6,11 @@
 #   off = no commit check
 REQUIRE_LOG_FOR=ai
 
+# Files that the Unity Editor, the package manager or SDK resolvers rewrite on their own. Changes to them
+# never need a changelog entry (Stop hooks, verify and the commit check skip them). Comma-separated globs;
+# * also matches across folders, e.g. Assets/*/Editor/*Versions.json
+IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
 # Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
 AGENTS=claude

@@ -104,8 +104,11 @@ to_rel() {  # absolute path -> path relative to project root (also through symli
   printf '%s' "$(norm_path "$1")"
 }
 
-in_watch() {
+in_watch() {  # a project file whose changes must be logged? (not .meta, not in IGNORE_CHANGES)
   case "$1" in *.meta) return 1 ;; esac
+  [ -n "${IGNORE_LOADED:-}" ] || { IGNORE_LIST="$(config IGNORE_CHANGES "" | tr ',' ' ')"; IGNORE_LOADED=1; }
+  local g
+  set -f; for g in $IGNORE_LIST; do case "$1" in $g) set +f; return 1 ;; esac; done; set +f
   local d; for d in $WATCH_DIRS; do case "$1" in "$d"/*) return 0 ;; esac; done
   return 1
 }
@@ -284,7 +287,7 @@ install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line,
   mkdir -p "$dir"; hook="$dir/$name"; pre="$(git_prefix)"
   [ "$name" = commit-msg ] && arg=' "$1"'
   # Runs from the repo root; the project may be a subfolder. If the kit is removed, the line does nothing.
-  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.claude/hooks/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.claude/hooks/ai-log.sh" '"$name$arg"' || exit 1; fi  # ai-docs'
+  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.ai/bin/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.ai/bin/ai-log.sh" '"$name$arg"' || exit 1; fi  # ai-docs'
   if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line
     awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
     echo "git $name check is installed."; return 0
@@ -515,7 +518,7 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
 
 session_text() {  # the summary shown at session start (and by "brief")
   local facts_msg feats cov recent stale outdated
-  facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .claude/hooks/ai-log.sh unity-facts)"
+  facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .ai/bin/ai-log.sh unity-facts)"
   facts_msg="$(printf '%s' "$facts_msg" | grep -v '^Wrote ')"
   echo "## Project docs (.ai/)"
   echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."

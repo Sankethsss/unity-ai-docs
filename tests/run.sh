@@ -63,12 +63,12 @@ EOF
   ( cd "$1" && git add -A && git commit -qm map )
 }
 
-hook()   { printf '%s' "$3" | CLAUDE_PROJECT_DIR="$1" bash "$1/.claude/hooks/ai-log.sh" "$2"; }
+hook()   { printf '%s' "$3" | CLAUDE_PROJECT_DIR="$1" bash "$1/.ai/bin/ai-log.sh" "$2"; }
 turn()   { hook "$1" start '{"session_id":"t"}'; }
 edited() { hook "$1" track "{\"session_id\":\"t\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$1/$2\"}}"; }
 bashed() { hook "$1" track '{"session_id":"t","tool_name":"Bash","tool_input":{"command":"x"}}'; }
 check()  { hook "$1" check '{"session_id":"t"}' | jq -r '.reason // empty' 2>/dev/null; }
-cli()    { CLAUDE_PROJECT_DIR="$1" bash "$1/.claude/hooks/ai-log.sh" "${@:2}"; }
+cli()    { CLAUDE_PROJECT_DIR="$1" bash "$1/.ai/bin/ai-log.sh" "${@:2}"; }
 add_entry() {  # $1 project, $2 entry text (inserted below the marker)
   python3 - "$1/.ai/AI_CHANGELOG.md" "$2" <<'EOF'
 import sys; p, e = sys.argv[1], sys.argv[2]; s = open(p).read(); m = "<!-- NEW ENTRIES BELOW -->"
@@ -103,9 +103,9 @@ if ! skip; then
   equals "re-install doesn't duplicate hooks"         "$(jq '[.hooks[][]] | length' "$P/.claude/settings.json")" "5"
   equals "re-install doesn't duplicate the rules"     "$(grep -c 'ai-docs:start' "$P/AGENTS.md")" "1"
   equals "re-install doesn't duplicate the git hook"  "$(grep -c '# ai-docs' "$P/.git/hooks/pre-commit")" "1"
-  echo "0.1.0" > "$P/.claude/hooks/ai-docs.version"; install_kit "$P"
+  echo "0.1.0" > "$P/.ai/bin/ai-docs.version"; install_kit "$P"
   has  "reports upgrades from a version"              "$(cat "$P.install.log")" "from v0.1.0 to v"
-  rm "$P/.claude/hooks/ai-docs.version"; install_kit "$P"
+  rm "$P/.ai/bin/ai-docs.version"; install_kit "$P"
   has  "reports upgrades from an unversioned install" "$(cat "$P.install.log")" "from an earlier version"
 fi
 
@@ -191,22 +191,27 @@ fi
 section "failsafe"
 if ! skip; then
   P=$(new_project failsafe); install_kit "$P"
+  # .ai/ (docs and scripts) deleted but the hook settings left behind: the settings commands still exit 0
   mv "$P/.ai" "$P/.ai-off"
-  out="$(hook "$P" session '{"session_id":"f"}'; echo "rc=$?")"
-  equals "no .ai/: session is silent and exits 0"     "$out" "rc=0"
-  out="$(hook "$P" check '{"session_id":"f"}'; echo "rc=$?")"
-  equals "no .ai/: check is silent and exits 0"       "$out" "rc=0"
+  for ev in SessionStart Stop; do
+    cmd="$(jq -r ".hooks.$ev[0].hooks[0].command" "$P/.claude/settings.json")"
+    out="$(cd "$P" && printf '{"session_id":"f"}' | CLAUDE_PROJECT_DIR="$P" bash -c "$cmd" 2>/dev/null; echo "rc=$?")"
+    equals "no .ai/: $ev hook is silent and exits 0"  "$out" "rc=0"
+  done
   mv "$P/.ai-off" "$P/.ai"
-  printf 'raise RuntimeError("boom")\n' > "$P/.claude/hooks/ai-unity-facts.py"; touch "$P/Assets/Scenes/Level1.unity"
+  # docs folder present but empty of docs: hooks stay quiet
+  out="$(hook "$P" session '{"session_id":"f"}' >/dev/null; echo "rc=$?")"
+  equals "hooks run fine with the scripts in .ai/bin"  "$out" "rc=0"
+  printf 'raise RuntimeError("boom")\n' > "$P/.ai/bin/ai-unity-facts.py"; touch "$P/Assets/Scenes/Level1.unity"
   out="$(hook "$P" session '{"session_id":"f"}')"
   has  "facts failure: one short line"                "$out" "could not be regenerated"
   hasnt "facts failure: no traceback"                 "$out" "Traceback"
   cmd="$(jq -r '.hooks.Stop[0].hooks[0].command' "$P/.claude/settings.json")"
-  printf 'exit 2\n' > "$P/.claude/hooks/ai-log.sh"
+  printf 'exit 2\n' > "$P/.ai/bin/ai-log.sh"
   rc=0; ( cd "$P" && CLAUDE_PROJECT_DIR="$P" bash -c "$cmd" < /dev/null ) >/dev/null 2>&1 || rc=$?
   equals "a crashing hook still exits 0 via settings"  "$rc" "0"
   D="$TMP/facts-err"; mkdir -p "$D/Assets"; echo x > "$D/Assets/a.unity"; chmod 000 "$D/Assets/a.unity"
-  out="$(python3 "$ROOT/kit/.claude/hooks/ai-unity-facts.py" "$D" "$D/o.md" 2>&1)"; rc=$?; chmod 644 "$D/Assets/a.unity"
+  out="$(python3 "$ROOT/kit/.ai/bin/ai-unity-facts.py" "$D" "$D/o.md" 2>&1)"; rc=$?; chmod 644 "$D/Assets/a.unity"
   has  "generator errors are one line"                 "$out" "ai-unity-facts: PermissionError"
   hasnt "generator errors have no traceback"           "$out" "Traceback"
 fi
@@ -311,14 +316,14 @@ fi
 
 section "paths"
 if ! skip; then
-  fns="$(sed -n '/^norm_path()/,/^in_watch()/p' "$ROOT/kit/.claude/hooks/ai-log.sh" | sed '$d')"
+  fns="$(sed -n '/^norm_path()/,/^in_watch()/p' "$ROOT/kit/.ai/bin/ai-log.sh" | sed '$d')"
   out="$(ROOT='C:\Users\dev\Proj'; ROOT_REAL=''; eval "$fns"
          to_rel 'C:\\Users\\dev\\Proj\\Assets\\A.cs'; echo; to_rel '/c/Users/dev/Proj/Assets/B.cs')"
   equals "Windows paths become project-relative"      "$out" "Assets/A.cs
 Assets/B.cs"
   # outside any git repo (tests/.tmp is inside the kit's own repo)
   N="$(mktemp -d)/nogit"; mkdir -p "$N/Assets" "$N/.ai"; cp "$ROOT/kit/.ai/AI_CHANGELOG.md" "$N/.ai/"
-  mkdir -p "$N/.claude/hooks"; cp "$ROOT/kit/.claude/hooks/ai-log.sh" "$N/.claude/hooks/"
+  mkdir -p "$N/.ai/bin"; cp "$ROOT/kit/.ai/bin/ai-log.sh" "$N/.ai/bin/"
   turn "$N"; sleep 1; echo x > "$N/Assets/New.cs"; bashed "$N"
   has  "without git, changes are found by time"       "$(check "$N")" "Assets/New.cs"
   rm -rf "$(dirname "$N")"
@@ -332,7 +337,7 @@ if ! skip; then
   mkdir -p "$P/.claude"; echo '{"permissions":{"allow":["Bash(ls)"]}}' > "$P/.claude/settings.json"
   printf '# Team notes\nKeep me.\n' > "$P/AGENTS.md"
   install_kit "$P"; "$ROOT/uninstall.sh" "$P" > "$TMP/u.log" 2>&1
-  [ ! -f "$P/.claude/hooks/ai-log.sh" ] && ok "removes the hook scripts" || bad "removes the hook scripts"
+  [ ! -f "$P/.ai/bin/ai-log.sh" ] && ok "removes the hook scripts" || bad "removes the hook scripts"
   equals "keeps other settings"                       "$(jq -c . "$P/.claude/settings.json")" '{"permissions":{"allow":["Bash(ls)"]}}'
   equals "keeps the team's AGENTS.md text only"       "$(cat "$P/AGENTS.md" | grep -c .)" "2"
   [ ! -f "$P/.git/hooks/pre-commit" ] && ok "removes the git hook it added" || bad "removes the git hook it added"
@@ -462,6 +467,66 @@ if ! skip; then
   equals "uninstall keeps the team's Cursor hook"       "$(jq -c .hooks "$P/.cursor/hooks.json")" '{"stop":[{"command":"echo team-stop"}]}'
 fi
 
+# ---------------------------------------------------------------- v0.7.0: layout, ignore list, commands, scene links
+
+section "v07"
+if ! skip; then
+  # scripts moved from .claude/hooks/ to .ai/bin/: an old install is migrated
+  P=$(new_project migrate); install_kit "$P"
+  mkdir -p "$P/.claude/hooks"; mv "$P/.ai/bin/ai-log.sh" "$P/.ai/bin/ai-unity-facts.py" "$P/.claude/hooks/"
+  echo "0.5.0" > "$P/.claude/hooks/ai-docs.version"; rm -f "$P/.ai/bin/ai-docs.version"
+  jq '.hooks.Stop[0].hooks[0].command |= sub("\\.ai/bin"; ".claude/hooks")' "$P/.claude/settings.json" > "$TMP/s.json" && mv "$TMP/s.json" "$P/.claude/settings.json"
+  install_kit "$P"; log="$(cat "$P.install.log")"
+  has  "old layout: upgrade reads the old version"     "$log" "from v0.5.0 to v"
+  has  "old layout: scripts are moved"                 "$log" "moved    scripts from .claude/hooks/ to .ai/bin/"
+  [ ! -e "$P/.claude/hooks" ] && ok "old layout: .claude/hooks/ is gone" || bad "old layout: .claude/hooks/ is gone"
+  hasnt "old layout: no hook points at the old path"   "$(cat "$P/.claude/settings.json" "$P/.git/hooks/pre-commit")" ".claude/hooks"
+  equals "old layout: one Stop hook after upgrade"     "$(jq '.hooks.Stop | length' "$P/.claude/settings.json")" "1"
+
+  # IGNORE_CHANGES
+  P=$(new_project ignore); install_kit "$P"
+  has  "config gets IGNORE_CHANGES"                    "$(cat "$P/.ai/config")" "IGNORE_CHANGES=Packages/packages-lock.json"
+  mkdir -p "$P/Assets/StreamingAssets"; echo v1 > "$P/Assets/StreamingAssets/build_info"; ( cd "$P" && git add -A && git commit -qm bi )
+  sed -i.bak 's#^IGNORE_CHANGES=\(.*\)#IGNORE_CHANGES=\1,Assets/StreamingAssets/build_info,Assets/*/Editor/*Versions.json#' "$P/.ai/config"; rm -f "$P/.ai/config.bak"
+  turn "$P"; echo v2 > "$P/Assets/StreamingAssets/build_info"; edited "$P" Assets/StreamingAssets/build_info
+  mkdir -p "$P/Assets/LevelPlay/Editor"; echo '{}' > "$P/Assets/LevelPlay/Editor/LevelPlayVersions.json"; bashed "$P"
+  equals "ignored files don't need a log (Stop hook)"  "$(check "$P")" ""
+  out="$(cli "$P" verify)"; rc=$?
+  equals "ignored files don't need a log (verify)"     "$rc" "0"
+  out="$(cd "$P" && git add -A && git commit -qm "x" -m "AI-Agent: Codex" 2>&1)"; rc=$?
+  equals "ignored files don't need a log (commit)"     "$rc" "0"
+  turn "$P"; echo "// u" >> "$P/Assets/Scripts/Util.cs"; edited "$P" Assets/Scripts/Util.cs
+  has  "other files still need a log"                  "$(check "$P")" "Assets/Scripts/Util.cs"
+  reset_tree "$P"
+
+  # commands in each tool
+  P=$(new_project commands); "$ROOT/install.sh" "$P" --agents all > "$P.install.log" 2>&1
+  for f in .claude/commands/map-project.md .cursor/commands/map-project.md .gemini/commands/map-project.toml \
+           .github/prompts/map-project.prompt.md .windsurf/workflows/map-project.md .claude/commands/docs-check.md; do
+    [ -f "$P/$f" ] && ok "command installed: $f" || bad "command installed: $f"
+  done
+  has  "Claude command passes arguments"               "$(cat "$P/.claude/commands/map-project.md")" '$ARGUMENTS'
+  out="$(python3 -c "import tomllib,sys; d=tomllib.load(open(sys.argv[1],'rb')); print(d['description']); print(d['prompt'])" "$P/.gemini/commands/docs-check.toml" 2>&1)"
+  has  "Gemini command is valid TOML with {{args}}"    "$out" "{{args}}"
+  has  "commands use the .ai/bin scripts"              "$(cat "$P/.cursor/commands/docs-check.md")" "bash .ai/bin/ai-log.sh verify"
+  printf 'my own\n' > "$P/.claude/commands/docs-check.md"; "$ROOT/install.sh" "$P" > "$P.install.log" 2>&1
+  equals "a user's own command file is kept"           "$(cat "$P/.claude/commands/docs-check.md")" "my own"
+  "$ROOT/uninstall.sh" "$P" > "$TMP/uc.log" 2>&1
+  [ ! -e "$P/.gemini/commands/map-project.toml" ] && ok "uninstall removes generated commands" || bad "uninstall removes generated commands"
+  equals "uninstall keeps the user's command"          "$(cat "$P/.claude/commands/docs-check.md")" "my own"
+
+  # scene links
+  P=$(new_project links)
+  printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  nextName: Level2\n  prevName: Menu\n' > "$P/Assets/Scenes/Level1.unity"
+  printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  nextName: Level3\n  prevName: Level1\n' > "$P/Assets/Scenes/Level2.unity"
+  printf '%%YAML 1.1\n' > "$P/Assets/Scenes/Menu.unity"; printf '%%YAML 1.1\n' > "$P/Assets/Scenes/Unused.unity"
+  ( cd "$P" && git add -A && git commit -qm links ); install_kit "$P"
+  f="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "scene links: names found in a scene"           "$f" '- `Level1` names: `Level2`, `Menu`'
+  has  "scene links: next and previous"                "$f" '- `Level2` names: `Level1`, `Level3`'
+  has  "scenes nothing names are listed"               "$f" '`Unused` (not in the build)'
+fi
+
 # ---------------------------------------------------------------- code-review fixes
 
 section "review"
@@ -484,10 +549,10 @@ if ! skip; then
 - \`Assets/Scripts/A.cs\` - tidy"
   has  "subfolder repo: line-ending check works"       "$(check "$G")" "A.cs (CRLF -> LF)"
   ( cd "$R" && git checkout -q -- . ); rm -rf "$G/.ai/.state"
-  mv "$G/.claude/hooks/ai-log.sh" "$TMP/ai-log.sh.bak"
+  mv "$G/.ai/bin/ai-log.sh" "$TMP/ai-log.sh.bak"
   out="$(cd "$R" && echo x >> README.md && git commit -qam readme 2>&1)"; rc=$?
   equals "missing kit script doesn't block commits"    "$rc" "0"
-  mv "$TMP/ai-log.sh.bak" "$G/.claude/hooks/ai-log.sh"
+  mv "$TMP/ai-log.sh.bak" "$G/.ai/bin/ai-log.sh"
   # 3: existing hooks
   P=$(new_project pyhook); printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$P/.git/hooks/pre-commit"; chmod +x "$P/.git/hooks/pre-commit"
   install_kit "$P"
@@ -531,7 +596,7 @@ if ! skip; then
   # 9: installer stopping early doesn't stamp the version
   P=$(new_project badsettings); mkdir -p "$P/.claude"; echo '{"bad": }' > "$P/.claude/settings.json"
   install_kit "$P" || true
-  [ ! -f "$P/.claude/hooks/ai-docs.version" ] && ok "failed install isn't stamped as installed" || bad "failed install isn't stamped as installed"
+  [ ! -f "$P/.ai/bin/ai-docs.version" ] && ok "failed install isn't stamped as installed" || bad "failed install isn't stamped as installed"
   # 10: archive without the marker
   P=$(new_project nomarker); install_kit "$P"
   printf '# Log\n' > "$P/.ai/AI_CHANGELOG.md"; for i in $(seq 1 25); do printf '\n## 2026-11-%02d 09:00 - t%d\n- x\n' $(( i % 28 + 1 )) "$i" >> "$P/.ai/AI_CHANGELOG.md"; done

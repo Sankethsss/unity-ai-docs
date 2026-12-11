@@ -1,17 +1,17 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "timeout": 60, "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai-log.sh\" session || true" } ] }
+      { "hooks": [ { "type": "command", "timeout": 60, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" session || true" } ] }
     ],
     "UserPromptSubmit": [
-      { "hooks": [ { "type": "command", "timeout": 20, "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai-log.sh\" start || true" } ] }
+      { "hooks": [ { "type": "command", "timeout": 20, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" start || true" } ] }
     ],
     "PostToolUse": [
       { "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash",
-        "hooks": [ { "type": "command", "timeout": 10, "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai-log.sh\" track || true" } ] }
+        "hooks": [ { "type": "command", "timeout": 10, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" track || true" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "timeout": 30, "command": "bash \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai-log.sh\" check || true" } ] }
+      { "hooks": [ { "type": "command", "timeout": 30, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" check || true" } ] }
     ]
   }
 }

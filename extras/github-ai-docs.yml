@@ -11,11 +11,11 @@ jobs:
         with:
           fetch-depth: 0   # full history, for the "possibly out of date" check
       - name: Map lint (paths and code names)
-        run: bash .claude/hooks/ai-log.sh lint
+        run: bash .ai/bin/ai-log.sh lint
       - name: Possibly out-of-date map sections
         run: |
-          out="$(bash .claude/hooks/ai-log.sh stale)"
+          out="$(bash .ai/bin/ai-log.sh stale)"
           echo "$out"
           case "$out" in "No map section"*) ;; *) echo "::warning::Some map sections may be out of date (see log)";; esac
       - name: Map coverage
-        run: bash .claude/hooks/ai-log.sh coverage
+        run: bash .ai/bin/ai-log.sh coverage

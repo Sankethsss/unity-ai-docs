@@ -12,7 +12,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 
 - **A project map** (`.ai/PROJECT_MAP.md`, optionally split into `.ai/features/*.md`): where each feature lives (scripts, prefabs, scenes, data), how to extend it, and what silently breaks. Agents read it before they start, instead of searching the whole project.
 - **An AI changelog** (`.ai/AI_CHANGELOG.md`): every change an agent makes, with the files it touched and why. Old entries are archived by month.
-- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, and where each script is attached. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
+- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, and which scenes link to which (the real page order). Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
 In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).
@@ -47,14 +47,16 @@ Agentic Documentation Tool/
 ├── kit/                  the files that get copied into a project
 │   ├── AGENTS.md         the rules every agent follows
 │   ├── CLAUDE.md         makes Claude Code load AGENTS.md
-│   ├── .ai/              starter map, changelog, config and templates
-│   └── .claude/          the shared scripts (ai-log.sh, ai-unity-facts.py) and Claude Code hook settings
+│   ├── .ai/              starter map, changelog, config, templates
+│   ├── .ai/bin/          the shared scripts (ai-log.sh, ai-unity-facts.py)
+│   ├── .claude/          Claude Code hook settings
+│   └── commands/         source text of the /map-project and /docs-check commands
 ├── extras/               optional CI workflow (GitHub Actions)
 ├── bench/                benchmark runner and the mlp-movie benchmark tasks
 └── tests/run.sh          automated tests for the kit itself
 ```
 
-You never edit files inside a project's `.claude/hooks/` by hand: re-running the installer replaces them.
+You never edit files inside a project's `.ai/bin/` by hand: re-running the installer replaces them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.)
 
 ---
 
@@ -125,19 +127,27 @@ The installer adds an empty map. Ask your agent to draft it:
 
 > Scan the project and fill in .ai/PROJECT_MAP.md using the template in .ai/templates/map-feature.md. Write every path in full from Assets/.
 
-Then check it:
+In Claude Code, Cursor, Gemini CLI, Copilot (prompt files) and Windsurf (workflows) you can simply run the **`/map-project`** command instead; it does the same, using the generated facts and coverage report. Then check it:
 
 ```bash
-bash .claude/hooks/ai-log.sh lint        # every path and code name in the map exists
+bash .ai/bin/ai-log.sh lint        # every path and code name in the map exists
 ```
 ```bash
-bash .claude/hooks/ai-log.sh coverage    # which scripts, prefabs and scenes the map doesn't mention yet
+bash .ai/bin/ai-log.sh coverage    # which scripts, prefabs and scenes the map doesn't mention yet
 ```
 
 Fix what they report (or ask the agent to). When the map gets long, split it so agents only read the feature they need:
 
 ```bash
-bash .claude/hooks/ai-log.sh split-map
+bash .ai/bin/ai-log.sh split-map
+```
+
+### Optional: list files that change on their own
+
+If your project has files that Unity or an SDK rewrites by itself (build stamps, version files), add them to `IGNORE_CHANGES` in `.ai/config` so agents are never asked to log them:
+
+```ini
+IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,Assets/StreamingAssets/build_info,Assets/*/Editor/*Versions.json
 ```
 
 ### Step 5: Commit
@@ -158,7 +168,7 @@ git commit -m "Add agent documentation kit"
 The git checks live in `.git/hooks/`, which git doesn't share. Each teammate runs this once in their clone:
 
 ```bash
-bash .claude/hooks/ai-log.sh git-hooks
+bash .ai/bin/ai-log.sh git-hooks
 ```
 
 Everything else (rules, tool hooks, docs) arrives through the normal commit.
@@ -178,10 +188,11 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 | `.ai/AI_CHANGELOG.md`, `.ai/changelog/` | The changelog and its monthly archives. Never overwritten. | Yes |
 | `.ai/generated/unity-facts.md` | Generated Unity facts. Don't edit; it's regenerated automatically. | Yes |
 | `.ai/config` | Kit settings (section 7). | Yes |
+| `/map-project`, `/docs-check` commands | One file each in `.claude/commands/`, `.cursor/commands/`, `.gemini/commands/`, `.github/prompts/`, `.windsurf/workflows/` (for the tools you chose). A command file of yours with the same name is kept. | Yes |
 | `.ai/templates/` | Entry formats for the changelog and map. Updated on re-install. | Yes |
 | `.ai/lint-ignore.txt` | Optional: names the map mentions on purpose that aren't in the code. | Yes |
 | `.ai/.state/` | Per-session scratch data for the hooks. Added to `.gitignore`. | No |
-| `.claude/hooks/ai-log.sh`, `ai-unity-facts.py`, `ai-docs.version` | The shared scripts every tool calls, and the installed version. | Yes |
+| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-docs.version` | The shared scripts every tool calls, and the installed version. | Yes |
 | `CLAUDE.md`, `.claude/settings.json` | Claude Code: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
 | `GEMINI.md`, `.gemini/settings.json` | Gemini CLI: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
 | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json` | Cursor: always-applied rule; hooks (merged with yours). | Yes |
@@ -211,8 +222,8 @@ Files the Unity Editor saves on its own don't count against an agent that only u
 ### Agents without hooks (Codex, Copilot, Windsurf, Aider, others)
 
 `AGENTS.md` tells them to:
-1. run `bash .claude/hooks/ai-log.sh brief` at the start of a task (the same summary as above);
-2. run `bash .claude/hooks/ai-log.sh verify` before finishing, and fix what it reports until it prints `OK`;
+1. run `bash .ai/bin/ai-log.sh brief` at the start of a task (the same summary as above);
+2. run `bash .ai/bin/ai-log.sh verify` before finishing, and fix what it reports until it prints `OK`;
 3. end their commit messages with a trailer naming themselves, e.g. `AI-Agent: Codex (gpt-5)`.
 
 ### Git checks (everyone)
@@ -265,9 +276,15 @@ REQUIRE_LOG_FOR=ai
 AGENTS=claude,codex,cursor,copilot,gemini,windsurf,aider
 ```
 
-### Settings at the top of `.claude/hooks/ai-log.sh`
+`IGNORE_CHANGES` lists files that never need a changelog entry, because Unity, the package manager or an SDK rewrites them on its own. Comma-separated globs; `*` also matches across folders:
 
-These are kit defaults; change them in the kit's copy (`kit/.claude/hooks/ai-log.sh`) and re-install, so the change isn't lost on the next upgrade.
+```ini
+IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
+```
+
+### Settings at the top of `.ai/bin/ai-log.sh`
+
+These are kit defaults; change them in the kit's copy (`kit/.ai/bin/ai-log.sh`) and re-install, so the change isn't lost on the next upgrade.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -286,19 +303,28 @@ Names the map mentions on purpose that don't exist in the code (an example name,
 
 ## 8. Command reference
 
+**In your AI tool** (Claude Code, Cursor, Gemini CLI, Copilot, Windsurf):
+
+| Command | What it does |
+|---|---|
+| `/map-project` | Build or refresh the map: reads the generated facts, coverage and stale reports, writes or updates feature sections, splits the map if long, runs lint, and logs the update. Add a feature or folder name to focus it. |
+| `/docs-check` | Runs lint, stale, coverage and verify, fixes what they report, and summarises what still needs a person. |
+
+**In a terminal:**
+
 Run from the project folder:
 
 | Command | What it does |
 |---|---|
-| `bash .claude/hooks/ai-log.sh brief` | The session summary (for tools without hooks) |
-| `bash .claude/hooks/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a pre-filled entry if not |
-| `bash .claude/hooks/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
-| `bash .claude/hooks/ai-log.sh stale` | Map sections whose files changed since the section was last updated |
-| `bash .claude/hooks/ai-log.sh coverage` | Project scripts, prefabs and scenes the map doesn't mention |
-| `bash .claude/hooks/ai-log.sh unity-facts` | Regenerate `.ai/generated/unity-facts.md` now |
-| `bash .claude/hooks/ai-log.sh split-map` | Move each feature into `.ai/features/<name>.md`; the map becomes an index |
-| `bash .claude/hooks/ai-log.sh archive` | Move changelog entries beyond the newest 20 into monthly files |
-| `bash .claude/hooks/ai-log.sh git-hooks` | Install the git checks in this clone |
+| `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |
+| `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a pre-filled entry if not |
+| `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
+| `bash .ai/bin/ai-log.sh stale` | Map sections whose files changed since the section was last updated |
+| `bash .ai/bin/ai-log.sh coverage` | Project scripts, prefabs and scenes the map doesn't mention |
+| `bash .ai/bin/ai-log.sh unity-facts` | Regenerate `.ai/generated/unity-facts.md` now |
+| `bash .ai/bin/ai-log.sh split-map` | Move each feature into `.ai/features/<name>.md`; the map becomes an index |
+| `bash .ai/bin/ai-log.sh archive` | Move changelog entries beyond the newest 20 into monthly files |
+| `bash .ai/bin/ai-log.sh git-hooks` | Install the git checks in this clone |
 
 ---
 
@@ -334,13 +360,13 @@ Restart the tool in the project; hooks and rules load at session start. In Gemin
 Read the message: it says which file the map still lists, which map path is broken, or which changed file the AI commit didn't log. Fix and commit again, or skip once with `AI_DOCS_SKIP=1 git commit ...`.
 
 **Commits fail with "No such file" for ai-log.sh.**
-Shouldn't happen since v0.5.0: the git hook line does nothing if the script is missing. If you see it, re-run the installer (or `bash .claude/hooks/ai-log.sh git-hooks`) to replace an old hook line.
+Shouldn't happen since v0.5.0: the git hook line does nothing if the script is missing. If you see it, re-run the installer (or `bash .ai/bin/ai-log.sh git-hooks`) to replace an old hook line.
 
 **`verify` reports files the Unity Editor changed by itself** (e.g. `Assets/LevelPlay/Editor/LevelPlayVersions.json`, `Assets/StreamingAssets/build_info`).
-Known limitation: `verify` compares the working tree with the last commit, so it can't tell the Editor's changes from an agent's. Commit or discard those files before asking an agent to run `verify`. (Agents with hooks aren't affected: they only count files they edited.)
+`verify` compares the working tree with the last commit, so it can't tell the Editor's changes from an agent's. Add such files to `IGNORE_CHANGES` in `.ai/config` (section 7) and they're skipped everywhere.
 
 **The session summary says ".ai/generated/unity-facts.md could not be regenerated".**
-Run `bash .claude/hooks/ai-log.sh unity-facts` to see the error. Usually `python3` is missing, or a scene file can't be read.
+Run `bash .ai/bin/ai-log.sh unity-facts` to see the error. Usually `python3` is missing, or a scene file can't be read.
 
 **Cursor doesn't ask the agent to keep working.**
 Cursor's `stop` follow-up has been unreliable in some versions. The rule file still tells the agent to log its work, and the git `commit-msg` check catches AI commits without an entry.
@@ -356,7 +382,7 @@ Run the installer and commands from Git Bash. Path handling for Windows is built
 ## 11. For kit maintainers
 
 ```bash
-bash tests/run.sh          # 159 automated checks, about 30 seconds (needs git, jq, python3)
+bash tests/run.sh          # 185 automated checks, about 30 seconds (needs git, jq, python3)
 ```
 ```bash
 bash tests/run.sh agents   # only sections whose name contains "agents"

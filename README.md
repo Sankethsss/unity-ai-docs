@@ -16,27 +16,31 @@ and a map of where each feature lives, so later agents (and people) can find the
 | `.ai/AI_CHANGELOG.md` | Log of agent changes, newest first (latest 20 entries). Older ones move to `.ai/changelog/YYYY-MM.md`. |
 | `.ai/generated/unity-facts.md` | **Generated** from the scenes, prefabs and Build Settings (text or binary): build scenes and whether they're enabled, what each scene/prefab uses, where each script is attached, unattached MonoBehaviours. Regenerated at session start when assets change. Needs `python3`. |
 | `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
-| `.claude/hooks/ai-log.sh`, `.claude/hooks/ai-unity-facts.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (They live under `.claude/` for history; other agents call them from there too.) |
-| `.ai/config` | Kit settings: which agents are set up, and which commits must carry a changelog entry (`REQUIRE_LOG_FOR=ai\|all\|off`). |
-| Per-agent files | Only for the agents you choose, see below. |
+| `.ai/bin/ai-log.sh`, `.ai/bin/ai-unity-facts.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.) |
+| `.ai/config` | Kit settings: which agents are set up, which commits must carry a changelog entry (`REQUIRE_LOG_FOR=ai\|all\|off`), and files that never need a log because Unity or an SDK rewrites them (`IGNORE_CHANGES`). |
+| Per-agent files | Only for the agents you choose, see below, including the `/map-project` and `/docs-check` commands. |
 
 ## Supported agents
 `AGENTS.md` is always installed and is the single source of the rules; each tool's own rules file gets the same block (between markers, replaced on re-install). Choose tools with `--agents` (comma-separated, or `all`); the choice is saved in `.ai/config`.
 
 | Agent (`--agents` name) | Reads the rules from | Checks run automatically | Files added |
 |---|---|---|---|
-| Claude Code (`claude`) | `CLAUDE.md` → `@AGENTS.md` | Yes: session summary, tracking, Stop hook | `CLAUDE.md`, `.claude/settings.json` |
-| Gemini CLI (`gemini`) | `GEMINI.md` → `@AGENTS.md` | Yes: `SessionStart`, `BeforeAgent`, `AfterTool`, `AfterAgent` hooks (Gemini asks you to trust project hooks once) | `GEMINI.md`, `.gemini/settings.json` |
-| Cursor (`cursor`) | `.cursor/rules/ai-docs.mdc` (always applied) and `AGENTS.md` | **Experimental**: `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution`, `stop` hooks. Cursor's `stop` follow-up has been unreliable in some versions, so the git check is the backstop. | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json` |
+| Claude Code (`claude`) | `CLAUDE.md` → `@AGENTS.md` | Yes: session summary, tracking, Stop hook | `CLAUDE.md`, `.claude/settings.json`, `.claude/commands/` |
+| Gemini CLI (`gemini`) | `GEMINI.md` → `@AGENTS.md` | Yes: `SessionStart`, `BeforeAgent`, `AfterTool`, `AfterAgent` hooks (Gemini asks you to trust project hooks once) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/` |
+| Cursor (`cursor`) | `.cursor/rules/ai-docs.mdc` (always applied) and `AGENTS.md` | **Experimental**: `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution`, `stop` hooks. Cursor's `stop` follow-up has been unreliable in some versions, so the git check is the backstop. | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json`, `.cursor/commands/` |
 | OpenAI Codex (`codex`) | `AGENTS.md` (native) | No hooks: runs `brief` / `verify` as `AGENTS.md` tells it, plus the git checks | none |
-| GitHub Copilot (`copilot`) | `.github/copilot-instructions.md` (its coding agent also reads `AGENTS.md`) | No hooks: `brief` / `verify` + git checks | `.github/copilot-instructions.md` |
-| Windsurf (`windsurf`) | `.windsurf/rules/ai-docs.md` (always on) | No hooks: `brief` / `verify` + git checks | `.windsurf/rules/ai-docs.md` |
+| GitHub Copilot (`copilot`) | `.github/copilot-instructions.md` (its coding agent also reads `AGENTS.md`) | No hooks: `brief` / `verify` + git checks | `.github/copilot-instructions.md`, `.github/prompts/` |
+| Windsurf (`windsurf`) | `.windsurf/rules/ai-docs.md` (always on) | No hooks: `brief` / `verify` + git checks | `.windsurf/rules/ai-docs.md`, `.windsurf/workflows/` |
 | Aider (`aider`) | `AGENTS.md` via `.aider.conf.yml` `read:` | No hooks: `brief` / `verify` + git checks | `.aider.conf.yml` (only if you have none) |
 | Any other tool that reads `AGENTS.md` | `AGENTS.md` | `brief` / `verify` + git checks | none |
 
+**Commands in each tool:** `/map-project` (build or refresh the map from the code, the generated facts and the coverage gaps) and `/docs-check` (run lint, stale, coverage and verify, and fix what they find). Written in each tool's own format: `.claude/commands/`, `.cursor/commands/`, `.gemini/commands/*.toml`, `.github/prompts/*.prompt.md`, `.windsurf/workflows/`. The source text is in the kit's `kit/commands/`. A command file you wrote yourself with the same name is kept. Codex only supports user-level prompts, so it relies on `AGENTS.md`.
+
+**Files that change on their own:** list them in `IGNORE_CHANGES` in `.ai/config` (comma-separated globs, `*` also matches across folders). The Stop hooks, `verify` and the commit check then never ask for a log entry for them. The default list has files Unity, the package manager and the Android resolver rewrite; add project-specific ones such as `Assets/StreamingAssets/build_info`.
+
 **How enforcement works for every tool:**
 - **Hooks** (Claude Code, Gemini CLI, Cursor): the agent is stopped before it finishes and told exactly what to log, as described below. All three use the same checks.
-- **`brief` and `verify`** (tools without hooks): `AGENTS.md` tells the agent to run `bash .claude/hooks/ai-log.sh brief` at the start of a task and `... verify` before finishing; `verify` exits with an error and a pre-filled entry until the work is logged.
+- **`brief` and `verify`** (tools without hooks): `AGENTS.md` tells the agent to run `bash .ai/bin/ai-log.sh brief` at the start of a task and `... verify` before finishing; `verify` exits with an error and a pre-filled entry until the work is logged.
 - **git `commit-msg` check** (everyone): a commit made by an AI agent that changes project files must include its changelog entry. AI commits are recognised by an `AI-Agent:` trailer (which `AGENTS.md` asks every agent to add) or a known agent co-author (Claude, Copilot, Cursor, Codex, Gemini, Devin, aider, ...). Set `REQUIRE_LOG_FOR=all` in `.ai/config` to apply it to people too, or `off`.
 
 ## Works with
@@ -59,7 +63,7 @@ Needs `jq` and `bash`; `python3` for the Unity facts. Safe to re-run, and re-run
 - It replaces only its own block in `AGENTS.md`, including blocks from earlier versions that had no markers.
 - It swaps its own entries in `.claude/settings.json` for the current ones and keeps any other hooks (needs `jq`).
 
-The installer says whether it is installing, upgrading (from which version) or re-applying, and stamps the version in `.claude/hooks/ai-docs.version` and the `AGENTS.md` rules block. It also installs the git pre-commit check for that clone; other clones run `bash .claude/hooks/ai-log.sh git-hooks` once.
+The installer says whether it is installing, upgrading (from which version) or re-applying, and stamps the version in `.ai/bin/ai-docs.version` and the `AGENTS.md` rules block. It also installs the git pre-commit check for that clone; other clones run `bash .ai/bin/ai-log.sh git-hooks` once.
 
 Restart Claude Code in the project afterwards. On Windows, run it from Git Bash.
 
@@ -102,28 +106,28 @@ When it blocks for any reason, it also lists changed files that aren't in the ma
 
 ## Manual commands (run from the project root)
 ```bash
-bash .claude/hooks/ai-log.sh brief       # the session summary (for tools without hooks)
+bash .ai/bin/ai-log.sh brief       # the session summary (for tools without hooks)
 ```
 ```bash
-bash .claude/hooks/ai-log.sh verify      # are this working tree's changes logged? exit 1 + pre-filled entry if not
+bash .ai/bin/ai-log.sh verify      # are this working tree's changes logged? exit 1 + pre-filled entry if not
 ```
 ```bash
-bash .claude/hooks/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
+bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
 ```
 ```bash
-bash .claude/hooks/ai-log.sh stale       # map sections whose listed files changed since the section was last updated
+bash .ai/bin/ai-log.sh stale       # map sections whose listed files changed since the section was last updated
 ```
 ```bash
-bash .claude/hooks/ai-log.sh unity-facts # regenerate .ai/generated/unity-facts.md now
+bash .ai/bin/ai-log.sh unity-facts # regenerate .ai/generated/unity-facts.md now
 ```
 ```bash
-bash .claude/hooks/ai-log.sh coverage    # project scripts, prefabs and scenes the map doesn't mention
+bash .ai/bin/ai-log.sh coverage    # project scripts, prefabs and scenes the map doesn't mention
 ```
 ```bash
-bash .claude/hooks/ai-log.sh archive     # move entries beyond the newest 20 into .ai/changelog/
+bash .ai/bin/ai-log.sh archive     # move entries beyond the newest 20 into .ai/changelog/
 ```
 ```bash
-bash .claude/hooks/ai-log.sh split-map   # move each feature into .ai/features/<name>.md; the map becomes an index
+bash .ai/bin/ai-log.sh split-map   # move each feature into .ai/features/<name>.md; the map becomes an index
 ```
 Split the map when it gets long. Agents then read only the feature file they need, which saves tokens.
 
@@ -151,6 +155,8 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 ### Unity facts generator
 `ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. It sees *which* scripts and prefabs are used, not object names or field values. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
 
+**Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Carousel1` names `Prototype`, which names `Carousel1` and `Carousel3`.
+
 ## Fail-safe
 Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/settings.json`, they stay silent in a project without `.ai/`, and a failing facts generator shows one short line, never a traceback. The only way a hook blocks is the Stop hook's deliberate "please log this" message, at most twice per turn.
 
@@ -161,7 +167,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-159 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+185 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

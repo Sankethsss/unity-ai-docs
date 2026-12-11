@@ -10,7 +10,11 @@ DEST="${1:-}"; ALL="${2:-}"
 DEST="$(cd "$DEST" && pwd)"
 echo "Removing the Agentic Documentation kit from $DEST"
 
-for f in ai-log.sh ai-unity-facts.py ai-docs.version; do
+for f in ai-log.sh ai-unity-facts.py ai-docs.version; do   # current location
+  [ -f "$DEST/.ai/bin/$f" ] && rm "$DEST/.ai/bin/$f" && echo "  removed  .ai/bin/$f"
+done
+rmdir "$DEST/.ai/bin" 2>/dev/null
+for f in ai-log.sh ai-unity-facts.py ai-docs.version; do   # location before 0.7.0
   [ -f "$DEST/.claude/hooks/$f" ] && rm "$DEST/.claude/hooks/$f" && echo "  removed  .claude/hooks/$f"
 done
 rmdir "$DEST/.claude/hooks" 2>/dev/null
@@ -37,6 +41,15 @@ unblock() {  # $1 = file: remove our rules block; delete the file if only our bl
     rm "$f"; echo "  removed  $1"
   else echo "  removed  our rules block from $1 (your own text kept)"; fi
 }
+# commands the kit generated (only files carrying its marker)
+for f in .claude/commands .cursor/commands .gemini/commands .github/prompts .windsurf/workflows; do
+  for c in "$DEST/$f"/map-project.* "$DEST/$f"/docs-check.*; do
+    [ -f "$c" ] && grep -q "ai-docs: generated" "$c" && rm "$c" && echo "  removed  ${c#"$DEST"/}"
+  done
+  rmdir "$DEST/$f" 2>/dev/null
+done
+rmdir "$DEST/.claude" 2>/dev/null
+
 unblock .cursor/rules/ai-docs.mdc
 unblock .windsurf/rules/ai-docs.md
 unblock .github/copilot-instructions.md

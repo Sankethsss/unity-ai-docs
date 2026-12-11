@@ -7,7 +7,7 @@ This project keeps a shared memory for AI agents in `.ai/`:
 |---|---|
 | `.ai/PROJECT_MAP.md` | Where each feature lives: scripts, prefabs, scenes, ScriptableObjects, and how to extend it. In big projects it is an index that links to `.ai/features/<name>.md`. |
 | `.ai/AI_CHANGELOG.md` | Append-only log of agent changes, newest first. Older entries are in `.ai/changelog/YYYY-MM.md`. |
-| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
+| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, which scenes name which (page order), and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
 | `.ai/templates/` | The exact format for new entries. |
 
 At the start of each session you are shown the mapped features, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
@@ -35,12 +35,12 @@ Git checks also apply to every tool and person: commits that delete or move file
 
 ## If your tool doesn't run these checks for you
 Claude Code, Gemini CLI and Cursor run the checks automatically through hooks. In any other tool (Codex, Copilot, Windsurf, Aider, ...), do it yourself:
-1. **At the start of a task**, run `bash .claude/hooks/ai-log.sh brief` and read the output (recent changes, possibly out-of-date map sections).
-2. **Before you finish**, run `bash .claude/hooks/ai-log.sh verify` and fix everything it reports until it prints `OK`.
+1. **At the start of a task**, run `bash .ai/bin/ai-log.sh brief` and read the output (recent changes, possibly out-of-date map sections).
+2. **Before you finish**, run `bash .ai/bin/ai-log.sh verify` and fix everything it reports until it prints `OK`.
 3. **When you commit**, end the commit message with a trailer naming yourself, e.g. `AI-Agent: Codex (gpt-5)`, and include the `.ai/` changes in the same commit.
 
 ## Do not
 - Rewrite or delete old changelog entries (append only; correct mistakes with a new entry). Archiving is done by the hook.
-- Log changes to `Library/`, `Temp/`, `Logs/`, `UserSettings/` or `.meta`-only changes.
+- Log changes to `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `.meta`-only changes, or files listed in `IGNORE_CHANGES` in `.ai/config` (Unity rewrites those on its own).
 - Edit generated files (`*.csproj`, `*.sln`, `Library/`, `.ai/generated/`) or change a file's line endings. Keep each file's existing CRLF/LF style.
 <!-- ai-docs:end -->
