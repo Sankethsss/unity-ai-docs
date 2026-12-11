@@ -6,6 +6,16 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.8.2 (2026-12-11)
+
+### Fixed (found in the first live test)
+- **The generated facts file changed in every session.** Whenever scripts changed, `.ai/generated/unity-facts.md` was rewritten with a new "Generated ... on <date>" line even when nothing else in it changed, leaving a one-line change in the working tree. The generator now leaves the file untouched when only the timestamp would differ (it just marks it as checked, so it isn't re-run every session), and the session summary hides the new "Unchanged" message.
+
+### Confirmed live (kit 0.8.1, real Claude Code session on mlp-movie, Sonnet, in a worktree)
+- Session-start summary, change tracking, Stop hook block with a pre-filled entry, `verify`, `brief`, and the git `commit-msg` check (rejected without the changelog, accepted with it) all work. The agent also corrected an out-of-date map line on its own.
+
+---
+
 ## 0.8.1 (2026-12-11)
 
 ### Fixed (found in the first live test in a real Claude Code session)

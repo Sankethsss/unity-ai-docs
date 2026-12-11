@@ -531,7 +531,7 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
 session_text() {  # the summary shown at session start (and by "brief")
   local facts_msg feats cov recent stale outdated
   facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .ai/bin/ai-log.sh unity-facts)"
-  facts_msg="$(printf '%s' "$facts_msg" | grep -v '^Wrote ')"
+  facts_msg="$(printf '%s' "$facts_msg" | grep -v -e '^Wrote ' -e '^Unchanged ')"
   echo "## Project docs (.ai/)"
   echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
   echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."

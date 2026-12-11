@@ -383,7 +383,7 @@ Run the installer and commands from Git Bash. Path handling for Windows is built
 ## 11. For kit maintainers
 
 ```bash
-bash tests/run.sh          # 197 automated checks, about 30 seconds (needs git, jq, python3)
+bash tests/run.sh          # 203 automated checks, about 30 seconds (needs git, jq, python3)
 ```
 ```bash
 bash tests/run.sh agents   # only sections whose name contains "agents"
