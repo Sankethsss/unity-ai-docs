@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Generate .ai/generated/unity-facts.md: facts agents can't read from binary Unity files.
+
+Usage: python3 ai-unity-facts.py <project root> [<output file>]
+
+What it finds, by scanning scene and prefab files for script/prefab asset IDs
+(works for both text (YAML) and binary serialization):
+  - Build Settings scene list with enabled/disabled state
+  - which project scripts and prefabs each scene and prefab uses
+  - where each project script is used
+  - project MonoBehaviours attached nowhere (dead-code candidates)
+It does not see object names, hierarchy or field values.
+"""
+import os, re, sys, time
+
+# Folders treated as third-party: their scripts/prefabs are not reported (edit to taste).
+THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
+               "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/Unity-Logs-Viewer/",
+               "Assets/Samples/", "Assets/ThirdParty/", "Assets/Third Party/", "Assets/AssetStore/")
+FAMILY_MIN = 3        # scenes sharing a name stem (Level1, Level2, ...) are summarised as a family
+COMMON_SHARE = 0.8    # items in at least this share of a family are listed once as "common"
+MANY = 6              # "used in N scenes" instead of listing them all
+
+root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
+out_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, ".ai", "generated", "unity-facts.md")
+rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
+third = lambda p: p.startswith(THIRD_PARTY) or "/Editor/" in p or p.startswith("Assets/Editor/")
+
+# ---- asset GUIDs from .meta files
+scripts, prefabs, scenes = {}, {}, []          # guid -> path ; list of scene paths
+for d, dirs, files in os.walk(os.path.join(root, "Assets")):
+    for f in files:
+        full = os.path.join(d, f)
+        if f.endswith(".unity"):
+            if not rel(full).startswith(THIRD_PARTY):
+                scenes.append(rel(full))
+            continue
+        if not f.endswith(".meta"):
+            continue
+        target = f[:-5]
+        if not target.endswith((".cs", ".prefab")):
+            continue
+        try:
+            m = re.search(r"guid: ([0-9a-f]{32})", open(full, errors="ignore").read(512))
+        except OSError:
+            continue
+        if m:
+            p = rel(os.path.join(d, target))
+            (scripts if target.endswith(".cs") else prefabs)[m.group(1)] = p
+scenes.sort()
+
+def swapped(g):  # binary serialization stores each hex pair nibble-swapped
+    return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))
+
+proj_scripts = {g: p for g, p in scripts.items() if not third(p)}
+proj_prefabs = {g: p for g, p in prefabs.items() if not p.startswith(THIRD_PARTY)}
+watch = {**{g: ("s", p) for g, p in proj_scripts.items()}, **{g: ("p", p) for g, p in proj_prefabs.items()}}
+watch_bin = {swapped(g): v for g, v in watch.items()}
+
+def refs(path):
+    data = open(os.path.join(root, path), "rb").read()
+    if data[:5] == b"%YAML":
+        found = {g.decode() for g in re.findall(rb"guid: ([0-9a-f]{32})", data)}
+        hits = [watch[g] for g in found if g in watch]
+    else:
+        hits = [v for b, v in watch_bin.items() if b in data]
+    s = sorted({os.path.basename(p)[:-3] for k, p in hits if k == "s"})
+    pf = sorted({p for k, p in hits if k == "p" and p != path})
+    return s, pf
+
+scene_refs = {s: refs(s) for s in scenes}
+prefab_refs = {p: refs(p) for p in sorted(proj_prefabs.values())}
+
+# ---- Build Settings
+build, build_note = [], ""
+bs = os.path.join(root, "ProjectSettings", "EditorBuildSettings.asset")
+if os.path.exists(bs):
+    raw = open(bs, "rb").read()
+    if raw[:5] == b"%YAML":
+        for m in re.finditer(rb"- enabled: (\d)\s+path: ([^\r\n]+)", raw):
+            build.append((m.group(2).decode().strip(), m.group(1) == b"1"))
+    else:
+        build_note = " (read from the binary file; confirm in File > Build Settings)"
+        for m in re.finditer(rb"Assets/[^\x00]+?\.unity", raw):
+            s = m.start() - 4
+            if s >= 4 and int.from_bytes(raw[s:s + 4], "little") == len(m.group(0)):
+                build.append((m.group(0).decode(errors="replace"), raw[s - 4] == 1))
+
+# ---- where scripts are used, and dead-code candidates
+used_in = {}
+for container, (s, _) in list(scene_refs.items()) + list(prefab_refs.items()):
+    for name in s:
+        used_in.setdefault(name, []).append(container)
+
+src = {}
+for g, p in proj_scripts.items():
+    try:
+        src[p] = open(os.path.join(root, p), errors="ignore").read()
+    except OSError:
+        pass
+bases = {}
+for p, text in src.items():
+    for m in re.finditer(r"class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*([\w.]+)", text):
+        bases[m.group(1)] = (m.group(2).split(".")[-1], p)
+def is_mb(cls, seen=()):
+    b = bases.get(cls, (None,))[0]
+    if b in ("MonoBehaviour", "NetworkBehaviour"): return True
+    return b in bases and b not in seen and is_mb(b, seen + (cls,))
+unattached, code_only = [], []
+parents = {b for b, _ in bases.values()}   # base classes are "used" by their subclasses
+for cls, (_, p) in sorted(bases.items()):
+    if os.path.basename(p)[:-3] != cls or not is_mb(cls) or cls in used_in or cls in parents:
+        continue
+    others = [q for q, t in src.items() if q != p and re.search(r"\b%s\b" % re.escape(cls), t)]
+    (code_only if others else unattached).append((p, others))
+
+# ---- scene families (Level1, Level2, ... -> "Level*")
+def stem(p): return re.sub(r"\d+$", "", os.path.basename(p)[:-6])
+fams = {}
+for s in scenes: fams.setdefault(stem(s), []).append(s)
+fams = {k: v for k, v in fams.items() if len(v) >= FAMILY_MIN and any(ch.isdigit() for ch in "".join(v))}
+
+# ---- write
+L = []
+w = L.append
+w("# Unity facts (generated)\n")
+w(f"Generated by `.claude/hooks/ai-unity-facts.py` on {time.strftime('%Y-%m-%d %H:%M')}. **Don't edit by hand**: it is "
+  "regenerated at session start whenever scenes, prefabs, scripts or Build Settings change. Prefer these facts "
+  "over hand-written notes when they disagree.\n")
+w("Found by scanning scene and prefab files for script and prefab asset IDs. It shows *which* project scripts and "
+  "prefabs a scene or prefab uses (third-party folders excluded), not object names, hierarchy or field values.\n")
+if build:
+    w(f"## Build Settings{build_note}\n")
+    n = 0
+    for p, en in build:
+        n += en
+        w(f"- {'**' + str(n - 1) + '**' if en else '~~off~~'} `{p}`" + ("" if en else " (disabled, not shipped)"))
+    w("")
+w("## Scenes\n")
+done = set()
+for k, members in sorted(fams.items()):
+    sets = [set(scene_refs[s][0]) for s in members]; psets = [set(scene_refs[s][1]) for s in members]
+    cs = sorted(x for x in set().union(*sets) if sum(x in t for t in sets) >= COMMON_SHARE * len(members))
+    cp = sorted(x for x in set().union(*psets) if sum(x in t for t in psets) >= COMMON_SHARE * len(members))
+    w(f"### `{k}*` family ({len(members)} scenes)")
+    w(f"- Common scripts (in at least {int(COMMON_SHARE * 100)}%): " + (", ".join(f"`{x}`" for x in cs) or "none"))
+    w(f"- Common prefabs: " + (", ".join(f"`{x}`" for x in cp) or "none"))
+    for s in sorted(members, key=lambda x: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", x)]):
+        xs = sorted(set(scene_refs[s][0]) - set(cs)); xp = sorted(set(scene_refs[s][1]) - set(cp))
+        miss = sorted(set(cs) - set(scene_refs[s][0]))
+        bits = ([("+ " + ", ".join(f"`{x}`" for x in xs + xp))] if xs or xp else []) + \
+               ([("missing common: " + ", ".join(f"`{x}`" for x in miss))] if miss else [])
+        if bits: w(f"  - `{s}`: " + "; ".join(bits))
+        done.add(s)
+    w("")
+for s in scenes:
+    if s in done: continue
+    sc, pf = scene_refs[s]
+    w(f"- `{s}`: scripts " + (", ".join(f"`{x}`" for x in sc) or "none") + "; prefabs " + (", ".join(f"`{x}`" for x in pf) or "none"))
+w("\n## Prefabs (project prefabs that hold scripts or other prefabs)\n")
+if not any(sc or pf for sc, pf in prefab_refs.values()): w("- none")
+for p, (sc, pf) in prefab_refs.items():
+    if sc or pf:
+        w(f"- `{p}`: " + ", ".join(f"`{x}`" for x in sc) + (("; nests " + ", ".join(f"`{x}`" for x in pf)) if pf else ""))
+w("\n## Where each project script is attached\n")
+for name in sorted(used_in):
+    where = used_in[name]
+    sc = [x for x in where if x.endswith(".unity")]; pf = [x for x in where if x.endswith(".prefab")]
+    sc_txt = (f"{len(sc)} scenes" if len(sc) > MANY else ", ".join(os.path.basename(x)[:-6] for x in sc))
+    w(f"- `{name}`: " + "; ".join(t for t in [sc_txt and "scenes: " + sc_txt,
+                                               pf and "prefabs: " + ", ".join(os.path.basename(x)[:-7] for x in pf)] if t))
+w("\n## MonoBehaviours attached nowhere\n")
+w("Not on any scene or prefab. Check before deleting: something may still add them at runtime by name.\n")
+for p, _ in unattached: w(f"- `{p}`: not referenced from other code either")
+for p, others in code_only: w(f"- `{p}`: referenced from code ({', '.join(os.path.basename(o) for o in others[:3])})")
+if not unattached and not code_only: w("- none")
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+open(out_path, "w").write("\n".join(L) + "\n")
+print(f"Wrote {rel(out_path)}: {len(scenes)} scenes, {len(prefab_refs)} prefabs, {len(proj_scripts)} project scripts.")

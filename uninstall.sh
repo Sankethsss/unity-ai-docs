@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Removes the Agentic Documentation kit from a project.
+# Usage: ./uninstall.sh /path/to/UnityProject [--all]
+#   default  removes the hooks, settings entries, rules block, git hook and .gitignore lines,
+#            but KEEPS the docs in .ai/ (the map and changelog are your team's knowledge)
+#   --all    also deletes .ai/
+set -uo pipefail
+DEST="${1:-}"; ALL="${2:-}"
+[ -n "$DEST" ] && [ -d "$DEST" ] || { echo "usage: $0 /path/to/UnityProject [--all]"; exit 1; }
+DEST="$(cd "$DEST" && pwd)"
+echo "Removing the Agentic Documentation kit from $DEST"
+
+for f in ai-log.sh ai-unity-facts.py ai-docs.version; do
+  [ -f "$DEST/.claude/hooks/$f" ] && rm "$DEST/.claude/hooks/$f" && echo "  removed  .claude/hooks/$f"
+done
+rmdir "$DEST/.claude/hooks" 2>/dev/null
+
+S="$DEST/.claude/settings.json"
+if [ -f "$S" ] && grep -q "ai-log.sh" "$S"; then
+  if command -v jq >/dev/null; then
+    jq '(.hooks // {}) |= (with_entries(.value |= map(select(all((.hooks // [])[]; (.command // "") | contains("ai-log.sh") | not))))
+                         | with_entries(select(.value | length > 0)))
+        | if .hooks == {} then del(.hooks) else . end' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
+    if [ "$(jq -c . "$S")" = "{}" ]; then rm "$S"; echo "  removed  .claude/settings.json (nothing else in it)"
+    else echo "  removed  our hooks from .claude/settings.json"; fi
+  else echo "  !! jq not installed: remove the ai-log.sh entries from .claude/settings.json by hand"; fi
+fi
+rmdir "$DEST/.claude" 2>/dev/null
+
+A="$DEST/AGENTS.md"
+if [ -f "$A" ] && grep -q "ai-docs:start" "$A"; then
+  awk '/ai-docs:start/ { skip = 1; next } /ai-docs:end/ { skip = 0; next } !skip' "$A" > "$A.tmp" && mv "$A.tmp" "$A"
+  if ! grep -q '[^[:space:]]' "$A"; then
+    rm "$A"; echo "  removed  AGENTS.md (only our rules were in it)"
+    C="$DEST/CLAUDE.md"
+    if [ -f "$C" ]; then
+      grep -v '^@AGENTS\.md$' "$C" > "$C.tmp"; mv "$C.tmp" "$C"
+      if grep -q '[^[:space:]]' "$C"; then echo "  removed  @AGENTS.md from CLAUDE.md"; else rm "$C"; echo "  removed  CLAUDE.md (only the import was in it)"; fi
+    fi
+  else echo "  removed  our rules block from AGENTS.md (your own text kept)"; fi
+fi
+
+if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  H="$(git -C "$DEST" rev-parse --git-path hooks)/pre-commit"; case "$H" in /*) ;; *) H="$DEST/$H" ;; esac
+  if [ -f "$H" ] && grep -q "# ai-docs" "$H"; then
+    grep -v "# ai-docs" "$H" > "$H.tmp"; mv "$H.tmp" "$H"; chmod +x "$H"
+    if [ "$(grep -cv '^#!' "$H")" -eq 0 ]; then rm "$H"; fi
+    echo "  removed  git pre-commit check"
+  fi
+fi
+
+GI="$DEST/.gitignore"
+if [ -f "$GI" ] && grep -q "^\.ai/\.state/" "$GI"; then
+  grep -v -e '^# Agentic Documentation hook state$' -e '^\.ai/\.state/$' "$GI" > "$GI.tmp"; mv "$GI.tmp" "$GI"
+  echo "  removed  .ai/.state/ from .gitignore"
+fi
+
+if [ "$ALL" = "--all" ]; then rm -rf "$DEST/.ai"; echo "  removed  .ai/ (map, changelog, generated facts)"
+else rm -rf "$DEST/.ai/.state"; echo "  kept     .ai/ (map, changelog, generated facts). Delete it yourself, or re-run with --all."; fi
+echo "Done. Restart Claude Code in the project so the hooks stop loading."

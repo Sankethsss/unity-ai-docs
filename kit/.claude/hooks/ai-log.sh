@@ -1,0 +1,632 @@
+#!/usr/bin/env bash
+# Agentic Documentation hooks for Claude Code (Unity projects).
+#
+# Hook commands (wired up in .claude/settings.json):
+#   session    SessionStart      archive old log entries, print a docs summary + stale-map warnings
+#   start      UserPromptSubmit  snapshot the project for this turn
+#   track      PostToolUse       record each file the agent edits (and whether it used Bash)
+#   check      Stop              block until the changes are logged well and the map isn't stale
+# Manual commands (run from the project root):
+#   lint         list paths and code names in the map that no longer exist (exit 1 if any)
+#   unity-facts  regenerate .ai/generated/unity-facts.md (also done at session start when assets change)
+#   stale        list map sections whose listed files changed since the section was last updated
+#   coverage     list project scripts, prefabs and scenes the map doesn't mention
+#   git-hooks    install the git pre-commit check for this clone (the installer does this too)
+#   pre-commit   (run by git) block commits that delete/move files the map lists, or that break the map
+#   archive    move changelog entries beyond the newest KEEP_ENTRIES into .ai/changelog/YYYY-MM.md
+#   split-map  move each feature in PROJECT_MAP.md into .ai/features/<name>.md (map becomes an index)
+#
+# Needs bash, sed, awk, grep, find; git is optional but recommended; python3 for unity-facts.
+# macOS + Git Bash on Windows.
+
+WATCH_DIRS="Assets Packages ProjectSettings"   # folders whose changes must be logged
+KEEP_ENTRIES=20                                # entries kept in AI_CHANGELOG.md before archiving
+RECENT_ENTRIES=5                               # changelog titles shown to the agent at session start
+MAX_BLOCKS=2                                   # reminders before letting the agent stop anyway
+
+MODE="${1:-}"
+ROOT="${CLAUDE_PROJECT_DIR:-$(pwd)}"
+AI="$ROOT/.ai"
+CHANGELOG="$AI/AI_CHANGELOG.md"
+MAP="$AI/PROJECT_MAP.md"
+FEATURES="$AI/features"
+FACTS="$AI/generated/unity-facts.md"
+HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
+GENERATED_GLOBS="*.csproj *.sln"                # files Unity regenerates; agents shouldn't edit them
+# Third-party folders left out of coverage (keep in step with THIRD_PARTY in ai-unity-facts.py)
+THIRD_PARTY_RE='^Assets/(Plugins|GoogleMobileAds|UniWebView|TextMesh Pro|ExternalDependencyManager|LevelPlay|Unity-Logs-Viewer|Samples|ThirdParty|Third Party|AssetStore)/'
+MARKER="<!-- NEW ENTRIES BELOW -->"
+TAB="$(printf '\t')"
+
+# ---------------------------------------------------------------- helpers
+
+INPUT=""
+case "$MODE" in session|start|track|check) INPUT="$(cat)" ;; esac
+
+json_field() {  # first "key": "value" in the hook input
+  printf '%s' "$INPUT" | grep -o "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | head -n1 \
+    | sed 's/^[^:]*:[[:space:]]*"//; s/"$//'
+}
+
+json_escape() {
+  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '\r' \
+    | awk 'BEGIN{ORS=""} NR>1{print "\\n"} {print}'
+}
+
+norm_path() {  # JSON/Windows path -> forward slashes, C:/ drive form
+  printf '%s' "$1" | sed -e 's#\\\\#/#g' -e 's#\\#/#g' \
+    -e 's#^/\([a-zA-Z]\)/#\1:/#' -e 's#^\([a-zA-Z]\):/#\1:/#' | awk '{ if ($0 ~ /^[A-Za-z]:\//) $0 = tolower(substr($0,1,1)) substr($0,2); print }'
+}
+
+to_rel() {  # absolute path -> path relative to project root
+  local p root
+  p="$(norm_path "$1")"; root="$(norm_path "$ROOT")"
+  case "$p" in "$root"/*) p="${p#"$root"/}" ;; esac
+  printf '%s' "$p"
+}
+
+in_watch() {
+  case "$1" in *.meta) return 1 ;; esac
+  local d; for d in $WATCH_DIRS; do case "$1" in "$d"/*) return 0 ;; esac; done
+  return 1
+}
+
+is_git() { git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+git_snapshot() {  # "path<TAB>hash" for every dirty file under the watched dirs
+  # shellcheck disable=SC2086
+  git -C "$ROOT" status --porcelain=v1 -z --untracked-files=all -- $WATCH_DIRS 2>/dev/null |
+  while IFS= read -r -d '' e; do
+    st="${e:0:2}"; p="${e:3}"
+    paths="$p"
+    case "$st" in R*|C*) IFS= read -r -d '' old; paths="$p
+$old" ;; esac
+    printf '%s\n' "$paths" | while IFS= read -r q; do
+      if [ -f "$ROOT/$q" ]; then h="$(git -C "$ROOT" hash-object -- "$q" 2>/dev/null)"; else h="deleted"; fi
+      printf '%s\t%s\n' "$q" "$h"
+    done
+  done | sort -u
+}
+
+map_files() {
+  [ -f "$MAP" ] && printf '%s\n' "$MAP"
+  [ -d "$FEATURES" ] && find "$FEATURES" -type f -name '*.md' | sort
+}
+
+in_map() {  # is this path mentioned anywhere in the map?
+  local f
+  while IFS= read -r f; do grep -qF -- "$1" "$f" && return 0; done < <(map_files)
+  return 1
+}
+
+lint_paths() {  # rooted paths in the map that don't exist
+  map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' \
+    | grep -E '^(Assets|Packages|ProjectSettings)/' | grep -v -e '[{}*<>]' -e '…' -e '\.\.\.' \
+    | sed 's#/$##' | sort -u | while IFS= read -r p; do [ -e "$ROOT/$p" ] || printf '%s\n' "$p"; done
+}
+
+archive() {
+  [ -f "$CHANGELOG" ] || return 0
+  local n tmp part m dest
+  n=$(grep -cE '^## [0-9]{4}-[0-9]{2}-[0-9]{2}' "$CHANGELOG")
+  [ "$n" -gt "$KEEP_ENTRIES" ] || return 0
+  tmp="$AI/.state/archive.$$"; rm -rf "$tmp"; mkdir -p "$tmp" "$AI/changelog"
+  awk -v keep="$KEEP_ENTRIES" -v dir="$tmp" -v marker="$MARKER" '
+    BEGIN { out = dir "/main.md" }
+    !seen { print > out; if (index($0, marker)) seen = 1; next }
+    /^## [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ {
+      idx++
+      out = (idx > keep) ? dir "/" substr($2, 1, 7) ".part" : dir "/main.md"
+    }
+    { print > out }
+  ' "$CHANGELOG"
+  for part in "$tmp"/*.part; do
+    [ -f "$part" ] || continue
+    m="$(basename "$part" .part)"; dest="$AI/changelog/$m.md"
+    {
+      printf '# AI Changelog archive: %s\n\nOlder entries moved from .ai/AI_CHANGELOG.md. Newest first.\n\n' "$m"
+      cat "$part"
+      [ -f "$dest" ] && awk '/^## [0-9][0-9][0-9][0-9]-/ { go = 1 } go' "$dest"
+    } > "$tmp/$m.md"
+    mv "$tmp/$m.md" "$dest"
+  done
+  mv "$tmp/main.md" "$CHANGELOG"
+  rm -rf "$tmp"
+  echo "Archived $((n - KEEP_ENTRIES)) old changelog entries into .ai/changelog/."
+}
+
+unit_name() {  # display name of a map file
+  case "$1" in
+    "$MAP") echo "Project overview" ;;
+    *) grep -m1 '^## ' "$1" | sed 's/^## //' ;;
+  esac
+}
+
+stale_units() {  # "name<TAB>count" for map files whose listed paths changed in git after the map file did
+  is_git || return 0
+  local tmp="$AI/.state/stale.$$" f fts min now n paths
+  mkdir -p "$AI/.state"; now=$(date +%s)
+  map_files | while IFS= read -r f; do
+    if [ -n "$(git -C "$ROOT" status --porcelain -- "$f" 2>/dev/null)" ]; then fts=$now
+    else fts=$(git -C "$ROOT" log -1 --format=%ct -- "$f" 2>/dev/null); fi
+    printf '%s\t%s\n' "${fts:-$now}" "$f"
+  done > "$tmp.units"
+  min=$(cut -f1 "$tmp.units" | sort -n | head -n1)
+  [ -n "$min" ] || { rm -f "$tmp.units"; return 0; }
+  # shellcheck disable=SC2086
+  git -C "$ROOT" log --since="@$min" --format='@%ct' --name-only -- $WATCH_DIRS > "$tmp.log" 2>/dev/null
+  # "ts<TAB>section<TAB>path" for every rooted path; sections of an unsplit map are reported separately
+  while IFS="$TAB" read -r fts f; do
+    awk -v ts="$fts" -v unit="$(unit_name "$f")" -v ismap="$([ "$f" = "$MAP" ] && echo 1)" '
+      ismap && /^## / { sec = substr($0, 4); if (sec == "Features") sec = "" ; next }
+      { line = $0
+        while (match(line, /`(Assets|Packages|ProjectSettings)\/[^`]*`/)) {
+          p = substr(line, RSTART + 1, RLENGTH - 2); sub(/\/$/, "", p)
+          # skip broad folders like Assets/Scripts: any change under them would flag the section
+          broad = (split(p, seg, "/") <= 2 && seg[2] !~ /\./)
+          if (!broad) print ts "\t" (ismap ? (sec == "" ? unit : sec) : unit) "\t" p
+          line = substr(line, RSTART + RLENGTH) } }' "$f"
+  done < "$tmp.units" | sort -u > "$tmp.pairs"
+  awk -F '\t' -v logf="$tmp.log" '
+    BEGIN { while ((getline l < logf) > 0) {
+              if (l ~ /^@/) ts = substr(l, 2) + 0
+              else if (l != "" && l !~ /\.meta$/ && (!(l in last) || ts > last[l])) last[l] = ts } }
+    { for (f in last) if (last[f] > $1 && (f == $3 || index(f, $3 "/") == 1) && !((($2) SUBSEP f) in hit)) {
+        hit[$2, f] = 1; c[$2]++; if (!($2 in order)) { order[$2] = ++n; name[n] = $2 } } }
+    END { for (i = 1; i <= n; i++) print name[i] "\t" c[name[i]] }' "$tmp.pairs"
+  rm -f "$tmp.pairs"
+  rm -f "$tmp.units" "$tmp.log"
+}
+
+unity_facts() {  # regenerate the facts file if it's missing or assets changed since it was written
+  [ "$1" = "force" ] || [ ! -f "$FACTS" ] || [ -n "$(find "$ROOT/Assets" "$ROOT/ProjectSettings" \
+      \( -name '*.unity' -o -name '*.prefab' -o -name '*.cs' -o -name 'EditorBuildSettings.asset' \) \
+      -newer "$FACTS" -print 2>/dev/null | head -n1)" ] || return 0
+  [ -d "$ROOT/Assets" ] && [ -f "$HOOKS_DIR/ai-unity-facts.py" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then py=python3; elif command -v python >/dev/null 2>&1; then py=python; else
+    echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; fi
+  "$py" "$HOOKS_DIR/ai-unity-facts.py" "$ROOT" "$FACTS"
+}
+
+lint_names() {  # backticked code names (Class, Class.Member) in the map that appear nowhere in the C# code
+  local ids="$AI/.state/ids.$$" ignore="$AI/lint-ignore.txt" t part miss
+  mkdir -p "$AI/.state"
+  # Known names: identifiers in the C# code, asset file names (scenes, prefabs, ...),
+  # tags/layers (TagManager, text or binary) and package names.
+  { find "$ROOT/Assets" -name '*.cs' -print0 2>/dev/null | xargs -0 cat 2>/dev/null
+    find "$ROOT/Assets" -type f ! -name '*.meta' 2>/dev/null | sed 's#.*/##; s#\.[^.]*$##'
+    cat "$ROOT/ProjectSettings/TagManager.asset" "$ROOT/Packages/manifest.json" 2>/dev/null
+  } | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$ids"
+  map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' \
+    | grep -E '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\(\))?$' | grep -E '[A-Z.]' \
+    | grep -vE '\.(cs|json|xml|md|txt|unity|prefab|asset|asmdef|mat|anim|controller|png|jpg|psd|wav|mp3|ogg|ttf|dll|aar|jar|plist|exr|meta)$' \
+    | sed 's/()$//' | sort -u | while IFS= read -r t; do
+      [ -f "$ignore" ] && { grep -qxF -- "$t" "$ignore" || grep -qxF -- "${t%%.*}" "$ignore"; } && continue
+      miss=""
+      for part in $(printf '%s' "$t" | tr '.' ' '); do grep -qxF -- "$part" "$ids" || miss=1; done
+      [ -n "$miss" ] && printf '%s\n' "$t"
+    done
+  rm -f "$ids"
+}
+
+coverage_rows() {  # "1|0<TAB>path" for each project script, prefab and scene: is it mentioned in the map?
+  local tok="$AI/.state/tok.$$"; mkdir -p "$AI/.state"
+  map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' | sed 's#/$##' | sort -u > "$tok"
+  find "$ROOT/Assets" -type f \( -name '*.cs' -o -name '*.prefab' -o -name '*.unity' \) 2>/dev/null \
+    | sed "s#^$ROOT/##" | grep -vE "$THIRD_PARTY_RE" | sort | awk -v tokf="$tok" '
+    function stem(x) { sub(/^.*\//, "", x); sub(/\.[^.]*$/, "", x); return x }
+    function dir(x) { sub(/\/[^\/]*$/, "", x); return x }
+    BEGIN { while ((getline t < tokf) > 0) {
+              tok[t] = 1; n = split(t, seg, "/")
+              if (t ~ /^Assets\// && n >= 3) folder[t] = 1
+              st = stem(t); if (st ~ /[^0-9][0-9]+$/) { fam = st; sub(/[0-9]+$/, "", fam); family[(t ~ /\// ? dir(t) "/" : "") fam] = 1; family[fam] = 1 } } }
+    { p = $0; name = p; sub(/^.*\//, "", name); st = stem(p); m = (p in tok) || (st in tok) || (name in tok)
+      if (!m) for (fd in folder) if (index(p, fd "/") == 1) { m = 1; break }
+      if (!m && st ~ /[^0-9][0-9]+$/) { fam = st; sub(/[0-9]+$/, "", fam); m = ((dir(p) "/" fam) in family) || (fam in family) }
+      print (m ? 1 : 0) "\t" p }'
+  rm -f "$tok"
+}
+
+entry_commit() {  # short hash of the commit that added a changelog heading line (empty if not committed yet)
+  is_git || return 0
+  git -C "$ROOT" log --format=%h --reverse -S"$1" -- .ai/AI_CHANGELOG.md 2>/dev/null | head -n1
+}
+
+install_git_hooks() {  # add our pre-commit check to this clone's hooks, keeping any existing hook
+  is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
+  local dir hook line
+  dir="$(git -C "$ROOT" rev-parse --git-path hooks)"; case "$dir" in /*) ;; *) dir="$ROOT/$dir" ;; esac
+  mkdir -p "$dir"; hook="$dir/pre-commit"
+  line='bash "$(git rev-parse --show-toplevel)/.claude/hooks/ai-log.sh" pre-commit || exit 1  # ai-docs'
+  if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then echo "git pre-commit check already installed."; return 0; fi
+  [ -f "$hook" ] || printf '#!/usr/bin/env bash\n' > "$hook"
+  printf '%s\n' "$line" >> "$hook"; chmod +x "$hook"
+  echo "Installed the git pre-commit check ($hook)."
+}
+
+pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with AI_DOCS_SKIP=1 git commit ...
+  [ -n "${AI_DOCS_SKIP:-}" ] && return 0
+  is_git || return 0
+  local gone=() f problems=""
+  # Files this commit deletes or renames away, that the map still mentions (as staged)
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do
+    [ -n "$f" ] && in_map "$f" && gone+=("$f")
+  done < <({ git -C "$ROOT" diff --cached --name-only --diff-filter=DR --no-renames -- $WATCH_DIRS 2>/dev/null; \
+           git -C "$ROOT" diff --cached --name-status --diff-filter=R -- $WATCH_DIRS 2>/dev/null | cut -f2; } | sort -u)
+  if [ ${#gone[@]} -gt 0 ]; then
+    problems="This commit deletes or moves files that the project map (.ai/) still lists:"
+    for f in "${gone[@]}"; do problems="$problems
+  - $f"; done
+    problems="$problems
+Update .ai/PROJECT_MAP.md / .ai/features/ in the same commit."
+  fi
+  # If the map itself is in this commit, it must pass lint
+  if git -C "$ROOT" diff --cached --name-only -- .ai/PROJECT_MAP.md .ai/features 2>/dev/null | grep -q .; then
+    out="$(bash "$HOOKS_DIR/ai-log.sh" lint 2>&1)" || problems="${problems:+$problems
+
+}The project map has problems:
+$out"
+  fi
+  [ -z "$problems" ] && return 0
+  printf '%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$problems" >&2
+  return 1
+}
+
+coverage_summary() {  # one line, e.g. "scripts 95/112, prefabs 20/32, scenes 36/37"
+  coverage_rows | awk -F '\t' '
+    { k = ($2 ~ /\.cs$/) ? "scripts" : ($2 ~ /\.prefab$/) ? "prefabs" : "scenes"; t[k]++; if ($1) m[k]++; T++; if ($1) M++ }
+    END { if (!T) exit; printf "%d%% (scripts %d/%d, prefabs %d/%d, scenes %d/%d)", 100 * M / T, m["scripts"], t["scripts"], m["prefabs"], t["prefabs"], m["scenes"], t["scenes"] }'
+}
+
+is_text_file() {
+  case "$1" in
+    *.cs|*.shader|*.cginc|*.hlsl|*.compute|*.json|*.xml|*.txt|*.md|*.asmdef|*.asmref|*.uss|*.uxml|*.yaml|*.yml|*.csv) return 0 ;;
+    *.asset|*.prefab|*.unity|*.mat|*.controller|*.anim) [ "$(head -c 5 "$ROOT/$1" 2>/dev/null)" = "%YAML" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+eol_changed() {  # prints "CRLF -> LF" / "LF -> CRLF" if a tracked text file's line endings flipped vs HEAD
+  local f="$1" o n
+  is_git && [ -f "$ROOT/$f" ] && is_text_file "$f" || return 0
+  git -C "$ROOT" cat-file -e "HEAD:$f" 2>/dev/null || return 0
+  o=$(git -C "$ROOT" show "HEAD:$f" 2>/dev/null | tr -cd '\r' | wc -c | tr -d ' ')
+  n=$(tr -cd '\r' < "$ROOT/$f" | wc -c | tr -d ' ')
+  if [ "$o" -gt 0 ] && [ "$n" -eq 0 ]; then echo "CRLF -> LF"; elif [ "$o" -eq 0 ] && [ "$n" -gt 1 ]; then echo "LF -> CRLF"; fi
+}
+
+is_generated() {
+  local g; for g in $GENERATED_GLOBS; do case "$1" in $g|*/$g) return 0 ;; esac; done
+  case "$1" in Library/*|Temp/*|obj/*|Logs/*) return 0 ;; esac
+  return 1
+}
+
+split_map() {
+  [ -f "$MAP" ] || { echo "No $MAP"; exit 1; }
+  grep -q '^## Features' "$MAP" || { echo "PROJECT_MAP.md needs a '## Features' heading above the feature blocks."; exit 1; }
+  mkdir -p "$FEATURES"
+  awk -v fdir="$FEATURES" '
+    function slug(s) { s = tolower(s); gsub(/[^a-z0-9]+/, "-", s); gsub(/^-+|-+$/, "", s); return s }
+    BEGIN { idx = fdir "/.index.tmp" }
+    # The starter intro describes a single-file map; swap it for index wording.
+    !infeat && /^Where each feature lives and how to extend it\. Agents: read this before making changes,$/ {
+      if ((getline nxt) > 0 && nxt !~ /^update it after adding\/moving\/renaming files\./) { print > idx; print nxt > idx; next }
+      print "Project overview plus an index of features. Each feature'"'"'s details are in its own file under" > idx
+      print "`.ai/features/`. Agents: read the overview, then only the feature file(s) your task touches." > idx
+      print "After adding/moving/renaming files, update that feature file. For a new feature, add a file in the" > idx
+      print "format of `.ai/templates/map-feature.md` and link it in the list below." > idx
+      next
+    }
+    !infeat && /^<!-- Add one block per feature using/ { next }
+    !infeat { print > idx; if ($0 ~ /^## Features/) infeat = 1; next }
+    /^## / {
+      name = substr($0, 4); f = slug(name) ".md"; cur = fdir "/" f; n++
+      print "- [" name "](features/" f ")" > idx
+      print $0 > cur; next
+    }
+    cur == "" { if ($0 !~ /^<!-- Add one block per feature using/) print > idx; next }
+    { print > cur }
+    END { print n + 0 > (fdir "/.count.tmp") }
+  ' "$MAP"
+  mv "$FEATURES/.index.tmp" "$MAP"
+  n="$(cat "$FEATURES/.count.tmp")"; rm -f "$FEATURES/.count.tmp"
+  if [ "$n" -eq 0 ]; then echo "Nothing to split: PROJECT_MAP.md has no feature sections under '## Features'."; return 0; fi
+  [ "$n" -eq 1 ] && word="feature" || word="features"
+  echo "Moved $n $word into .ai/features/. PROJECT_MAP.md is now an index."
+
+  # Text like "see the X gotchas" or "described above" pointed at other sections of one file.
+  # After the split those sections live in other files, so list them for a human or agent to fix.
+  refs="$(cd "$AI" && grep -HniE '(^|[^a-z])(see [^`]|above([^a-z]|$)|below([^a-z]|$))' features/*.md 2>/dev/null | grep -v '\.ai/' \
+    | awk '{
+        split($0, p, ":"); loc = p[1] ":" p[2]; line = substr($0, length(loc) + 2)
+        if (match(tolower(line), /(see [^`]|above|below)/)) {
+          from = (RSTART > 45) ? RSTART - 45 : 1
+          snip = substr(line, from, RSTART - from + 50)
+          print loc ": " (from > 1 ? "..." : "") snip (length(line) > from + length(snip) ? "..." : "")
+        }
+      }')"
+  if [ -n "$refs" ]; then
+    echo
+    echo "Check these lines: they may refer to other sections, which are now in other files."
+    echo "Name the file instead, e.g. (see the gotchas in \`.ai/features/<name>.md\`):"
+    printf '%s\n' "$refs" | sed 's/^/  /'
+  fi
+}
+
+# ---------------------------------------------------------------- state
+
+SID="$(json_field session_id)"; SID="${SID:-default}"
+STATE="$AI/.state/$SID"
+
+case "$MODE" in
+
+# SessionStart: whatever we print is added to the agent's context.
+session)
+  mkdir -p "$STATE"
+  model="$(json_field model)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
+  find "$AI/.state" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
+  archive >/dev/null
+
+  facts_msg="$(unity_facts 2>&1 | grep -v '^Wrote ')"
+
+  echo "## Project docs (.ai/)"
+  echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
+  echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."
+  [ -n "$facts_msg" ] && echo "$facts_msg"
+  if [ -f "$MAP" ]; then
+    feats="$( { grep -E '^## ' "$MAP" | sed 's/^## //' | grep -vE '^(Project overview|Features)$'
+                grep -oE '^- \[[^]]+\]\(features/' "$MAP" | sed 's/^- \[//; s/\](features\/$//'; } | awk 'NR>1{printf " | "} {printf "%s", $0}')"
+    [ -n "$feats" ] && echo "Mapped features: $feats"
+    cov="$(coverage_summary)"
+    [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. If your task touches an unmapped file, add it to the right feature."
+  fi
+  if [ -f "$CHANGELOG" ]; then
+    recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
+      index($0, marker) { on = 1; next }
+      on && /^## / { if (++n > max) exit; print }' "$CHANGELOG" | while IFS= read -r h; do
+        c="$(entry_commit "$h")"; printf -- '- %s%s\n' "${h#\#\# }" "${c:+ ($c)}"; done)"
+    if [ -n "$recent" ]; then echo; echo "Recent changes (newest first; details in .ai/AI_CHANGELOG.md):"; printf '%s\n' "$recent"; fi
+  fi
+  stale="$(lint_paths)"
+  if [ -n "$stale" ]; then
+    echo; echo "Warning: the map mentions paths that no longer exist. Fix them when you work in that area:"
+    printf '%s\n' "$stale" | head -n 15 | sed 's/^/  - /'
+  fi
+  outdated="$(stale_units)"
+  if [ -n "$outdated" ]; then
+    echo; echo "Possibly out of date (files these sections list changed after the section was last updated; verify before relying on them):"
+    printf '%s\n' "$outdated" | awk -F '\t' '{ printf "  - %s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
+  fi
+  exit 0
+  ;;
+
+# UserPromptSubmit: snapshot. Print nothing (stdout would be added to context).
+start)
+  mkdir -p "$STATE"
+  rm -f "$STATE/touched" "$STATE/bash_used" "$STATE/blocks" "$STATE/generated"
+  touch "$STATE/start"
+  if [ -f "$CHANGELOG" ]; then cp "$CHANGELOG" "$STATE/changelog.base"; else : > "$STATE/changelog.base"; fi
+  if is_git; then
+    git -C "$ROOT" rev-parse HEAD > "$STATE/head" 2>/dev/null || : > "$STATE/head"
+    git_snapshot > "$STATE/git.base"
+    # shellcheck disable=SC2086
+    git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null > "$STATE/gen.base"
+  fi
+  exit 0
+  ;;
+
+# PostToolUse (Edit|Write|MultiEdit|NotebookEdit|Bash)
+track)
+  [ -f "$STATE/start" ] || exit 0
+  tool="$(json_field tool_name)"
+  if [ "$tool" = "Bash" ]; then touch "$STATE/bash_used"; exit 0; fi
+  p="$(json_field file_path)"; [ -n "$p" ] || p="$(json_field notebook_path)"
+  [ -n "$p" ] || exit 0
+  rel="$(to_rel "$p")"
+  in_watch "$rel" && printf '%s\n' "$rel" >> "$STATE/touched"
+  is_generated "$rel" && printf '%s\n' "$rel" >> "$STATE/generated"
+  exit 0
+  ;;
+
+# Stop: print {"decision":"block","reason":...} to keep the agent working.
+check)
+  [ -f "$STATE/start" ] || exit 0
+  changed="$STATE/changed"; : > "$changed"
+  [ -f "$STATE/touched" ] && cat "$STATE/touched" >> "$changed"
+
+  # Files changed through Bash (scripts, git mv/rm, commits). Only looked at if the agent used Bash,
+  # so files the Unity Editor saves on its own don't count against an agent that only used Edit/Write.
+  if [ -f "$STATE/bash_used" ]; then
+    if is_git && [ -f "$STATE/git.base" ]; then
+      git_snapshot > "$STATE/git.now"
+      { grep -Fvxf "$STATE/git.base" "$STATE/git.now"; grep -Fvxf "$STATE/git.now" "$STATE/git.base"; } \
+        | cut -f1 >> "$changed"
+      base_head="$(cat "$STATE/head" 2>/dev/null)"
+      now_head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
+      if [ -n "$base_head" ] && [ "$base_head" != "$now_head" ]; then
+        # shellcheck disable=SC2086
+        git -C "$ROOT" diff --name-only --no-renames "$base_head" "$now_head" -- $WATCH_DIRS >> "$changed" 2>/dev/null
+      fi
+    else
+      for d in $WATCH_DIRS; do
+        [ -d "$ROOT/$d" ] && find "$ROOT/$d" -type f -newer "$STATE/start" 2>/dev/null | while IFS= read -r f; do to_rel "$f"; echo; done
+      done >> "$changed"
+    fi
+  fi
+
+  commit="uncommitted"
+  if is_git && [ -f "$STATE/head" ]; then
+    h="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null)"; b="$(cut -c1-${#h} "$STATE/head" 2>/dev/null)"
+    [ -n "$h" ] && [ "$h" != "$b" ] && commit="$h"
+  fi
+
+  files=()
+  while IFS= read -r f; do in_watch "$f" && files+=("$f"); done < <(sort -u "$changed")
+
+  # Files Unity regenerates (project files, Library/...): edited with Edit/Write, or changed via Bash.
+  gen=()
+  [ -f "$STATE/generated" ] && while IFS= read -r f; do gen+=("$f"); done < <(sort -u "$STATE/generated")
+  if [ -f "$STATE/bash_used" ] && is_git; then
+    # shellcheck disable=SC2086
+    while IFS= read -r f; do gen+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
+      | grep -Fvxf "$STATE/gen.base" | cut -c4-)
+  fi
+  [ ${#files[@]} -eq 0 ] && [ ${#gen[@]} -eq 0 ] && { rm -f "$STATE/blocks"; exit 0; }
+
+  # What did the agent add to the changelog this turn?
+  newtext=""
+  [ -f "$CHANGELOG" ] && newtext="$(grep -Fvxf "$STATE/changelog.base" "$CHANGELOG")"
+
+  problems=""
+  missing=(); stale=(); unmapped=(); eol=()
+  for f in "${files[@]}"; do
+    base="$(basename "$f")"
+    [ -n "$newtext" ] && ! printf '%s' "$newtext" | grep -qF -- "$base" && missing+=("$f")
+    if [ -e "$ROOT/$f" ]; then
+      in_map "$f" || unmapped+=("$f")
+      e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
+    else
+      in_map "$f" && stale+=("$f")
+    fi
+  done
+
+  if [ ${#files[@]} -eq 0 ]; then
+    :
+  elif [ -z "$newtext" ] && [ ${#files[@]} -le 2 ]; then
+    when="$(date '+%Y-%m-%d %H:%M')"
+    list=""; for f in "${files[@]}"; do list="$list
+- \`$f\` - <what changed and why>"; done
+    problems="$problems
+You changed project files this turn but did not log them. It's a small change, so a short entry is enough. Add this to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace the <...> placeholders (also update the map if this changes how a feature works or where its files are):
+
+## $when - <short task title>$list
+"
+  elif [ -z "$newtext" ]; then
+    when="$(date '+%Y-%m-%d %H:%M')"
+    model="$(cat "$STATE/model" 2>/dev/null)"; agent="Claude Code${model:+ ($model)}"
+    list=""; for f in "${files[@]:0:40}"; do list="$list
+  - \`$f\` - <what changed>"; done
+    [ ${#files[@]} -gt 40 ] && list="$list
+  - ...and $(( ${#files[@]} - 40 )) more"
+    problems="$problems
+You changed project files this turn but did not log them. Add this entry to .ai/AI_CHANGELOG.md, directly below the line $MARKER, and replace every <...> placeholder:
+
+## $when - <short task title>
+- **Agent:** $agent
+- **Requested by:** <person or ticket>
+- **Feature(s):** <feature names from PROJECT_MAP.md>
+- **Changes:**$list
+- **Why:** <why>
+- **Map updated:** <yes: which feature / no: why not needed>
+- **Follow-ups / risks:** <risks or \"none\">
+"
+  else
+    if [ ${#missing[@]} -gt 0 ]; then
+      problems="$problems
+Your changelog entry does not mention these changed files. Add each one to its Changes list:"
+      for f in "${missing[@]}"; do problems="$problems
+  - $f"; done
+    fi
+    if printf '%s' "$newtext" | grep -qE '<(short task title|person or ticket|feature names|what changed|why>|yes: which|risks or)'; then
+      problems="$problems
+Your changelog entry still contains template placeholders like <what changed>. Replace them with real text."
+    fi
+  fi
+
+  if [ ${#gen[@]} -gt 0 ]; then
+    problems="$problems
+You edited files that Unity generates; they are overwritten on the next refresh, so the change won't last. Revert them (for example with git checkout) and make the change in the real source instead:"
+    for f in "${gen[@]}"; do problems="$problems
+  - $f"; done
+  fi
+
+  if [ ${#eol[@]} -gt 0 ]; then
+    problems="$problems
+These files had all their line endings converted, so every line shows as changed in the diff. Restore the original line endings and keep only your real edits:"
+    for f in "${eol[@]}"; do problems="$problems
+  - $f"; done
+  fi
+
+  if [ ${#stale[@]} -gt 0 ]; then
+    problems="$problems
+These files were deleted or moved but .ai/PROJECT_MAP.md (or .ai/features/) still lists them. Update the map:"
+    for f in "${stale[@]}"; do problems="$problems
+  - $f"; done
+  fi
+
+  [ -z "$problems" ] && { rm -f "$STATE/blocks"; exit 0; }
+
+  count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
+  if [ "$count" -ge "$MAX_BLOCKS" ]; then
+    echo "ai-log: documentation still incomplete after $MAX_BLOCKS reminders; letting the agent stop." >&2
+    rm -f "$STATE/blocks"; exit 0
+  fi
+  echo $((count + 1)) > "$STATE/blocks"
+
+  if [ ${#unmapped[@]} -gt 0 ]; then
+    problems="$problems
+Not in the map yet (add them to the right feature if they belong to one):"
+    for f in "${unmapped[@]:0:15}"; do problems="$problems
+  - $f"; done
+  fi
+
+  printf '{"decision":"block","reason":"%s"}\n' "$(json_escape "${problems#?}")"
+  exit 0
+  ;;
+
+git-hooks)
+  install_git_hooks
+  ;;
+
+pre-commit)
+  pre_commit || exit 1
+  ;;
+
+lint)
+  rc=0
+  stale="$(lint_paths)"
+  if [ -n "$stale" ]; then echo "Paths in the map that no longer exist:"; printf '%s\n' "$stale" | sed 's/^/  - /'; rc=1
+  else echo "Paths OK: every listed path exists."; fi
+  names="$(lint_names)"
+  if [ -n "$names" ]; then
+    echo "Code names in the map that appear nowhere in the C# code (renamed or removed?). If one is a Unity API or"
+    echo "other external name, add it on its own line to .ai/lint-ignore.txt:"
+    printf '%s\n' "$names" | sed 's/^/  - /'; rc=1
+  else echo "Names OK: every backticked class/member name exists in the code."; fi
+  exit $rc
+  ;;
+
+unity-facts)
+  mkdir -p "$AI/.state"; unity_facts force
+  ;;
+
+coverage)
+  echo "Map coverage: $(coverage_summary)"
+  gaps="$(coverage_rows | awk -F '\t' '$1 == 0 { print $2 }')"
+  if [ -n "$gaps" ]; then
+    echo "Not mentioned in the map (by path, name, a specific folder, or a numbered family like Level1..Level9):"
+    printf '%s\n' "$gaps" | awk '{ d = $0; sub(/\/[^\/]*$/, "", d); f = $0; sub(/^.*\//, "", f); n[d]++; l[d] = l[d] (n[d] > 1 ? ", " : "") f }
+      END { for (d in n) printf "  %s/ (%d): %s\n", d, n[d], l[d] }' | sort
+  fi
+  ;;
+
+stale)
+  out="$(stale_units)"
+  if [ -n "$out" ]; then printf '%s\n' "$out" | awk -F '\t' '{ printf "%s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
+  else echo "No map section has listed files that changed after it was last updated."; fi
+  ;;
+
+archive)
+  mkdir -p "$AI/.state"; out="$(archive)"; echo "${out:-Nothing to archive (at most $KEEP_ENTRIES entries).}"
+  ;;
+
+split-map)
+  split_map
+  ;;
+
+*)
+  echo "usage: ai-log.sh session|start|track|check|lint|unity-facts|stale|coverage|git-hooks|pre-commit|archive|split-map" >&2
+  exit 0
+  ;;
+esac

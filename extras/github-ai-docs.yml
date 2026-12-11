@@ -1,0 +1,21 @@
+# Optional CI check for the agent docs. Copy to .github/workflows/ai-docs.yml in the project.
+# Fails the PR if the project map lists paths or code names that no longer exist, and reports
+# map sections whose files changed since they were last updated (as a warning).
+name: ai-docs
+on: [pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history, for the "possibly out of date" check
+      - name: Map lint (paths and code names)
+        run: bash .claude/hooks/ai-log.sh lint
+      - name: Possibly out-of-date map sections
+        run: |
+          out="$(bash .claude/hooks/ai-log.sh stale)"
+          echo "$out"
+          case "$out" in "No map section"*) ;; *) echo "::warning::Some map sections may be out of date (see log)";; esac
+      - name: Map coverage
+        run: bash .claude/hooks/ai-log.sh coverage

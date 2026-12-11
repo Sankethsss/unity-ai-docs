@@ -1,0 +1,127 @@
+# Agentic Documentation Tool (Unity + Claude Code)
+
+Kit version: see `VERSION`. This is a prototype, so versions stay below 1.0.0.
+
+A drop-in kit that makes AI agents keep a record of everything they change in a Unity project,
+and a map of where each feature lives, so later agents (and people) can find the right files fast.
+
+## What it adds to a project
+| Path | What it does |
+|---|---|
+| `AGENTS.md` | Rules: read the map before changing things, log and update the map after. Our part sits between `ai-docs:start/end` markers, so the rest of the file is yours. |
+| `CLAUDE.md` | `@AGENTS.md`, which makes Claude Code load the rules every session. |
+| `.ai/PROJECT_MAP.md` | Feature → scripts / prefabs / scenes / ScriptableObjects / how to extend. Can be split into `.ai/features/*.md`. |
+| `.ai/AI_CHANGELOG.md` | Log of agent changes, newest first (latest 20 entries). Older ones move to `.ai/changelog/YYYY-MM.md`. |
+| `.ai/generated/unity-facts.md` | **Generated** from the scenes, prefabs and Build Settings (text or binary): build scenes and whether they're enabled, what each scene/prefab uses, where each script is attached, unattached MonoBehaviours. Regenerated at session start when assets change. Needs `python3`. |
+| `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
+| `.claude/hooks/ai-log.sh`, `.claude/hooks/ai-unity-facts.py` + `.claude/settings.json` | The hooks and the facts generator (below). |
+
+## Install, upgrade, uninstall
+```bash
+./install.sh /path/to/YourUnityProject
+```
+Safe to re-run, and re-running is how you upgrade:
+- It never overwrites an existing map or changelog.
+- It replaces only its own block in `AGENTS.md`, including blocks from earlier versions that had no markers.
+- It swaps its own entries in `.claude/settings.json` for the current ones and keeps any other hooks (needs `jq`).
+
+The installer says whether it is installing, upgrading (from which version) or re-applying, and stamps the version in `.claude/hooks/ai-docs.version` and the `AGENTS.md` rules block. It also installs the git pre-commit check for that clone; other clones run `bash .claude/hooks/ai-log.sh git-hooks` once.
+
+Restart Claude Code in the project afterwards. On Windows, run it from Git Bash.
+
+```bash
+./uninstall.sh /path/to/YourUnityProject        # remove hooks, settings entries, rules block, git hook; keep .ai/
+```
+```bash
+./uninstall.sh /path/to/YourUnityProject --all  # also delete .ai/
+```
+
+On a new project, ask Claude Code first:
+*"Scan the project and fill in .ai/PROJECT_MAP.md using the template."*
+
+## How the hooks work
+| Hook | What it does |
+|---|---|
+| **SessionStart** | Regenerates the Unity facts if assets changed, archives old changelog entries, and shows the agent: a "check before trusting" rule, the mapped features, the last 5 changelog titles, map paths that no longer exist, and **map sections that may be out of date** (files they list changed in git after the section was last committed). |
+| **UserPromptSubmit** | Takes a snapshot at the start of each turn: changed files under git, the HEAD commit, and a copy of the changelog. |
+| **PostToolUse** | Records the exact files the agent edits with Edit/Write, and notes whether it used Bash. |
+| **Stop** | Works out what changed this turn and blocks the agent from finishing until the docs are right (see below). |
+
+### What counts as "changed this turn"
+- Files the agent edited with Edit/Write. These are exact.
+- If the agent used Bash: everything git sees as changed since the snapshot, including deleted files, renames and the agent's own commits. Without git, it falls back to file modification times.
+- Only files under `Assets/`, `Packages/` and `ProjectSettings/` count, and `.meta` files never do. Change the folders with `WATCH_DIRS` at the top of `ai-log.sh`.
+
+Because Bash-based detection only runs when the agent used Bash, files the Unity Editor saves on its own don't trigger the hook for an agent that only edited files.
+
+### When the Stop hook blocks
+| Situation | What the agent is told |
+|---|---|
+| Files changed, no new changelog entry | A **pre-filled entry** (a short one-line-per-file form for 1–2 files) with the date, agent/model, every changed file, and the commit hash if it already committed. The agent only fills in the "what" and "why". |
+| Entry doesn't mention a changed file | Which files are missing. |
+| Entry still has `<...>` placeholders | To fill them in. |
+| A file the map lists was deleted or moved | Which map paths to fix. |
+| A file Unity generates was edited (`*.csproj`, `*.sln`, `Library/`, ...) | To revert it and change the real source. |
+| A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
+
+When it blocks for any reason, it also lists changed files that aren't in the map yet, as a suggestion only. After 2 reminders in one turn it lets the agent stop, so it can never loop.
+
+## Manual commands (run from the project root)
+```bash
+bash .claude/hooks/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
+```
+```bash
+bash .claude/hooks/ai-log.sh stale       # map sections whose listed files changed since the section was last updated
+```
+```bash
+bash .claude/hooks/ai-log.sh unity-facts # regenerate .ai/generated/unity-facts.md now
+```
+```bash
+bash .claude/hooks/ai-log.sh coverage    # project scripts, prefabs and scenes the map doesn't mention
+```
+```bash
+bash .claude/hooks/ai-log.sh archive     # move entries beyond the newest 20 into .ai/changelog/
+```
+```bash
+bash .claude/hooks/ai-log.sh split-map   # move each feature into .ai/features/<name>.md; the map becomes an index
+```
+Split the map when it gets long. Agents then read only the feature file they need, which saves tokens.
+
+`split-map` also:
+- replaces the starter intro with index wording (a custom intro is left alone),
+- lists lines that may refer to other sections ("see the X gotchas", "above", "below"). After the split those sections are in other files, so change each line to name the file, e.g. "see the gotchas in `.ai/features/<name>.md`". It flags lines and does not rewrite them, because which section a reference means can't be worked out reliably.
+
+The map template and `AGENTS.md` tell agents to name the file when referring to another feature, so new text doesn't need fixing later.
+
+### Checks for everyone, not just Claude Code
+- **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names. Skip once with `AI_DOCS_SKIP=1 git commit ...`. Existing pre-commit hooks are kept; ours is added as one line.
+- **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It fails a PR on map lint errors and reports possibly-out-of-date sections and coverage.
+
+### Commit links without editing history
+Changelog entries don't carry a commit line. The commit that added an entry is looked up from git (`git log -S`), and the session summary shows it next to each title, e.g. `Add save system (3f51500)`. Nothing rewrites the changelog after a commit, so the working tree stays clean.
+
+### Map coverage
+The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, prefabs 29/32, scenes 37/37)`. A file counts as mapped if the map mentions its path, its name, a specific folder it's in (three levels or deeper), or its numbered family (`Level3` is covered by `Level1` … `Level9`). Third-party folders are left out (`THIRD_PARTY_RE` in `ai-log.sh`).
+
+### What lint checks
+- **Paths:** every backticked `Assets/...`, `Packages/...`, `ProjectSettings/...` path must exist.
+- **Names:** every backticked code-like name (`AdFlow`, `AdFlow.ShowInterstitialThen`, `UNITY_EDITOR`) must appear somewhere in the project: in the C# code, an asset file name (scene, prefab), a tag or a package name. This catches renamed or deleted classes and methods. External names that appear nowhere (e.g. a Unity API the project doesn't call yet) go in `.ai/lint-ignore.txt`, one per line; listing `Foo` also covers `Foo.Bar`.
+
+### Unity facts generator
+`ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. It sees *which* scripts and prefabs are used, not object names or field values. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
+
+## Known limits
+- `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
+- The "mentions every file" check matches file names, not what the entry says about them.
+- Claude Code only. Other agents follow `AGENTS.md` voluntarily, nothing enforces it.
+- "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored for this check.
+- Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
+
+## Measuring whether it helps (the R&D part)
+`bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has the first, manual run (subagents).
+
+Manual method:
+1. Pick about 5 realistic feature tasks.
+2. Run each twice in fresh Claude Code sessions on the same commit: once with `.ai/` + `AGENTS.md` present and a filled-in map, once without.
+3. For each run, record files read, tokens/cost (`/cost`), wall-clock time, and mistakes or rework needed.
+4. Compare the two sets.

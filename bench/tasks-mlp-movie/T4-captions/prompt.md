@@ -1,0 +1,1 @@
+A developer added closed-caption text for a new voice-over clip by editing ClosedCaptioningHandler, but the captions never appear in the game. Why? What should they change instead? Don't modify any files.
