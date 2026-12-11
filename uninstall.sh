@@ -96,4 +96,4 @@ fi
 
 if [ "$ALL" = "--all" ]; then rm -rf "$DEST/.ai"; echo "  removed  .ai/ (map, changelog, generated facts)"
 else rm -rf "$DEST/.ai/.state"; echo "  kept     .ai/ (map, changelog, generated facts). Delete it yourself, or re-run with --all."; fi
-echo "Done. Restart Claude Code in the project so the hooks stop loading."
+echo "Done. Restart your AI tools in the project so the hooks stop loading."

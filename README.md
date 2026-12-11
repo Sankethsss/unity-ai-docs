@@ -2,6 +2,8 @@
 
 Kit version: see `VERSION`. This is a prototype, so versions stay below 1.0.0.
 
+**New here? Start with the [setup guide](docs/SETUP_GUIDE.md)**: requirements, step-by-step install, what lands in your project, how it works day to day, configuration and troubleshooting. This README is the reference.
+
 A drop-in kit that makes AI agents keep a record of everything they change in a Unity project,
 and a map of where each feature lives, so later agents (and people) can find the right files fast.
 
