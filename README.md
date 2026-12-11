@@ -2,7 +2,7 @@
 
 Kit version: see `VERSION`. This is a prototype, so versions stay below 1.0.0.
 
-**New here? Start with the [setup guide](docs/SETUP_GUIDE.md)**: requirements, step-by-step install, what lands in your project, how it works day to day, configuration and troubleshooting. This README is the reference.
+**What's new:** see the [changelog](CHANGELOG.md). **New here? Start with the [setup guide](docs/SETUP_GUIDE.md)**: requirements, step-by-step install, what lands in your project, how it works day to day, configuration and troubleshooting. This README is the reference.
 
 A drop-in kit that makes AI agents keep a record of everything they change in a Unity project,
 and a map of where each feature lives, so later agents (and people) can find the right files fast.
@@ -157,6 +157,8 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 **Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Carousel1` names `Prototype`, which names `Carousel1` and `Carousel3`.
 
+**Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("Title")`), that name scenes in strings or constants (a prefix such as `"Carousel"` shows as the `Carousel*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
+
 ## Fail-safe
 Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/settings.json`, they stay silent in a project without `.ai/`, and a failing facts generator shows one short line, never a traceback. The only way a hook blocks is the Stop hook's deliberate "please log this" message, at most twice per turn.
 
@@ -167,7 +169,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-185 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+191 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

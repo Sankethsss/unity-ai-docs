@@ -7,7 +7,7 @@ This project keeps a shared memory for AI agents in `.ai/`:
 |---|---|
 | `.ai/PROJECT_MAP.md` | Where each feature lives: scripts, prefabs, scenes, ScriptableObjects, and how to extend it. In big projects it is an index that links to `.ai/features/<name>.md`. |
 | `.ai/AI_CHANGELOG.md` | Append-only log of agent changes, newest first. Older entries are in `.ai/changelog/YYYY-MM.md`. |
-| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, which scenes name which (page order), and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
+| `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, which scenes name which (page order), which scripts load scenes, and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
 | `.ai/templates/` | The exact format for new entries. |
 
 At the start of each session you are shown the mapped features, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.

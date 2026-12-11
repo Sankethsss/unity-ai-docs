@@ -12,7 +12,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 
 - **A project map** (`.ai/PROJECT_MAP.md`, optionally split into `.ai/features/*.md`): where each feature lives (scripts, prefabs, scenes, data), how to extend it, and what silently breaks. Agents read it before they start, instead of searching the whole project.
 - **An AI changelog** (`.ai/AI_CHANGELOG.md`): every change an agent makes, with the files it touched and why. Old entries are archived by month.
-- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, and which scenes link to which (the real page order). Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
+- **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which (the real page order), and which scripts load scenes. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
 In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).
@@ -42,6 +42,7 @@ Agentic Documentation Tool/
 ├── uninstall.sh          removes it again (keeps your docs unless you say --all)
 ├── VERSION               kit version (0.x while it's a prototype)
 ├── README.md             reference: every option and command
+├── CHANGELOG.md          what changed in each version, with upgrade notes
 ├── BENCHMARK.md          results of the docs-vs-no-docs benchmark
 ├── docs/SETUP_GUIDE.md   this guide
 ├── kit/                  the files that get copied into a project
@@ -330,7 +331,7 @@ Run from the project folder:
 
 ## 9. Upgrading and uninstalling
 
-**Upgrade:** get the new kit version and run the installer again, with or without `--agents` (without it, the saved list is used):
+**Upgrade:** read the [changelog](../CHANGELOG.md) for upgrade notes, then get the new kit version and run the installer again, with or without `--agents` (without it, the saved list is used):
 
 ```bash
 ./install.sh /path/to/YourUnityProject
@@ -382,7 +383,7 @@ Run the installer and commands from Git Bash. Path handling for Windows is built
 ## 11. For kit maintainers
 
 ```bash
-bash tests/run.sh          # 185 automated checks, about 30 seconds (needs git, jq, python3)
+bash tests/run.sh          # 191 automated checks, about 30 seconds (needs git, jq, python3)
 ```
 ```bash
 bash tests/run.sh agents   # only sections whose name contains "agents"

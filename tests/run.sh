@@ -527,6 +527,33 @@ if ! skip; then
   has  "scenes nothing names are listed"               "$f" '`Unused` (not in the build)'
 fi
 
+# ---------------------------------------------------------------- v0.8.0: scenes named in code
+
+section "codescenes"
+if ! skip; then
+  P=$(new_project codescenes)
+  printf '%%YAML 1.1\n' > "$P/Assets/Scenes/Menu.unity"; printf '%%YAML 1.1\n' > "$P/Assets/Scenes/Credits.unity"
+  cat > "$P/Assets/Scripts/Nav.cs" <<'EOF'
+using UnityEngine.SceneManagement;
+public class Nav {
+  public const string Home = "Menu";
+  const string Prefix = "Level";
+  string next;
+  void Start() { SceneManager.LoadScene("Level2"); }
+  void Go() { SceneManager.LoadSceneAsync(next); }
+  // SceneManager.LoadScene("Credits");  (commented out: must not count)
+}
+EOF
+  ( cd "$P" && git add -A && git commit -qm code ); install_kit "$P"
+  f="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "code: direct loads by name"                    "$f" '`Nav.cs` → `Level2`'
+  has  "code: constants and family prefixes"          "$f" '`Nav.cs`: `Menu`, `Level*`'
+  has  "code: loads from a variable"                   "$f" 'Load a scene from a variable: `Nav.cs`'
+  hasnt "code: commented-out loads are ignored"       "$(printf '%s' "$f" | grep 'Load a scene by name')" "Credits"
+  has  "scenes named only in comments still count as unnamed" "$(printf '%s' "$f" | grep '^No other scene')" '`Credits`'
+  hasnt "scenes named in code aren't 'unnamed'"       "$(printf '%s' "$f" | grep '^No other scene')" '`Menu`'
+fi
+
 # ---------------------------------------------------------------- code-review fixes
 
 section "review"

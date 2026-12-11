@@ -143,6 +143,36 @@ fams = {}
 for s in scenes: fams.setdefault(stem(s), []).append(s)
 fams = {k: v for k, v in fams.items() if len(v) >= FAMILY_MIN and any(ch.isdigit() for ch in "".join(v))}
 
+# ---- scenes named in code: SceneManager.LoadScene("X"), string constants, family prefixes, loads from variables
+def strip_comments(t):
+    t = re.sub(r"/\*.*?\*/", "", t, flags=re.S)
+    return re.sub(r"//[^\n]*", "", t)
+code_src = dict(src)   # every project .cs file, also ones without a .meta (scenes may be named anywhere)
+for d, _, files in os.walk(os.path.join(root, "Assets")):
+    for f in files:
+        q = rel(os.path.join(d, f))
+        if f.endswith(".cs") and q not in code_src and not third(q):
+            try: code_src[q] = open(os.path.join(root, q), errors="ignore").read()
+            except OSError: pass
+code_loads, code_names, code_dynamic = {}, {}, []
+for p, text in sorted(code_src.items()):
+    t = strip_comments(text)
+    literals = set(re.findall(r'"([^"\\\n]{1,64})"', t))
+    named = sorted(literals & scene_names, key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r"(\d+)", x)])
+    fam_hits = sorted(f"{k}*" for k in fams if k in literals and k not in scene_names)
+    direct, dynamic = [], False
+    for arg in re.findall(r"SceneManager\.LoadScene(?:Async)?\s*\(\s*([^,)]+)", t):
+        arg = arg.strip()
+        m = re.fullmatch(r'"([^"]+)"', arg)
+        if m: direct.append(m.group(1))
+        else: dynamic = True
+    if direct: code_loads[p] = sorted(set(direct))
+    others = [n for n in named if n not in direct] + fam_hits
+    if others: code_names[p] = others
+    if dynamic: code_dynamic.append(p)
+    for n in named:
+        named_by.setdefault(n, set()).add(p)
+
 # ---- write
 L = []
 w = L.append
@@ -196,8 +226,20 @@ if pl:
 lonely = [n for n in sorted(scene_names, key=natural)
           if not named_by.get(n) and n in {sname(s) for s in scenes} and (not enabled or n != enabled[0])]
 if lonely:
-    w("\nNo other scene or prefab names these (unreachable by name, or entered another way): "
+    w("\nNo other scene, prefab or script names these (unreachable by name, or entered another way): "
       + ", ".join(f"`{n}`" + (" (not in the build)" if n not in enabled else "") for n in lonely))
+
+w("\n## Scenes named in code\n")
+w("Scene names that project scripts load or mention. Scripts that load from a variable get the name from a field "
+  "(often set in the Inspector, so it lives in the scene or prefab data above) or from another script.\n")
+if code_loads:
+    w("- Load a scene by name: " + "; ".join(f"`{os.path.basename(p)}` \u2192 " + ", ".join(f"`{n}`" for n in ns) for p, ns in code_loads.items()))
+if code_names:
+    w("- Name scenes in strings or constants: " + "; ".join(f"`{os.path.basename(p)}`: " + ", ".join(f"`{n}`" for n in ns) for p, ns in code_names.items()))
+if code_dynamic:
+    w("- Load a scene from a variable: " + ", ".join(f"`{os.path.basename(p)}`" for p in code_dynamic))
+if not (code_loads or code_names or code_dynamic):
+    w("- no project script loads or names a scene")
 
 w("\n## Prefabs (project prefabs that hold scripts or other prefabs)\n")
 if not any(sc or pf for sc, pf in prefab_refs.values()): w("- none")
