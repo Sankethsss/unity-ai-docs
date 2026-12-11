@@ -169,7 +169,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-191 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+197 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

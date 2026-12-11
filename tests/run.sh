@@ -554,6 +554,29 @@ EOF
   hasnt "scenes named in code aren't 'unnamed'"       "$(printf '%s' "$f" | grep '^No other scene')" '`Menu`'
 fi
 
+# ---------------------------------------------------------------- worktrees (found in the first live test)
+
+section "worktree"
+if ! skip; then
+  # Claude Code runs a worktree session in .claude/worktrees/<name> but sets CLAUDE_PROJECT_DIR to the main checkout
+  P=$(new_project wtmain); install_kit "$P"; write_map "$P"
+  ( cd "$P" && git add -A && { git commit -qm kit || true; } && git worktree add -q .claude/worktrees/wt -b wt )
+  W="$P/.claude/worktrees/wt"
+  wh() { printf '%s' "$2" | CLAUDE_PROJECT_DIR="$P" bash "$P/.ai/bin/ai-log.sh" "$1"; }   # main's script, main's env var
+  wh start "{\"session_id\":\"w\",\"cwd\":\"$W\",\"hook_event_name\":\"UserPromptSubmit\"}"
+  echo "// wt" >> "$W/Assets/Scripts/Util.cs"
+  wh track "{\"session_id\":\"w\",\"cwd\":\"$W\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":\"$W/Assets/Scripts/Util.cs\"}}"
+  r="$(wh check "{\"session_id\":\"w\",\"cwd\":\"$W\",\"hook_event_name\":\"Stop\"}" | jq -r '.reason // empty')"
+  has  "worktree: the edit is tracked and must be logged" "$r" "Assets/Scripts/Util.cs"
+  [ -f "$W/.ai/.state/w/touched" ] && ok "worktree: state lives in the worktree" || bad "worktree: state lives in the worktree"
+  [ ! -d "$P/.ai/.state/w" ] && ok "worktree: main checkout is left alone" || bad "worktree: main checkout is left alone"
+  out="$(wh session "{\"session_id\":\"w2\",\"cwd\":\"$W/Assets\"}")"
+  has  "worktree: cwd in a subfolder finds the worktree" "$out" "Mapped features: Player"
+  [ -d "$W/.ai/.state/w2" ] && ok "worktree: subfolder cwd uses the worktree state" || bad "worktree: subfolder cwd uses the worktree state"
+  out="$(printf '{"session_id":"w3","cwd":"/tmp"}' | CLAUDE_PROJECT_DIR="$P" bash "$P/.ai/bin/ai-log.sh" session)"
+  has  "cwd outside any project falls back to the env var" "$out" "## Project docs (.ai/)"
+fi
+
 # ---------------------------------------------------------------- code-review fixes
 
 section "review"

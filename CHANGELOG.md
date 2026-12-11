@@ -6,6 +6,16 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.8.1 (2026-12-11)
+
+### Fixed (found in the first live test in a real Claude Code session)
+- **Agents working in a git worktree escaped the checks.** Claude Code runs a worktree session in `.claude/worktrees/<name>` but gives hooks the main checkout as the project folder, so the hooks snapshot and checked the main checkout, and the agent's edits (`.claude/worktrees/<name>/Assets/...`) weren't recognised as project files. Hooks now use the nearest folder at or above the hook's `cwd` that has its own `.ai/` docs, and fall back to the project folder otherwise.
+
+### Confirmed live
+- The SessionStart summary is injected into a real Claude Code session (Sonnet, Claude Code desktop) before its first tool call, and all four hooks run.
+
+---
+
 ## 0.8.0 (2026-12-11)
 
 ### Added

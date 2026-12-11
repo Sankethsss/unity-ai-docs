@@ -43,6 +43,18 @@ if [ -z "$ROOT" ]; then
           | sed 's/.*"\([^"]*\)"$/\1/; s#\\\\#/#g')"
   ROOT="${ROOT:-$(pwd)}"; case "$ROOT" in */.cursor) ROOT="${ROOT%/.cursor}" ;; esac
 fi
+# An agent working in a git worktree (e.g. Claude Code's .claude/worktrees/<name>) is given the main checkout as
+# its project dir, but edits the worktree. Use the nearest folder at or above the hook's "cwd" that has its own
+# .ai/ docs; keep the env var / workspace root otherwise.
+HOOK_CWD="$(printf '%s' "$INPUT" | grep -o '"cwd"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 \
+            | sed 's/^[^:]*:[[:space:]]*"//; s/"$//; s#\\\\#/#g')"
+if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
+  _d="$HOOK_CWD"
+  while [ -n "$_d" ] && [ "$_d" != "/" ] && [ "$_d" != "." ]; do
+    if [ -f "$_d/.ai/AI_CHANGELOG.md" ] || [ -f "$_d/.ai/config" ]; then ROOT="$_d"; break; fi
+    _d="$(dirname "$_d")"
+  done
+fi
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
