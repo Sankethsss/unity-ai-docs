@@ -487,6 +487,7 @@ if ! skip; then
   has  "installer adds the Unity bridge package"   "$(cat "$P.install.log")" "Packages/com.ai-docs.bridge"
   equals "package ships its .meta files"           "$(find "$P/Packages/com.ai-docs.bridge" -name '*.meta' | wc -l | tr -d ' ')" "7"
   has  "unity console file is git-ignored"         "$(cat "$P/.gitignore")" ".ai/generated/unity-console.md"
+  equals "the kit's package needs no log entry"    "$(cli "$P" verify | head -c 3)" "OK:"
   ( cd "$P" && git add -A && git commit -qm kit )
   # Unity open (fresh heartbeat), it compiled after the change and reports an error
   printf 'using UnityEngine;\npublic class Enemy : MonoBehaviour { int x = ; }\n' > "$P/Assets/Scripts/Player/Enemy.cs"

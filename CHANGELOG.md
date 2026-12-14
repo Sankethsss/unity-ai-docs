@@ -6,6 +6,13 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.11.1 (2026-12-14)
+
+### Fixed
+- Installing or upgrading the Unity bridge no longer asks for a changelog entry naming each of its files: `Packages/com.ai-docs.bridge/` is the kit's own package, so the Stop hooks, `verify` and the commit check skip it like `.ai/`. Found while installing into mlp-movie.
+
+---
+
 ## 0.11.0 (2026-12-14)
 
 ### Added

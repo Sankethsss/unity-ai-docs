@@ -126,8 +126,8 @@ to_rel() {  # absolute path -> path relative to project root (also through symli
   printf '%s' "$(norm_path "$1")"
 }
 
-in_watch() {  # a project file whose changes must be logged? (not .meta, not in IGNORE_CHANGES)
-  case "$1" in *.meta) return 1 ;; esac
+in_watch() {  # a project file whose changes must be logged? (not .meta, not the kit's own package, not in IGNORE_CHANGES)
+  case "$1" in *.meta|Packages/com.ai-docs.bridge/*) return 1 ;; esac
   [ -n "${IGNORE_LOADED:-}" ] || { IGNORE_LIST="$(config IGNORE_CHANGES "" | tr ',' ' ')"; IGNORE_LOADED=1; }
   local g
   set -f; for g in $IGNORE_LIST; do case "$1" in $g) set +f; return 1 ;; esac; done; set +f
