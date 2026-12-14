@@ -478,7 +478,35 @@ EOF
   has  "...both of them"                           "$(cat "$P2/Assets/Scenes/Cfg.unity")" "  y: 9"
   printf 'using UnityEngine;\nusing UnityEngine.Serialization;\npublic class Cfg : MonoBehaviour { [FormerlySerializedAs("a")] public int x = 1; [FormerlySerializedAs("b")] public int y = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
   ( cd "$P2" && git checkout -q -- Assets/Scenes/Cfg.unity && rm -f .ai/.state/fields.json )
-  equals "FormerlySerializedAs counts as kept"     "$(cli "$P2" fields check | head -1)" "OK"
+  equals "FormerlySerializedAs counts as kept"     "$(cli "$P2" fields check | head -1)" "OK"  # moving fields into a base class keeps their values; moving and renaming is a rename
+  ( cd "$P2" && git checkout -q -- . && rm -f .ai/.state/fields.json )
+  printf 'using UnityEngine;\npublic abstract class CfgBase : MonoBehaviour { public int a = 1; public int b = 2; }\n' > "$P2/Assets/Scripts/CfgBase.cs"
+  printf 'using UnityEngine;\npublic class Cfg : CfgBase { }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  equals "fields moved into a base class are kept"   "$(cli "$P2" fields check | head -1)" "OK"
+  printf 'using UnityEngine;\npublic abstract class CfgBase : MonoBehaviour { public int a = 1; public float speed = 2; }\n' > "$P2/Assets/Scripts/CfgBase.cs"
+  printf 'using UnityEngine;\npublic class Cfg : CfgBase { public int b = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  hasnt "a field kept on the class is fine"          "$(cli "$P2" fields check)" "Cfg.b"
+  printf 'using UnityEngine;\npublic abstract class CfgBase : MonoBehaviour { public int count = 1; }\n' > "$P2/Assets/Scripts/CfgBase.cs"
+  printf 'using UnityEngine;\npublic class Cfg : CfgBase { public int b = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  has  "moved up and renamed is a rename"            "$(cli "$P2" fields check)" "\`Cfg.a\` was renamed to \`count\`"
+fi
+
+section "stalenames"
+if ! skip; then
+  P=$(new_project stalenames); install_kit "$P"; write_map "$P"
+  printf 'using UnityEngine;\r\npublic class Player : MonoBehaviour {\r\n  public void Walk() {}\r\n}\r\n' > "$P/Assets/Scripts/Player/Player.cs"
+  cli "$P" log "Rename Move" "Assets/Scripts/Player/Player.cs - Move renamed to Walk" >/dev/null
+  out="$(cli "$P" verify)"
+  has  "map name made stale by the change is caught" "$out" "The map still names code that your change removed or renamed"
+  has  "...with the name and map file"               "$out" "Player.Move (.ai/PROJECT_MAP.md)"
+  sed -i.bak 's/Player.Move/Player.Walk/' "$P/.ai/PROJECT_MAP.md" && rm -f "$P/.ai/PROJECT_MAP.md.bak"
+  equals "fixed map passes"                          "$(cli "$P" verify | head -c 3)" "OK:"
+  # names that were already stale before this change don't block it
+  ( cd "$P" && git add -A && git commit -qm walk )
+  printf -- '- Old note: `Ghost.Haunt` lived here.\n' >> "$P/.ai/PROJECT_MAP.md"; ( cd "$P" && git add -A && AI_DOCS_SKIP=1 git commit -qm ghost )
+  printf 'public class Util { int x; }\n' > "$P/Assets/Scripts/Util.cs"
+  cli "$P" log "Util field" "Assets/Scripts/Util.cs - add a field" >/dev/null
+  hasnt "older stale names don't block a new change" "$(cli "$P" verify)" "Ghost"
 fi
 
 section "bridge"

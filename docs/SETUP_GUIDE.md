@@ -220,7 +220,7 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 3. **When it tries to finish.** If it changed files under `Assets/`, `Packages/` or `ProjectSettings/` (`.meta` files don't count), the agent is stopped and told exactly what's missing:
    - no changelog entry: it gets a ready-to-run `log` command listing every changed file; it fills in what changed and why, and the command writes the entry;
    - the entry leaves out a changed file, or still has `<...>` placeholders;
-   - it deleted or moved a file the map still lists;
+   - it deleted or moved a file the map still lists, or renamed or removed code the map names;
    - it edited a file Unity generates (`*.csproj`, `*.sln`) or converted a whole file's line endings;
    - Unity is open and reports compile errors after its script changes (the hook first waits up to 40 s for Unity to compile them);
    - it renamed or removed a serialized field whose values are still saved under the old name.

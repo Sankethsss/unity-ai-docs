@@ -101,6 +101,7 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 | Entry doesn't mention a changed file | Which files are missing. |
 | Entry still has `<...>` placeholders | To fill them in. |
 | A file the map lists was deleted or moved | Which map paths to fix. |
+| The change renamed or removed code the map names (e.g. a method in a flow) | Which names, in which map file. Only names the changed scripts had before count, so older stale names don't block an unrelated task (`lint` lists those). |
 | A file Unity generates was edited (`*.csproj`, `*.sln`, `Library/`, ...) | To revert it and change the real source. |
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
 | Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook first waits (up to `UNITY_COMPILE_WAIT`, 40 s) for Unity to compile the change. |
@@ -184,6 +185,7 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 ### Serialized fields: renames without [FormerlySerializedAs]
 When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), `ai-fields.py` finds the values saved for it in project scenes, prefabs and `.asset` files (text and binary, components of that script and its subclasses, and prefab-instance overrides):
+- **Moved into a base class** (same name and type): kept, since Unity keeps the value. Moved and renamed counts as a rename.
 - **Nothing saved, or every saved value equals the field's default** (from its initializer: numbers, strings, bools, enums, `Vector2/3/4`, `Color`, `Quaternion`, empty lists): the field just goes.
 - **Renamed** (one removed and one added field of the same type in the class, or said with `fields rename`): `fields apply` moves the values to the new name. Text files are rewritten at once (overrides too). Binary files are queued in `.ai/.state/migrations/` and the bridge applies them in the Editor once the new code compiles, then logs it in the changelog. **Saved values equal to the old default are left out, so they take the new default**, and those files are re-saved so the new value is written into them. Customized values keep their value. No attribute is added to the code.
 - **Removed and set somewhere**: reported until it's said to be a rename (`fields rename`) or that the values can go (`fields drop`).
@@ -210,7 +212,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-287 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+294 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

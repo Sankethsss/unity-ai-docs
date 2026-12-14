@@ -6,6 +6,17 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.11.2 (2026-12-14)
+
+Found by checking a real change in mlp-movie (a title-button refactor done by an agent).
+
+### Fixed
+- **Fields moved into a base class are no longer reported as removed.** Unity keeps their values (same name, same component), so the field check now looks through the class's base classes in the new code. A field moved up and renamed counts as a rename. Before, an agent that moved shared fields into a new base class was told its values would be lost, and kept the fields on each subclass behind abstract properties instead.
+- **The Unity bridge starts from its first Editor update** instead of `EditorApplication.delayCall`. Another plugin can clear that queue (or throw in it, which skips the callbacks after it), and the bridge then never recorded a compile, wrote no editor facts and didn't watch scripts. In mlp-movie the start was also delayed about two minutes while the iOS resolver's CocoaPods install froze the Editor.
+- **The Stop hook and `verify` catch map names the change made stale.** If the map names a method or class that the changed scripts had and the code no longer has (e.g. a renamed `OnStartClicked` in a flow description), the agent is told which name and which map file. Names that were already stale before the change don't block it; `lint` lists those.
+
+---
+
 ## 0.11.1 (2026-12-14)
 
 ### Fixed

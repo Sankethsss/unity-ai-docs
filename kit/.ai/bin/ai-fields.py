@@ -375,6 +375,20 @@ def load_classes(paths, reader):
     return classes, enums, where
 
 
+_script_paths = None
+
+
+def script_paths():   # class name -> .cs path, for files named after their class
+    global _script_paths
+    if _script_paths is None:
+        _script_paths = {}
+        for d, dirs, files in os.walk(os.path.join(ROOT, "Assets")):
+            for f in files:
+                if f.endswith(".cs"):
+                    _script_paths.setdefault(f[:-3], os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/"))
+    return _script_paths
+
+
 def meta_guid(data):
     m = re.search(rb"guid: ([0-9a-f]{32})", data or b"")
     return m.group(1).decode() if m else None
@@ -386,6 +400,20 @@ def analyse():
     old_cls, old_enums, old_where = load_classes(cs, base_file)
     new_cls, new_enums, _ = load_classes(cs, target_file)
     state = load_state()
+    found_cls = dict(new_cls)
+    def inherited(c, seen=()):   # fields the class gets from its base classes in the new code (moving a field up keeps its values)
+        out, b = [], c.get("base")
+        while b and b not in UNITY_BASES and b not in seen:
+            seen += (b,)
+            if b not in found_cls:
+                p = script_paths().get(b)
+                data = target_file(p) if p else None
+                found_cls.update({k: v for k, v in parse_cs(data.decode("utf-8", "replace"))[0].items()
+                                  if k not in found_cls} if data else {})
+            bc = found_cls.get(b)
+            if not bc: break
+            out += [f + (b,) for f in bc["fields"]]; b = bc.get("base")
+        return out
     gone = []   # (class, field, type, old default, new name or None, new default, reason)
     for cls, oc in old_cls.items():
         nc = new_cls.get(cls)
@@ -396,11 +424,18 @@ def analyse():
                     gone.append((cls, name, ftype, init, None, None, "nested"))
             continue
         new_names = {f[0]: f for f in nc["fields"]}
+        up = inherited(nc)
+        for f in up:
+            if f[0] not in new_names and any(f[0] == o[0] and f[1] == o[1] for o in oc["fields"]): new_names[f[0]] = f[:4]
         old_names = {f[0] for f in oc["fields"]}
         added = [f for f in nc["fields"] if f[0] not in old_names]
+        for f in up:   # new in a base class (a new class, or a field the base didn't have): may be where a field went
+            owner = old_cls.get(f[4])
+            if f[0] not in old_names and (owner is None and f[4] in new_cls or owner and f[0] not in {x[0] for x in owner["fields"]}):
+                added.append(f[:4])
         for name, ftype, init, _ in oc["fields"]:
             if name in new_names: continue
-            if any(name in f[3] for f in nc["fields"]): continue   # kept with [FormerlySerializedAs]
+            if any(name in f[3] for f in nc["fields"] + up): continue   # kept with [FormerlySerializedAs]
             key = f"{cls}.{name}"
             to = state["renames"].get(key)
             if to is None and key not in state["drops"]:
@@ -408,7 +443,7 @@ def analyse():
                 removed_same = [f for f in oc["fields"] if f[1] == ftype and f[0] not in new_names]
                 if len(same_type) == 1 and len(removed_same) == 1: to = same_type[0][0]
                 elif same_type: gone.append((cls, name, ftype, init, None, None, "ambiguous:" + ",".join(f[0] for f in same_type))); continue
-            nf = new_names.get(to) if to else None
+            nf = (new_names.get(to) or next((f for f in added if f[0] == to), None)) if to else None
             gone.append((cls, name, ftype, init, to if nf else None, nf[2] if nf else None,
                          "dropped" if key in state["drops"] else ("renamed" if nf else "removed")))
     if not gone: return [], []

@@ -33,6 +33,7 @@ namespace AiDocs.Bridge
         static volatile bool logsDirty, scriptsChanged, migrationsChanged;
         static double nextBeat, nextLogWrite, nextMigrationTry;
         static FileSystemWatcher scriptWatcher, migrationWatcher;
+        static bool started;
 
         static Bridge()
         {
@@ -42,7 +43,8 @@ namespace AiDocs.Bridge
             CompilationPipeline.compilationFinished += _ => OnCompiled();
             Application.logMessageReceivedThreaded += OnLog;
             EditorApplication.update += Update;
-            EditorApplication.delayCall += OnLoad;
+            // Started from the first update, not EditorApplication.delayCall: other plugins can clear that queue
+            // (or throw in it, which skips the callbacks after theirs), and then this would never start.
         }
 
         static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeSeconds(); } }
@@ -221,6 +223,12 @@ namespace AiDocs.Bridge
 
         static void Update()
         {
+            if (!started)
+            {
+                started = true;
+                try { OnLoad(); }
+                catch (Exception e) { Debug.LogWarning("[AI Docs] start-up failed: " + e.Message); }
+            }
             var now = EditorApplication.timeSinceStartup;
             if (now >= nextBeat) { nextBeat = now + 3; Beat(); }
             if (logsDirty && now >= nextLogWrite) { nextLogWrite = now + 1; logsDirty = false; WriteConsole(); }

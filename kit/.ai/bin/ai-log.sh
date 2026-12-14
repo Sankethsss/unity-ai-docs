@@ -356,6 +356,22 @@ lint_names() {  # backticked code names (Class, Class.Member) in the map that ap
   rm -f "$ids"
 }
 
+stale_names() {  # in: FILES[]. map names this change made stale: in a changed script at HEAD, now nowhere in the code
+  local f t part old missing="" hit
+  is_git || return 0
+  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) old="$old
+$(git -C "$ROOT" show "HEAD:./$f" 2>/dev/null)" ;; esac; done
+  [ -n "$old" ] || return 0
+  missing="$(lint_names)"; [ -n "$missing" ] || return 0
+  old="$(printf '%s\n' "$old" | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u)"
+  printf '%s\n' "$missing" | while IFS= read -r t; do
+    hit=""
+    for part in $(printf '%s' "$t" | tr '.' ' '); do printf '%s\n' "$old" | grep -qxF -- "$part" && hit=1; done
+    [ -n "$hit" ] || continue
+    printf '%s (%s)\n' "$t" "$(map_files | while IFS= read -r m; do grep -qF -- "\`$t" "$m" && printf '%s\n' "${m#"$ROOT"/}"; done | paste -sd, - | sed 's/,/, /g')"
+  done
+}
+
 coverage_rows() {  # "1|0<TAB>path" for each project script, prefab and scene: is it mentioned in the map?
   local tok="$AI/.state/tok.$$"; mkdir -p "$AI/.state"
   map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' | sed 's#/$##' | sort -u > "$tok"
@@ -564,6 +580,13 @@ These files were deleted or moved but .ai/PROJECT_MAP.md (or .ai/features/) stil
 Not in the map yet (add them to the right feature if they belong to one):"
     for f in "${unmapped[@]:0:15}"; do NOTE="$NOTE
   - $f"; done
+  fi
+  local names; names="$(stale_names)"
+  if [ -n "$names" ]; then
+    PROBLEMS="$PROBLEMS
+The map still names code that your change removed or renamed. Update these mentions to the new names:"
+    while IFS= read -r f; do PROBLEMS="$PROBLEMS
+  - $f"; done <<< "$names"
   fi
   unity_checks
   PROBLEMS="${PROBLEMS#?}"

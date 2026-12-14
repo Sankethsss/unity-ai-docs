@@ -34,7 +34,7 @@ At the start of each session you are shown the mapped features, the latest chang
 A Stop hook checks this before you can finish. If something is missing, it tells you exactly what, and gives you a ready-to-run `log` command when there is no entry yet. It blocks when:
 - you changed files and wrote no entry,
 - your entry leaves out a changed file or still has placeholders,
-- you deleted or moved a file that the map still lists,
+- you deleted or moved a file that the map still lists, or renamed or removed code the map names,
 - you edited a file Unity generates (`*.csproj`, `*.sln`, `Library/`, ...), or converted a whole file's line endings,
 - the Unity Editor is open and reports compile errors after your script changes (it waits for Unity to compile them),
 - you renamed or removed a serialized field whose values are still saved under the old name.
