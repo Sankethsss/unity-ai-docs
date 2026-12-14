@@ -6,6 +6,32 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.11.0 (2026-12-14)
+
+### Added
+- **Unity Editor bridge** (`Packages/com.ai-docs.bridge`, an embedded Editor-only package for Unity 2019.4+). While Unity is open it:
+  - writes compile errors and warnings after every compile, and the latest errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md` (git-ignored);
+  - refreshes the project when scripts change on disk, so an agent's changes compile without Unity having focus (Tools › AI Docs › Refresh Scripts In Background);
+  - writes a heartbeat (`.ai/.state/unity-bridge.json`). The Stop hook and `verify` use it to wait for the compile (up to `UNITY_COMPILE_WAIT`, 40 s) and **block when Unity reports compile errors**. With Unity closed, or in play mode, nothing is waited for. The session summary says whether Unity is open and lists current compile errors;
+  - writes `.ai/generated/unity-editor-facts.md`: build target, scripting defines, application id, Build Settings, tags, layers, sorting layers and Addressables groups (through reflection, if installed);
+  - applies queued field migrations (below) and logs them in the changelog.
+- **Serialized-field renames without `[FormerlySerializedAs]`** (`ai-log.sh fields`, `ai-fields.py`). When a `public` / `[SerializeField]` field disappears from a class, the values saved for it in project scenes, prefabs and assets (text and binary, subclasses and prefab overrides included) are checked:
+  - saved nowhere, or only with the field's default value: it can just go;
+  - renamed (a same-type field added in the class, or `fields rename Class.old new`): `fields apply` moves the values. Text files are rewritten at once; binary files are queued for the bridge, which sets the values in the Editor once the new code compiles. Values equal to the old default are left out, so they take the new default, and those files are re-saved so they show it. No attribute is added to the code;
+  - removed but set somewhere: reported until `fields rename` or `fields drop Class.field`.
+  The Stop hook and `verify` block on unmoved values; the pre-commit check blocks commits whose renamed fields' values haven't moved, are still queued for Unity, or aren't staged. Fields of nested `[Serializable]` classes are reported as not checked.
+- `install.sh --no-unity-bridge` (remembered as `UNITY_BRIDGE=no` in `.ai/config`); `UNITY_COMPILE_WAIT` setting.
+
+### Changed
+- The scene/prefab reader moved into `.ai/bin/ai_unity_reader.py`, shared by the facts generator and the field check.
+- AGENTS.md: a rule for renamed or removed serialized fields, and the new generated files.
+- The Stop hook timeout is 120 s in Claude Code and Gemini CLI, for the compile wait.
+
+### Upgrade note
+- Re-run `install.sh`. It adds `Packages/com.ai-docs.bridge`, which Unity picks up on its next refresh (commit the folder; it has its `.meta` files). Restart your AI tools so they load the longer Stop-hook timeout.
+
+---
+
 ## 0.10.0 (2026-12-11)
 
 ### Added

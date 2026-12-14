@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Installs the Agentic Documentation kit into a Unity project.
-# Usage: ./install.sh /path/to/UnityProject [--agents claude,codex,cursor,copilot,gemini,windsurf,aider | all]
+# Usage: ./install.sh /path/to/UnityProject [--agents claude,codex,cursor,copilot,gemini,windsurf,aider | all] [--no-unity-bridge]
 #   --agents  which AI tools to set up (default: the list in the project's .ai/config, else "claude").
 #             AGENTS.md is always installed; Codex, Copilot's coding agent, Cursor, Windsurf and others read it.
+#   --no-unity-bridge  don't add Packages/com.ai-docs.bridge (remembered as UNITY_BRIDGE=no in .ai/config)
 # Safe to re-run: never overwrites the map/changelog; replaces only its own blocks and hook entries.
 set -euo pipefail
 
 KIT="$(cd "$(dirname "$0")/kit" && pwd)"
-DEST=""; AGENTS_ARG=""
+DEST=""; AGENTS_ARG=""; NO_BRIDGE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --agents) AGENTS_ARG="${2:-}"; shift 2 ;;
     --agents=*) AGENTS_ARG="${1#--agents=}"; shift ;;
+    --no-unity-bridge) NO_BRIDGE=1; shift ;;
     *) DEST="$1"; shift ;;
   esac
 done
@@ -111,11 +113,13 @@ copy_if_missing ".ai/AI_CHANGELOG.md"
 copy_if_missing ".ai/config"
 add_config_default REQUIRE_LOG_FOR
 add_config_default IGNORE_CHANGES
+add_config_default UNITY_BRIDGE
+add_config_default UNITY_COMPILE_WAIT
 set_config AGENTS "$AGENTS"
 mkdir -p "$DEST/.ai/templates" "$DEST/.ai/bin"
 cp "$KIT/.ai/templates/"*.md "$DEST/.ai/templates/";            echo "  updated  .ai/templates/"
-cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/"
-chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py"; echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py)"
+cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$KIT/.ai/bin/ai_unity_reader.py" "$KIT/.ai/bin/ai-fields.py" "$DEST/.ai/bin/"
+chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py"; echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai_unity_reader.py)"
 # Before 0.7.0 the scripts lived in .claude/hooks/: remove the old copies (hook settings are swapped below)
 if [ -f "$DEST/.claude/hooks/ai-log.sh" ]; then
   rm -f "$DEST/.claude/hooks/ai-log.sh" "$DEST/.claude/hooks/ai-unity-facts.py" "$DEST/.claude/hooks/ai-docs.version"
@@ -179,7 +183,7 @@ if has_agent gemini; then
         SessionStart: [{matcher: "*", hooks: [{name: "ai-docs-session", type: "command", command: $a, timeout: 60000}]}],
         BeforeAgent:  [{matcher: "*", hooks: [{name: "ai-docs-start",   type: "command", command: $b, timeout: 20000}]}],
         AfterTool:    [{matcher: "write_file|replace|run_shell_command", hooks: [{name: "ai-docs-track", type: "command", command: $c, timeout: 10000}]}],
-        AfterAgent:   [{matcher: "*", hooks: [{name: "ai-docs-check",   type: "command", command: $d, timeout: 30000}]}]}}')"
+        AfterAgent:   [{matcher: "*", hooks: [{name: "ai-docs-check",   type: "command", command: $d, timeout: 120000}]}]}}')"
   put_commands toml .gemini/commands .toml
 fi
 
@@ -199,6 +203,17 @@ fi
 # .gitignore: hook state is per-machine
 GI="$DEST/.gitignore"
 if ! grep -qs "^\.ai/\.state/" "$GI"; then printf '\n# Agentic Documentation hook state\n.ai/.state/\n' >> "$GI"; echo "  updated  .gitignore"; fi
+if ! grep -qs "^\.ai/generated/unity-console\.md" "$GI"; then printf '.ai/generated/unity-console.md\n' >> "$GI"; fi
+
+# Unity Editor bridge: an embedded, Editor-only package (compile errors for agents, background refresh, field migrations)
+[ -n "$NO_BRIDGE" ] && set_config UNITY_BRIDGE no
+if [ "$(grep -E '^UNITY_BRIDGE=' "$DEST/.ai/config" 2>/dev/null | tail -n1 | cut -d= -f2)" = no ]; then
+  echo "  skipped  Unity Editor bridge (UNITY_BRIDGE=no in .ai/config)"
+else
+  rm -rf "$DEST/Packages/com.ai-docs.bridge"; mkdir -p "$DEST/Packages"
+  cp -R "$KIT/unity/com.ai-docs.bridge" "$DEST/Packages/"
+  echo "  updated  Packages/com.ai-docs.bridge (Unity Editor bridge; Unity picks it up on its next refresh)"
+fi
 
 # git pre-commit + commit-msg checks for this clone (other clones: bash .ai/bin/ai-log.sh git-hooks)
 CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" git-hooks | sed 's/^/  /' || echo "  !! git hooks not installed"

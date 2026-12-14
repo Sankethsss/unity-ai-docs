@@ -8,6 +8,8 @@ This project keeps a shared memory for AI agents in `.ai/`:
 | `.ai/PROJECT_MAP.md` | Where each feature lives: scripts, prefabs, scenes, ScriptableObjects, and how to extend it. In big projects it is an index that links to `.ai/features/<name>.md`. |
 | `.ai/AI_CHANGELOG.md` | Append-only log of agent changes, newest first. Older entries are in `.ai/changelog/YYYY-MM.md`. |
 | `.ai/generated/unity-facts.md` | **Generated, don't edit.** Build Settings scenes (enabled or not), which scripts and prefabs each scene and prefab uses, where each script is attached, scene-name field values (next/previous page, button targets) with the page order and any mismatches, which scripts load scenes, missing scripts and references to deleted assets, and unattached MonoBehaviours. Read from the actual scene/prefab files, including binary ones. |
+| `.ai/generated/unity-console.md` | **Written by the Unity Editor** when it is open: compile errors and warnings, and errors logged in the Editor. Read it after changing scripts. |
+| `.ai/generated/unity-editor-facts.md` | **Written by the Unity Editor**: build target, scripting defines, Build Settings, tags, layers, sorting layers, Addressables. |
 | `.ai/templates/` | The exact format for new entries. |
 
 At the start of each session you are shown the mapped features, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
@@ -26,15 +28,18 @@ At the start of each session you are shown the mapped features, the latest chang
    For 3+ files, or to record more, add `--why "<why>"` and optionally `--by "<person or ticket>"`, `--risks "<risks>"`, `--map "<yes: which feature / no: why not>"`. It fills in the agent and the mapped features. Agents without hooks add `--agent "<tool (model)>"`.
    - Name **every** file you changed. For `.unity` / `.prefab` / `.asset` edits, also name the GameObject path and component (e.g. `Player/Weapon Socket › WeaponHolder.damage`).
    - Say *why*, not just *what*. No `<...>` placeholders, no code dumps.
-2. **Edit the map only when it's needed**: you added a feature; you added, moved, renamed or deleted files; you changed how a feature is extended; or something the map says is now wrong. A fix inside files the map already lists needs no map edit. When you do edit it, use `.ai/templates/map-feature.md` for new features, write paths in full from `Assets/`, refer to other features by file (`.ai/features/<name>.md`), and update that feature's `Last updated` line.
+2. **Renamed or removed a serialized field** (`public`, or `[SerializeField]`)? Don't add `[FormerlySerializedAs]`. Run `bash .ai/bin/ai-log.sh fields apply`: it moves the values saved in scenes, prefabs and assets to the new name (text files at once; binary files are finished by the Unity Editor). Saved values equal to the old default take the new default. A removed field whose values can go: `bash .ai/bin/ai-log.sh fields drop <Class.field>`. A rename it didn't detect: `bash .ai/bin/ai-log.sh fields rename <Class.old> <new>`. Name the files it changed in your entry.
+3. **Edit the map only when it's needed**: you added a feature; you added, moved, renamed or deleted files; you changed how a feature is extended; or something the map says is now wrong. A fix inside files the map already lists needs no map edit. When you do edit it, use `.ai/templates/map-feature.md` for new features, write paths in full from `Assets/`, refer to other features by file (`.ai/features/<name>.md`), and update that feature's `Last updated` line.
 
 A Stop hook checks this before you can finish. If something is missing, it tells you exactly what, and gives you a ready-to-run `log` command when there is no entry yet. It blocks when:
 - you changed files and wrote no entry,
 - your entry leaves out a changed file or still has placeholders,
 - you deleted or moved a file that the map still lists,
-- you edited a file Unity generates (`*.csproj`, `*.sln`, `Library/`, ...), or converted a whole file's line endings.
+- you edited a file Unity generates (`*.csproj`, `*.sln`, `Library/`, ...), or converted a whole file's line endings,
+- the Unity Editor is open and reports compile errors after your script changes (it waits for Unity to compile them),
+- you renamed or removed a serialized field whose values are still saved under the old name.
 
-Git checks also apply to every tool and person: commits that delete or move files the map still lists, or that commit a map with broken paths or names, are blocked; and commits made by an AI agent that change project files must include the changelog entry. Skip once with `AI_DOCS_SKIP=1 git commit ...`.
+Git checks also apply to every tool and person: commits that delete or move files the map still lists, or that commit a map with broken paths or names, are blocked; commits made by an AI agent that change project files must include the changelog entry; and commits that rename or remove serialized fields must include the moved values. Skip once with `AI_DOCS_SKIP=1 git commit ...`.
 
 ## If your tool doesn't run these checks for you
 Claude Code, Gemini CLI and Cursor run the checks automatically through hooks. In any other tool (Codex, Copilot, Windsurf, Aider, ...), do it yourself:

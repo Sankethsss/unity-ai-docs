@@ -15,6 +15,9 @@
 # Any agent or person:
 #   log "<title>" "<path> - <what changed and why>" ... [--why ..] [--by ..] [--feature ..] [--map ..] [--risks ..]
 #                write a changelog entry below the marker, with the current time (one command instead of editing)
+#   fields [check|apply|rename <Class.old> <new>|drop <Class.field>]
+#                keep values saved in scenes/prefabs when serialized fields are renamed or removed (ai-fields.py);
+#                the Stop hook, verify and pre-commit run the check. Binary files are finished by the Unity bridge.
 # Git hooks (any person or tool):
 #   pre-commit   block commits that delete/move files the map lists, or that break the map
 #   commit-msg   block AI-made commits (AI-Agent: trailer or agent co-author) that change project files without
@@ -28,7 +31,9 @@
 #   archive    move changelog entries beyond the newest KEEP_ENTRIES into .ai/changelog/YYYY-MM.md
 #   split-map  move each feature in PROJECT_MAP.md into .ai/features/<name>.md (map becomes an index)
 #
-# Needs bash, sed, awk, grep, find; git is optional but recommended; python3 for unity-facts.
+# Needs bash, sed, awk, grep, find; git is optional but recommended; python3 for unity-facts and fields.
+# With Unity open, Packages/com.ai-docs.bridge reports compile errors (.ai/generated/unity-console.md) and applies
+# queued field migrations; the Stop hook and verify wait up to UNITY_COMPILE_WAIT seconds for it.
 # macOS + Git Bash on Windows.
 
 WATCH_DIRS="Assets Packages ProjectSettings"   # folders whose changes must be logged
@@ -58,8 +63,8 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
     _d="$(dirname "$_d")"
   done
 fi
-# "log" writes to the project the script was run from (also right in a worktree or a subfolder project)
-[ "$MODE" = log ] && ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)"
+# "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
+case "$MODE" in log|fields) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -249,13 +254,84 @@ stale_units() {  # "name<TAB>count" for map files whose listed paths changed in 
   rm -f "$tmp.units" "$tmp.log"
 }
 
+python_cmd() {  # prints python3 (or python), or fails
+  if command -v python3 >/dev/null 2>&1; then echo python3; elif command -v python >/dev/null 2>&1; then echo python; else return 1; fi
+}
+
+BRIDGE_STATE="$AI/.state/unity-bridge.json"
+CONSOLE="$AI/generated/unity-console.md"
+bridge_field() { sed -n "s/.*\"$1\": \([0-9a-z]*\).*/\1/p" "$BRIDGE_STATE" 2>/dev/null; }
+bridge_live() {  # is the Unity Editor open with the AI Docs bridge? (heartbeat in the last 15 s)
+  local t; t="$(bridge_field time)"
+  [ -n "$t" ] && [ $(( $(date +%s) - t )) -le 15 ]
+}
+console_errors() {  # the compile errors Unity reported, one "- `file:line`: message" per line
+  [ -f "$CONSOLE" ] && awk '/^## Compile errors/ { on = 1; next } /^## / { on = 0 } on && /^- `/' "$CONSOLE"
+}
+mtime() { date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+
+unity_checks() {  # in: FILES[]. adds to PROBLEMS / NOTE: saved values of renamed or removed fields, Unity's compile result
+  local f cs=() py out first rest newest=0 m start wait errs
+  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) cs+=("$f") ;; esac; done
+  [ ${#cs[@]} -eq 0 ] && return 0
+  wait="$(config UNITY_COMPILE_WAIT 40)"
+  # 1. Unity compiles what the agent changed: wait for it (the bridge refreshes in the background), then read the errors
+  if bridge_live && [ "$(bridge_field playing)" = true ]; then
+    NOTE="$NOTE
+Unity is in play mode, so it doesn't compile script changes yet; compile errors weren't checked."
+  elif bridge_live; then
+    for f in "${cs[@]}"; do [ -f "$ROOT/$f" ] && { m="$(mtime "$ROOT/$f")"; [ "$m" -gt "$newest" ] && newest="$m"; }; done
+    start="$(date +%s)"
+    while :; do
+      [ "$(bridge_field compiledAt)" -ge "$newest" ] 2>/dev/null && [ "$(bridge_field compiling)" = false ] && break
+      if [ $(( $(date +%s) - start )) -ge "$wait" ] || ! bridge_live; then
+        NOTE="$NOTE
+Unity hadn't compiled your latest script changes after ${wait}s, so compile errors weren't checked. Look at .ai/generated/unity-console.md before relying on them."
+        newest=-1; break
+      fi
+      sleep 2
+    done
+    if [ "$newest" -ge 0 ]; then
+      errs="$(console_errors)"
+      [ -n "$errs" ] && PROBLEMS="$PROBLEMS
+Unity reports compile errors (from .ai/generated/unity-console.md). Fix them before you finish:
+$(printf '%s\n' "$errs" | head -n 10)"
+    fi
+  fi
+  # 2. serialized fields that were renamed or removed: their saved values
+  py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-fields.py" ] || return 0
+  out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)" || return 0
+  first="$(printf '%s\n' "$out" | head -n1)"; rest="$(printf '%s\n' "$out" | tail -n +2)"
+  printf '%s\n' "$rest" | grep -q "aren't checked" && NOTE="$NOTE
+$(printf '%s\n' "$rest" | grep "aren't checked")"
+  case "$first" in
+    ACTION) PROBLEMS="$PROBLEMS
+Serialized fields you renamed or removed still have values saved in scenes, prefabs or assets, and Unity would drop them. Don't add [FormerlySerializedAs]; the kit moves the values:
+$rest" ;;
+    UNITY)
+      if bridge_live; then   # Unity applies queued values once the new code has compiled
+        start="$(date +%s)"
+        while [ -n "$(ls "$AI/.state/migrations/" 2>/dev/null | grep '\.json$')" ] && [ $(( $(date +%s) - start )) -lt "$wait" ]; do sleep 2; done
+        out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)"
+        first="$(printf '%s\n' "$out" | head -n1)"; rest="$(printf '%s\n' "$out" | tail -n +2)"
+      fi
+      if [ "$first" = UNITY ]; then
+        NOTE="$NOTE
+Saved values wait for the Unity Editor (open it and it applies them; commits are blocked until then):
+$rest"
+      elif [ "$first" = OK ] && [ -n "$(git -C "$ROOT" status --porcelain -- '*.unity' '*.prefab' '*.asset' 2>/dev/null)" ]; then
+        NOTE="$NOTE
+Unity moved the saved values of your renamed field and logged it in .ai/AI_CHANGELOG.md."
+      fi ;;
+  esac
+}
+
 unity_facts() {  # regenerate the facts file if it's missing or assets changed since it was written
   [ "$1" = "force" ] || [ ! -f "$FACTS" ] || [ -n "$(find "$ROOT/Assets" "$ROOT/ProjectSettings" \
       \( -name '*.unity' -o -name '*.prefab' -o -name '*.cs' -o -name 'EditorBuildSettings.asset' \) \
       -newer "$FACTS" -print 2>/dev/null | head -n1)" ] || return 0
   [ -d "$ROOT/Assets" ] && [ -f "$HOOKS_DIR/ai-unity-facts.py" ] || return 0
-  if command -v python3 >/dev/null 2>&1; then py=python3; elif command -v python >/dev/null 2>&1; then py=python; else
-    echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; fi
+  py="$(python_cmd)" || { echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; }
   "$py" "$HOOKS_DIR/ai-unity-facts.py" "$ROOT" "$FACTS"
 }
 
@@ -355,6 +431,17 @@ Update .ai/PROJECT_MAP.md / .ai/features/ in the same commit."
 
 }The project map has problems:
 $out"
+  fi
+  # Serialized fields renamed or removed in this commit: their saved values must have moved (or be dropped)
+  local py out
+  if git -C "$ROOT" diff --cached --name-only -- '*.cs' 2>/dev/null | grep -q . && py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-fields.py" ]; then
+    out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check --staged 2>&1)"
+    case "$(printf '%s\n' "$out" | head -n1)" in
+      ACTION|UNITY) problems="${problems:+$problems
+
+}This commit renames or removes serialized fields whose values are still saved under the old name:
+$(printf '%s\n' "$out" | tail -n +2 | grep -v 'can just go\|dropped as you asked\|re-save')" ;;
+    esac
   fi
   [ -z "$problems" ] && return 0
   printf '%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$problems" >&2
@@ -478,6 +565,7 @@ Not in the map yet (add them to the right feature if they belong to one):"
     for f in "${unmapped[@]:0:15}"; do NOTE="$NOTE
   - $f"; done
   fi
+  unity_checks
   PROBLEMS="${PROBLEMS#?}"
 }
 
@@ -538,6 +626,18 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
   return 1
 }
 
+unity_status() {  # one or two lines about the Unity Editor bridge, for the session summary
+  local n errs
+  [ -f "$BRIDGE_STATE" ] || [ -f "$CONSOLE" ] || return 0
+  if bridge_live; then echo "Unity Editor is open: it compiles your script changes in the background and writes errors to .ai/generated/unity-console.md (checked before you finish)."
+  else echo "Unity Editor is not open: compile errors can't be checked; .ai/generated/unity-console.md shows the last known state."; fi
+  errs="$(console_errors)"
+  [ -n "$errs" ] && { n="$(printf '%s\n' "$errs" | grep -c .)"; echo "Unity reports $n compile error(s):"; printf '%s\n' "$errs" | head -n 5 | sed 's/^/  /'; }
+  n="$(ls "$AI/.state/migrations/" 2>/dev/null | grep -c '\.json$')"
+  [ "$n" -gt 0 ] && echo "$n field migration(s) in .ai/.state/migrations/ wait for the Unity Editor to apply them."
+  return 0
+}
+
 session_text() {  # the summary shown at session start (and by "brief")
   local facts_msg feats cov recent stale outdated
   facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .ai/bin/ai-log.sh unity-facts)"
@@ -546,6 +646,7 @@ session_text() {  # the summary shown at session start (and by "brief")
   echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
   echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."
   [ -n "$facts_msg" ] && echo "$facts_msg"
+  unity_status
   if [ -f "$MAP" ]; then
     feats="$( { grep -E '^## ' "$MAP" | sed 's/^## //' | grep -vE '^(Project overview|Features)$'
                 grep -oE '^- \[[^]]+\]\(features/' "$MAP" | sed 's/^- \[//; s/\](features\/$//'; } | awk 'NR>1{printf " | "} {printf "%s", $0}')"
@@ -862,6 +963,12 @@ log)
   shift; log_entry "$@" || exit 1
   ;;
 
+fields)
+  shift
+  py="$(python_cmd)" || { echo "fields needs python3"; exit 1; }
+  "$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" "${@:-check}" || exit $?
+  ;;
+
 verify)
   verify || exit 1
   ;;
@@ -921,7 +1028,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

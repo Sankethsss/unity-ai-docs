@@ -1,0 +1,816 @@
+#!/usr/bin/env python3
+"""Keep the values saved in scenes, prefabs and assets when a serialized field is renamed or removed.
+
+Usage: python3 ai-fields.py <project root> check [--staged]    what needs doing (first line: OK, ACTION or UNITY)
+       python3 ai-fields.py <project root> apply               move saved values to renamed fields
+       python3 ai-fields.py <project root> rename <Class.old> <new>   say a removed field was renamed, then apply
+       python3 ai-fields.py <project root> drop <Class.field>  say the saved values of a removed field can go
+
+Compares the C# at HEAD with the working copy (with --staged: the index). For each serialized field that is gone:
+  - nothing saved, or every saved value equals the field's default: fine, it can just go;
+  - renamed (a new field of the same type in the same class, or `rename`): the saved values move to the new name.
+    Text (YAML) files are rewritten here. Binary files are queued in .ai/.state/migrations/ and the Unity Editor
+    bridge applies them. Values equal to the old default are left out, so they take the new default. No
+    [FormerlySerializedAs] is needed;
+  - removed and set somewhere: reported until it is renamed or dropped with the commands above.
+"""
+import json, math, os, re, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ai_unity_reader import objects, guid_hex, BUILTIN_GUID  # noqa: E402
+
+
+def _one_line_errors(kind, err, tb):
+    sys.stderr.write(f"ai-fields: {kind.__name__}: {err}\n")
+    sys.exit(3)
+
+
+sys.excepthook = _one_line_errors
+
+THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
+               "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/Unity-Logs-Viewer/",
+               "Assets/Samples/", "Assets/ThirdParty/", "Assets/Third Party/", "Assets/AssetStore/")
+ASSET_EXT = (".unity", ".prefab", ".asset")
+
+# ================================================================ git
+
+
+def git(*args, binary=False):
+    r = subprocess.run(["git", "-C", ROOT, *args], capture_output=True)
+    if r.returncode != 0: return None
+    return r.stdout if binary else r.stdout.decode("utf-8", "replace")
+
+
+def base_file(path):   # the file at HEAD, or None
+    return git("show", f"HEAD:{path}", binary=True)
+
+
+def target_file(path):   # the file being checked: working copy, or the index with --staged
+    if STAGED: return git("show", f":{path}", binary=True)
+    try: return open(os.path.join(ROOT, path), "rb").read()
+    except OSError: return None
+
+
+def changed_paths(pattern):
+    if STAGED:
+        out = git("diff", "--cached", "--name-only", "-z", "HEAD", "--", pattern) or ""
+    else:
+        out = (git("diff", "--name-only", "-z", "HEAD", "--", pattern) or "") + \
+              (git("ls-files", "--others", "--exclude-standard", "-z", "--", pattern) or "")
+    return sorted({p for p in out.split("\0") if p})
+
+
+# ================================================================ C# serialized fields
+
+def strip_cs(text):
+    """Comments removed, string literals replaced by __S<n>__ (their values in the returned list)."""
+    out, strs, i, n = [], [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i); i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2); i = n if j < 0 else j + 2
+        elif c == '"' or (c in "@$" and i + 1 < n and text[i + 1] in '"@$'):
+            j, verbatim = i, False
+            while text[j] in "@$": verbatim |= text[j] == "@"; j += 1
+            j += 1; buf = []
+            while j < n:
+                if verbatim and text[j] == '"' and text.startswith('""', j): buf.append('"'); j += 2; continue
+                if not verbatim and text[j] == "\\" and j + 1 < n:
+                    buf.append({"n": "\n", "t": "\t", "r": "\r", "0": "\0"}.get(text[j + 1], text[j + 1])); j += 2; continue
+                if text[j] == '"': j += 1; break
+                buf.append(text[j]); j += 1
+            out.append(f"__S{len(strs)}__"); strs.append("".join(buf)); i = j
+        elif c == "'":
+            j = i + 1
+            while j < n and text[j] != "'": j += 2 if text[j] == "\\" else 1
+            out.append("'c'"); i = j + 1
+        else:
+            out.append(c); i += 1
+    return "".join(out), strs
+
+
+def match_brace(s, i):   # s[i] == "{" -> index after the matching "}"
+    d = 0
+    for j in range(i, len(s)):
+        if s[j] == "{": d += 1
+        elif s[j] == "}":
+            d -= 1
+            if d == 0: return j + 1
+    return len(s)
+
+
+def split_top(s, sep=","):
+    parts, d, cur = [], 0, []
+    for ch in s:
+        if ch in "([{<": d += 1
+        elif ch in ")]}>": d -= 1
+        if ch == sep and d == 0: parts.append("".join(cur)); cur = []
+        else: cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+SKIP_MODS = {"static", "const", "readonly", "event", "abstract", "extern", "override", "virtual", "delegate", "operator"}
+MODS = SKIP_MODS | {"public", "private", "protected", "internal", "new", "volatile", "unsafe", "fixed", "sealed",
+                    "partial", "required"}
+
+
+def parse_fields(body, strs):
+    """Serialized fields declared at the top level of a class body -> [(name, type, initializer, formerly names)]."""
+    fields, cur, i = [], [], 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "{":   # a method, property, nested type or initializer: skip it, and what came before it
+            i = match_brace(body, i); cur = []; continue
+        if ch == ";":
+            stmt = "".join(cur).strip(); cur = []; i += 1
+            f = _field(stmt, strs)
+            if f: fields.extend(f)
+            continue
+        cur.append(ch); i += 1
+    return fields
+
+
+def _field(stmt, strs):
+    attrs = []
+    while stmt.startswith("["):
+        d, j = 0, 0
+        for j, ch in enumerate(stmt):
+            if ch == "[": d += 1
+            elif ch == "]":
+                d -= 1
+                if d == 0: break
+        attrs.append(stmt[1:j]); stmt = stmt[j + 1:].strip()
+    if not stmt or stmt.startswith("=") or "=>" in stmt: return None
+    words = stmt.split()
+    mods = []
+    while words and words[0] in MODS: mods.append(words.pop(0))
+    if set(mods) & SKIP_MODS: return None
+    rest = " ".join(words)
+    m = re.match(r"((?:[\w.]+|\([^)]*\))(?:\s*<[^;=]*?>)?(?:\s*\[[\s,]*\])*\??)\s+(.*)$", rest)
+    if not m: return None
+    ftype, decls = re.sub(r"\s+", "", m.group(1)), m.group(2)
+    a = " ".join(attrs)
+    names = [re.sub(r"\s", "", x) for x in re.split(r",(?![^(]*\))", a)]
+    serialized = ("public" in mods or any(re.search(r"(^|\.)Serialize(Field|Reference)(Attribute)?(\(|$)", x) for x in names))
+    if not serialized or re.search(r"(^|[.,\s])NonSerialized", a): return None
+    formerly = [strs[int(k)] for k in re.findall(r"FormerlySerializedAs\s*\(\s*__S(\d+)__", a)]
+    out = []
+    for d in split_top(decls):
+        dm = re.match(r"\s*(@?\w+)\s*(?:=\s*(.*))?$", d, re.S)
+        if not dm or "(" in d.split("=")[0]: return None
+        out.append((dm.group(1).lstrip("@"), ftype, (dm.group(2) or "").strip() or None, formerly))
+    return out
+
+
+CLASS = re.compile(r"\b(class|struct)\s+(\w+)\s*(?:<[^>{]*>)?\s*(?::\s*([^{]+?))?\s*(?:where\s[^{]*)?\{")
+
+
+def parse_cs(text):
+    """-> ({class: {"base", "fields": [...], "serializable"}}, {enum: {member: int}})"""
+    code, strs = strip_cs(text)
+    classes, enums = {}, {}
+    for m in CLASS.finditer(code):
+        start = m.end() - 1
+        body = code[start + 1:match_brace(code, start) - 1]
+        before = code[max(0, m.start() - 200):m.start()]
+        base = (m.group(3) or "").split(",")[0].strip().split("<")[0].split(".")[-1]
+        classes.setdefault(m.group(2), {"base": base, "fields": parse_fields(body, strs),
+                                        "serializable": "Serializable" in before[before.rfind(";") + 1:]})
+    for m in re.finditer(r"\benum\s+(\w+)\s*(?::\s*\w+)?\s*\{([^}]*)\}", code):
+        vals, nxt = {}, 0
+        for part in m.group(2).split(","):
+            pm = re.match(r"\s*(\w+)\s*(?:=\s*(-?(?:0x[0-9a-fA-F]+|\d+)))?", part)
+            if not pm: continue
+            if pm.group(2): nxt = int(pm.group(2), 0)
+            vals[pm.group(1)] = nxt; nxt += 1
+        enums[m.group(1)] = vals
+    return classes, enums
+
+
+# ================================================================ default values
+
+UNITY_BASES = {"MonoBehaviour", "ScriptableObject", "NetworkBehaviour", "StateMachineBehaviour"}
+UNKNOWN = object()   # can't tell from the code: every saved value counts as set on purpose
+ZERO = object()      # no initializer: 0, false, "", null, empty list, a zero vector
+
+
+def default_of(init, strs_init, enums):
+    if init is None: return ZERO
+    s = init.strip()
+    m = re.fullmatch(r"__S(\d+)__", s)
+    if m: return strs_init[int(m.group(1))]
+    if s in ("true", "false"): return 1.0 if s == "true" else 0.0
+    if s == "null": return ZERO
+    num = re.fullmatch(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[fFdDmMlLuU]*", s)
+    if num: return float(re.sub(r"[fFdDmMlLuU]+$", "", s))
+    if re.fullmatch(r"[-+]?0[xX][0-9a-fA-F]+[uUlL]*", s): return float(int(re.sub(r"[uUlL]+$", "", s), 16))
+    consts = {"Vector2.zero": (0, 0), "Vector2.one": (1, 1), "Vector2.up": (0, 1), "Vector2.down": (0, -1),
+              "Vector2.left": (-1, 0), "Vector2.right": (1, 0), "Vector3.zero": (0, 0, 0), "Vector3.one": (1, 1, 1),
+              "Vector3.up": (0, 1, 0), "Vector3.down": (0, -1, 0), "Vector3.left": (-1, 0, 0),
+              "Vector3.right": (1, 0, 0), "Vector3.forward": (0, 0, 1), "Vector3.back": (0, 0, -1),
+              "Quaternion.identity": (0, 0, 0, 1), "Color.white": (1, 1, 1, 1), "Color.black": (0, 0, 0, 1),
+              "Color.red": (1, 0, 0, 1), "Color.green": (0, 1, 0, 1), "Color.blue": (0, 0, 1, 1),
+              "Color.clear": (0, 0, 0, 0), "Color.yellow": (1, 0.92156863, 0.015686275, 1),
+              "Color.cyan": (0, 1, 1, 1), "Color.magenta": (1, 0, 1, 1), "Color.gray": (0.5, 0.5, 0.5, 1),
+              "Color.grey": (0.5, 0.5, 0.5, 1)}
+    key = s.replace("UnityEngine.", "")
+    if key in consts: return _vec(key.split(".")[0], consts[key])
+    m = re.fullmatch(r"new\s+(?:UnityEngine\.)?(Vector2|Vector3|Vector4|Color|Quaternion|Vector2Int|Vector3Int)\s*\((.*)\)", s)
+    if m:
+        args = [default_of(a, strs_init, enums) for a in m.group(2).split(",")] if m.group(2).strip() else []
+        if any(not isinstance(a, float) and a is not ZERO for a in args): return UNKNOWN
+        vals = [0.0 if a is ZERO else a for a in args]
+        size = {"Vector2": 2, "Vector2Int": 2, "Vector3": 3, "Vector3Int": 3}.get(m.group(1), 4)
+        vals += [1.0 if m.group(1) == "Color" and len(vals) == 3 else 0.0] * (size - len(vals))
+        return _vec(m.group(1), vals[:size])
+    if re.fullmatch(r"new\s+[\w.<>,\s]+\(\s*\)", s) and re.search(r"List<|\[\]", s): return ZERO
+    if re.fullmatch(r"new\s+[\w.<>]+\s*\[\s*0?\s*\]\s*(\{\s*\})?", s) or re.fullmatch(r"(System\.)?Array\.Empty<.*>\(\)", s):
+        return ZERO
+    m = re.fullmatch(r"(?:[\w.]+\.)?(\w+)\.(\w+)", s)
+    if m and m.group(1) in enums and m.group(2) in enums[m.group(1)]: return float(enums[m.group(1)][m.group(2)])
+    m = re.fullmatch(r"\(\s*(?:[\w.]+\.)?(\w+)\s*\)\s*(-?\d+)", s)
+    if m and m.group(1) in enums: return float(m.group(2))
+    return UNKNOWN
+
+
+def _vec(kind, vals):
+    keys = "rgba" if kind.startswith("Color") else "xyzw"
+    return {k: float(v) for k, v in zip(keys, vals)}
+
+
+def is_zero(v):
+    if v is None or v == "" or v == b"" or v == []: return True
+    if isinstance(v, bool): return not v
+    if isinstance(v, (int, float)): return v == 0
+    if isinstance(v, dict):
+        if "m_PathID" in v: return v.get("m_PathID", 0) == 0
+        return all(is_zero(x) for x in v.values())
+    if isinstance(v, (list, tuple, bytes)): return len(v) == 0
+    return False
+
+
+def same(v, d):
+    """Saved value v equals default d (ZERO / UNKNOWN / float / str / vector dict)."""
+    if d is UNKNOWN: return False
+    if d is ZERO: return is_zero(v)
+    if isinstance(d, float):
+        if isinstance(v, bool): v = float(v)
+        return isinstance(v, (int, float)) and math.isclose(float(v), d, rel_tol=1e-6, abs_tol=1e-7)
+    if isinstance(d, str): return isinstance(v, str) and v == d
+    if isinstance(d, dict):
+        return isinstance(v, dict) and all(k in v and same(v[k], x) for k, x in d.items())
+    return False
+
+
+# ================================================================ saved values in scene/prefab/asset files
+
+_DOC = re.compile(rb"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n(.*?)(?=^--- !u!|\Z)", re.S | re.M)
+_SCRIPT = re.compile(rb"^  m_Script: \{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}))?", re.M)
+
+
+def yaml_block(body, key):
+    """(start, end) of the top-level "  key:" block in a YAML document body, or None."""
+    m = re.search(rb"^  " + re.escape(key.encode()) + rb":(?: |\r?$)", body, re.M)
+    if not m: return None
+    end = body.find(b"\n", m.start())
+    end = len(body) if end < 0 else end + 1
+    while end < len(body):
+        line_end = body.find(b"\n", end)
+        line = body[end: len(body) if line_end < 0 else line_end + 1]
+        if line.startswith(b"   ") or line.startswith(b"  - ") or line.strip() == b"": end += len(line)
+        else: break
+    return m.start(), end
+
+
+def yaml_value(block):
+    """A comparable value for a saved YAML block (scalars, refs, flow maps); lists and nested blocks as is."""
+    text = block.decode("utf-8", "replace")
+    first, _, rest = text.partition("\n")
+    v = first.split(":", 1)[1].strip()
+    if rest.strip(): return {"__block": text}            # a nested map or a list: not a default value
+    if v in ("[]", "{}"): return []
+    if v.startswith("{"):
+        d = {}
+        for k, x in re.findall(r"(\w+): ([^,}]*)", v):
+            d[k] = _scalar(x)
+        if "fileID" in d: return {"m_FileID": 0, "m_PathID": d.get("fileID") or 0}
+        return d
+    return _scalar(v)
+
+
+def _scalar(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"": return v[1:-1]
+    try: return float(v)
+    except ValueError: return v
+
+
+def contains_guid(data, guids):
+    if data[:5] == b"%YAML": return any(g.encode() in data for g in guids)
+    return any(bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2))) in data for g in guids)
+
+
+def _with_guids(v, ext):   # binary PPtrs get the guid of the file they point into (None: this file)
+    if isinstance(v, dict):
+        if set(v) == {"m_FileID", "m_PathID"}:
+            f = v["m_FileID"]
+            return {"m_FileID": 0, "m_PathID": v["m_PathID"], "guid": ext[f - 1] if 0 < f <= len(ext) else None}
+        return {k: _with_guids(x, ext) for k, x in v.items()}
+    if isinstance(v, list): return [_with_guids(x, ext) for x in v]
+    return v
+
+
+class Saved:
+    """The components of the given scripts in one file: id -> {field: value}, plus prefab overrides."""
+
+    def __init__(s, data, guids):
+        s.text = data[:5] == b"%YAML"
+        s.comps, s.mods, s.go_names = {}, [], {}
+        if s.text:
+            for cid, pid, stripped, body in _DOC.findall(data):
+                if cid == b"114" and not stripped:
+                    m = _SCRIPT.search(body)
+                    if m and m.group(2) and m.group(2).decode() in guids:
+                        s.comps[int(pid)] = body
+                elif cid == b"1001":
+                    for tm in re.finditer(rb"- target: \{fileID: (-?\d+), guid: ([0-9a-f]{32})[^\n]*\n\s+propertyPath: ([^\r\n]*)\r?\n\s+value: ?([^\r\n]*)", body):
+                        s.mods.append((tm.group(2).decode(), int(tm.group(1)), tm.group(3).decode(), tm.group(4).decode()))
+        else:
+            res = objects(data)
+            if not res: raise ValueError("not readable (no type information)")
+            ext, objs = res
+            g_of = lambda pp: ext[pp["m_FileID"] - 1] if isinstance(pp, dict) and 0 < pp.get("m_FileID", 0) <= len(ext) else None
+            for pid, cid, t, v in objs:
+                if v is None: continue
+                if cid == 114 and g_of(v.get("m_Script")) in guids: s.comps[pid] = _with_guids(v, ext)
+                elif cid == 1001:
+                    for m in (v.get("m_Modification") or {}).get("m_Modifications") or []:
+                        if isinstance(m, dict) and m.get("propertyPath"):
+                            s.mods.append((g_of(m.get("target")), m["target"].get("m_PathID", 0), m["propertyPath"], str(m.get("value", ""))))
+
+    def value(s, pid, field):   # -> (found, value)
+        c = s.comps.get(pid)
+        if c is None: return False, None
+        if s.text:
+            b = yaml_block(c, field)
+            return (True, yaml_value(c[b[0]:b[1]])) if b else (False, None)
+        return (field in c, c.get(field))
+
+
+# ================================================================ the check
+
+def load_classes(paths, reader):
+    classes, enums, where = {}, {}, {}
+    for p in paths:
+        data = reader(p)
+        if data is None: continue
+        c, e = parse_cs(data.decode("utf-8", "replace"))
+        for k, v in c.items():
+            classes.setdefault(k, v); where.setdefault(k, p)
+        enums.update(e)
+    return classes, enums, where
+
+
+def meta_guid(data):
+    m = re.search(rb"guid: ([0-9a-f]{32})", data or b"")
+    return m.group(1).decode() if m else None
+
+
+def analyse():
+    cs = [p for p in changed_paths("*.cs") if p.startswith(("Assets/", "Packages/"))]
+    if not cs: return [], []
+    old_cls, old_enums, old_where = load_classes(cs, base_file)
+    new_cls, new_enums, _ = load_classes(cs, target_file)
+    state = load_state()
+    gone = []   # (class, field, type, old default, new name or None, new default, reason)
+    for cls, oc in old_cls.items():
+        nc = new_cls.get(cls)
+        if nc is None: continue   # the whole class is gone: missing scripts, reported by the facts
+        if oc["serializable"] and oc["base"] not in UNITY_BASES:   # saved inside other components: not followed
+            for name, ftype, init, _ in oc["fields"]:
+                if name not in {f[0] for f in nc["fields"]} and not any(name in f[3] for f in nc["fields"]):
+                    gone.append((cls, name, ftype, init, None, None, "nested"))
+            continue
+        new_names = {f[0]: f for f in nc["fields"]}
+        old_names = {f[0] for f in oc["fields"]}
+        added = [f for f in nc["fields"] if f[0] not in old_names]
+        for name, ftype, init, _ in oc["fields"]:
+            if name in new_names: continue
+            if any(name in f[3] for f in nc["fields"]): continue   # kept with [FormerlySerializedAs]
+            key = f"{cls}.{name}"
+            to = state["renames"].get(key)
+            if to is None and key not in state["drops"]:
+                same_type = [f for f in added if f[1] == ftype]
+                removed_same = [f for f in oc["fields"] if f[1] == ftype and f[0] not in new_names]
+                if len(same_type) == 1 and len(removed_same) == 1: to = same_type[0][0]
+                elif same_type: gone.append((cls, name, ftype, init, None, None, "ambiguous:" + ",".join(f[0] for f in same_type))); continue
+            nf = new_names.get(to) if to else None
+            gone.append((cls, name, ftype, init, to if nf else None, nf[2] if nf else None,
+                         "dropped" if key in state["drops"] else ("renamed" if nf else "removed")))
+    if not gone: return [], []
+    # which scripts store each class: its own .meta guid, and those of its subclasses
+    all_cs = {}
+    for d, dirs, files in os.walk(os.path.join(ROOT, "Assets")):
+        for f in files:
+            if f.endswith(".cs"):
+                p = os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/")
+                all_cs[os.path.splitext(f)[0]] = p
+    bases = {}
+    for name, p in all_cs.items():
+        try: text = open(os.path.join(ROOT, p), errors="ignore").read()
+        except OSError: continue
+        for m in re.finditer(r"class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*([\w.]+)", text):
+            bases[m.group(1)] = m.group(2).split(".")[-1]
+    def guids_for(cls):
+        out = set()
+        for name, p in all_cs.items():
+            c, seen = name, set()
+            while c and c not in seen:
+                if c == cls:
+                    g = meta_guid(base_file(p + ".meta")) or meta_guid(target_file(p + ".meta"))
+                    if g: out.add(g)
+                    break
+                seen.add(c); c = bases.get(c)
+        p = old_where.get(cls)
+        if p:
+            g = meta_guid(base_file(p + ".meta"))
+            if g: out.add(g)
+        return out
+    # the files that may hold them
+    listing = (git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "Assets") or "").split("\0")
+    assets = [p for p in listing if p.endswith(ASSET_EXT) and not p.startswith(THIRD_PARTY)]
+    # files that differ from HEAD anywhere (index or working copy): their "before" values come from HEAD
+    modified = {x for x in (git("diff", "--name-only", "-z", "HEAD", "--", "Assets") or "").split("\0") if x}
+    def base_data(p):
+        if p not in modified:
+            try: return open(os.path.join(ROOT, p), "rb").read()
+            except OSError: pass
+        return base_file(p)
+    results = []   # one per gone field: dict
+    cache = {}
+    unique_names = {}
+    for c in list(old_cls.values()) + list(new_cls.values()):
+        for f in c["fields"]: unique_names[f[0]] = unique_names.get(f[0], 0) + 1
+    for cls, name, ftype, init, to, new_init, reason in gone:
+        if reason == "nested":
+            results.append({"class": cls, "field": name, "reason": "nested", "to": None, "set": [], "defaults": [],
+                            "overrides": [], "unread": []})
+            continue
+        enums = {**old_enums, **new_enums}
+        _, strs = strip_cs((base_file(old_where[cls]) or b"").decode("utf-8", "replace"))
+        _, nstrs = strip_cs((target_file(old_where[cls]) or b"").decode("utf-8", "replace"))
+        od = default_of(init, strs, enums)
+        nd = default_of(new_init, nstrs, enums) if to else UNKNOWN
+        guids = guids_for(cls)
+        r = {"class": cls, "field": name, "type": ftype, "to": to, "reason": reason, "old_default": od,
+             "new_default": nd, "set": [], "defaults": [], "overrides": [], "unread": []}
+        for p in assets:
+            if p not in cache: cache[p] = base_data(p)
+            data = cache[p]
+            if not data or not (contains_guid(data, guids) or name.encode() in data): continue
+            try: sv = Saved(data, guids)
+            except Exception: r["unread"].append(p); continue
+            for pid in sv.comps:
+                found, v = sv.value(pid, name)
+                if not found: continue
+                (r["defaults"] if same(v, od) else r["set"]).append((p, pid, v))
+            for g, tid, ppath, val in sv.mods:
+                if ppath == name or ppath.startswith(name + "."):
+                    if target_is(g, tid, guids, cache, base_data) or unique_names.get(name, 0) <= 1:
+                        r["overrides"].append((p, g, tid, ppath, val))
+        results.append(r)
+    return results, state
+
+
+def target_is(prefab_guid, tid, guids, cache, base_data):
+    """Is object tid of the prefab with this guid a component of one of these scripts?"""
+    p = PREFAB_PATHS().get(prefab_guid)
+    if not p: return False
+    if p not in cache: cache[p] = base_data(p)
+    try: return tid in Saved(cache[p], guids).comps
+    except Exception: return False
+
+
+_prefab_paths = None
+
+
+def PREFAB_PATHS():
+    global _prefab_paths
+    if _prefab_paths is None:
+        _prefab_paths = {}
+        for d, dirs, files in os.walk(os.path.join(ROOT, "Assets")):
+            for f in files:
+                if f.endswith(".prefab.meta"):
+                    try: g = meta_guid(open(os.path.join(d, f), "rb").read(512))
+                    except OSError: continue
+                    if g: _prefab_paths[g] = os.path.relpath(os.path.join(d, f[:-5]), ROOT).replace(os.sep, "/")
+    return _prefab_paths
+
+
+# ================================================================ state, migrations
+
+def state_path(): return os.path.join(ROOT, ".ai", ".state", "fields.json")
+def migrations_dir(): return os.path.join(ROOT, ".ai", ".state", "migrations")
+
+
+def load_state():
+    try:
+        s = json.load(open(state_path()))
+        return {"renames": s.get("renames", {}), "drops": s.get("drops", [])}
+    except (OSError, ValueError):
+        return {"renames": {}, "drops": []}
+
+
+def save_state(s):
+    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
+    json.dump(s, open(state_path(), "w"), indent=1)
+
+
+def pending_migrations():
+    d = migrations_dir()
+    return sorted(f for f in os.listdir(d) if f.endswith(".json")) if os.path.isdir(d) else []
+
+
+def to_json(v):
+    if isinstance(v, dict):
+        if "m_PathID" in v and "m_FileID" in v:
+            return {"$ref": None if not v["m_PathID"] else {"guid": v.get("guid"), "id": str(v["m_PathID"])}}
+        return {k: to_json(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)): return [to_json(x) for x in v]
+    if isinstance(v, bytes): return list(v)
+    if isinstance(v, float) and not math.isfinite(v): return str(v)
+    return v
+
+
+def remaining(r):
+    """The saved values of a renamed field that are not in the target files yet: [(file, id, value, text?)]"""
+    out = []
+    for p, pid, v in r["set"]:
+        data = target_file(p)
+        if data is None: continue
+        try: sv = Saved(data, set(GUIDS_OF_FILE(data)))
+        except Exception: continue
+        found, nv = sv.value(pid, r["to"])
+        if found and equal_saved(nv, v, r["field"], r["to"]): continue
+        out.append((p, pid, v, data[:5] == b"%YAML"))
+    return out
+
+
+def equal_saved(a, b, old, new):
+    """Two saved values (from the same kind of file) are equal; text blocks are compared without their key."""
+    if isinstance(a, dict) and "__block" in a or isinstance(b, dict) and "__block" in b:
+        strip = lambda x: re.sub(r"^\s*\w+:", "", x["__block"]).replace("\r", "") if isinstance(x, dict) and "__block" in x else None
+        return strip(a) is not None and strip(a) == strip(b)
+    if isinstance(a, bool) or isinstance(b, bool): a, b = (float(x) if isinstance(x, bool) else x for x in (a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return math.isclose(float(a), float(b), rel_tol=1e-6, abs_tol=1e-7) or (a != a and b != b)
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(equal_saved(a[k], b[k], old, new) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(equal_saved(x, y, old, new) for x, y in zip(a, b))
+    return a == b
+
+
+def GUIDS_OF_FILE(data):   # every script guid in a file (to read its components without knowing the class)
+    if data[:5] == b"%YAML": return {m.group(2).decode() for m in _SCRIPT.finditer(data) if m.group(2)}
+    res = objects(data)
+    return set(res[0]) if res else set()
+
+
+def remaining_overrides(r):
+    out = []
+    for p, g, tid, ppath, val in r["overrides"]:
+        data = target_file(p)
+        if data is None: continue
+        new_path = r["to"] + ppath[len(r["field"]):]
+        try: sv = Saved(data, set())
+        except Exception: continue
+        if any(mg == g and mt == tid and mp == new_path for mg, mt, mp, _ in sv.mods): continue
+        out.append((p, g, tid, ppath, val, data[:5] == b"%YAML"))
+    return out
+
+
+# ================================================================ rewriting text files
+
+def rewrite_text(path, renames):
+    """renames: [(id or None for overrides, old, new, keep value?)] -> True if changed"""
+    full = os.path.join(ROOT, path)
+    data = open(full, "rb").read()
+    crlf = b"\r\n" in data
+    out, changed, pos = [], False, 0
+    for m in _DOC.finditer(data):
+        out.append(data[pos:m.start(4)]); body = m.group(4); pos = m.end(4)
+        pid = int(m.group(2))
+        for rid, old, new, keep in renames:
+            if rid == pid and m.group(1) == b"114":
+                b_old, b_new = yaml_block(body, old), yaml_block(body, new)
+                if not keep:   # equals the old default: leave it out so the field takes its new default
+                    if b_old: body = body[:b_old[0]] + body[b_old[1]:]; changed = True
+                    continue
+                if b_old is None:
+                    blk = keep if isinstance(keep, bytes) else None
+                    if blk is None: continue
+                    piece = re.sub(rb"^  " + re.escape(old.encode()) + rb":", b"  " + new.encode() + b":", blk, count=1)
+                else:
+                    piece = re.sub(rb"^  " + re.escape(old.encode()) + rb":", b"  " + new.encode() + b":",
+                                   body[b_old[0]:b_old[1]], count=1)
+                    body = body[:b_old[0]] + body[b_old[1]:]
+                    b_new = yaml_block(body, new)
+                if not piece.endswith(b"\n"): piece += b"\r\n" if crlf else b"\n"
+                if b_new: body = body[:b_new[0]] + piece + body[b_new[1]:]
+                else: body = body.rstrip(b"\r\n") + (b"\r\n" if crlf else b"\n") + piece
+                changed = True
+            elif rid is None and m.group(1) == b"1001":
+                g, tid, old_path, new_path = old
+                pat = (rb"(- target: \{fileID: " + str(tid).encode() + rb", guid: " + g.encode() +
+                       rb"[^\n]*\n\s+propertyPath: )" + re.escape(old_path.encode()) + rb"(\r?\n)")
+                body2 = re.sub(pat, lambda x: x.group(1) + new_path.encode() + x.group(2), body)
+                if body2 != body: body = body2; changed = True
+        out.append(body)
+    out.append(data[pos:])
+    if changed: open(full, "wb").write(b"".join(out))
+    return changed
+
+
+# ================================================================ commands
+
+def describe(v):
+    if isinstance(v, dict) and "__block" in v: return "a list or nested value"
+    if isinstance(v, dict) and "m_PathID" in v: return "a reference"
+    if isinstance(v, float): return f"{v:g}"
+    if isinstance(v, str): return json.dumps(v[:40])
+    return str(v)[:40]
+
+
+def check(apply=False):
+    results, state = analyse()
+    action, unity, info, done = [], [], [], []
+    for r in results:
+        key = f"{r['class']}.{r['field']}"
+        if r["reason"] == "nested":
+            info.append(f"`{key}`: removed from a [Serializable] class, whose values are saved inside other components; "
+                        "those aren't checked, so look at them in the Inspector")
+            continue
+        used = r["set"] or r["overrides"]
+        if r["reason"] == "dropped" or not used:
+            if r["reason"] != "renamed" or not used:
+                if used: info.append(f"`{key}`: removed; its saved values are dropped as you asked")
+                elif r["defaults"]: info.append(f"`{key}`: removed; it is saved in {len(r['defaults'])} components, all with the default value, so it can just go")
+                continue
+        if r["reason"].startswith("ambiguous") or r["reason"] == "removed":
+            first = r["set"][0] if r["set"] else None
+            where = (f"e.g. `{first[0]}` (= {describe(first[2])})" if first else f"as overrides in `{r['overrides'][0][0]}`")
+            n = len(r["set"]) + len(r["overrides"])
+            hint = ""
+            if r["reason"].startswith("ambiguous"):
+                hint = " It may be renamed to one of: " + ", ".join(f"`{x}`" for x in r["reason"].split(":")[1].split(",")) + "."
+            action.append(f"`{key}` was removed but is set in {n} place(s), {where}.{hint} If it was renamed, run "
+                          f"`bash .ai/bin/ai-log.sh fields rename {key} <newName>`; if those values can go, run "
+                          f"`bash .ai/bin/ai-log.sh fields drop {key}`.")
+            continue
+        # renamed: are the values in the target files yet?
+        rest, rest_ov = remaining(r), remaining_overrides(r)
+        if not rest and not rest_ov and not pending_for(key):
+            continue
+        if STAGED:   # done in the working copy, just not staged?
+            globals()["STAGED"] = False
+            wt, wt_ov = remaining(r), remaining_overrides(r)
+            globals()["STAGED"] = True
+            if not wt and not wt_ov:
+                files = sorted({x[0] for x in rest} | {x[0] for x in rest_ov})
+                action.append(f"`{key}` → `{r['to']}`: the moved values are in your working copy but not staged. Stage: "
+                              + ", ".join(f"`{f}`" for f in files))
+                continue
+        text = [x for x in rest if x[3]]; binary = [x for x in rest if not x[3]]
+        ov_text = [x for x in rest_ov if x[5]]; ov_bin = [x for x in rest_ov if not x[5]]
+        if apply:
+            done.extend(apply_rename(r, text, binary, ov_text, ov_bin))
+            continue
+        if text or ov_text or (binary or ov_bin) and not pending_for(key):
+            action.append(f"`{key}` was renamed to `{r['to']}`: {len(rest) + len(rest_ov)} saved value(s) still use the old "
+                          f"name. Run `bash .ai/bin/ai-log.sh fields apply` to move them (don't add [FormerlySerializedAs]).")
+        elif binary or ov_bin or pending_for(key):
+            unity.append(f"`{key}` → `{r['to']}`: queued for Unity in `.ai/.state/migrations/` "
+                         f"({len(binary) + len(ov_bin)} value(s) in binary files). The Unity Editor applies it when it next loads scripts.")
+    for f in ([] if apply else pending_migrations()):
+        m = migration_info(f); summary = m.get("summary", f)
+        if m.get("values") or m.get("overrides"):
+            if not any(summary.split(" ")[0] in u for u in unity):
+                unity.append(f"`.ai/.state/migrations/{f}` ({summary}) is waiting for the Unity Editor to apply it.")
+        elif m.get("reserialize"):
+            info.append(f"Unity will re-save {len(m['reserialize'])} file(s) so they show the new default of {summary.split(' ')[0]} "
+                        f"(they already load with it).")
+    return action, unity, info, done
+
+
+def pending_for(key):
+    for f in pending_migrations():
+        try:
+            m = json.load(open(os.path.join(migrations_dir(), f)))
+        except (OSError, ValueError):
+            continue
+        if (m.get("values") or m.get("overrides")) and any(f"{x['class']}.{x['from']}" == key for x in m.get("fields", [])):
+            return True
+    return False
+
+
+def migration_info(f):
+    try: return json.load(open(os.path.join(migrations_dir(), f)))
+    except (OSError, ValueError): return {}
+
+
+def apply_rename(r, text, binary, ov_text, ov_bin):
+    key, out = f"{r['class']}.{r['field']}", []
+    default_changed = not same_default(r["old_default"], r["new_default"])
+    by_file = {}
+    for p, pid, v, _ in text:
+        blk = None
+        base = base_file(p)
+        if base:
+            for m in _DOC.finditer(base):
+                if int(m.group(2)) == pid:
+                    b = yaml_block(m.group(4), r["field"])
+                    if b: blk = m.group(4)[b[0]:b[1]]
+        by_file.setdefault(p, []).append((pid, r["field"], r["to"], blk or True))
+    if default_changed:   # values equal to the old default: leave them out so they take the new one
+        for p, pid, v in r["defaults"]:
+            data = target_file(p)
+            if data and data[:5] == b"%YAML": by_file.setdefault(p, []).append((pid, r["field"], r["to"], False))
+    for p, g, tid, ppath, val, _ in ov_text:
+        by_file.setdefault(p, []).append((None, (g, tid, ppath, r["to"] + ppath[len(r["field"]):]), None, None))
+    for p, ren in by_file.items():
+        if rewrite_text(p, ren): out.append(p)
+    reserialize = sorted({p for p, pid, v in r["defaults"]}) if default_changed else []
+    if binary or ov_bin or reserialize:
+        mig = {"version": 1, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "summary": f"{key} → {r['to']}",
+               "fields": [{"class": r["class"], "from": r["field"], "to": r["to"]}],
+               "values": [{"file": p, "id": str(pid), "path": r["to"], "value": to_json(v)} for p, pid, v, _ in binary],
+               "overrides": [{"file": p, "prefab": g, "target": str(tid), "from": ppath, "to": r["to"] + ppath[len(r["field"]):]}
+                             for p, g, tid, ppath, val, _ in ov_bin],
+               "reserialize": reserialize}
+        os.makedirs(migrations_dir(), exist_ok=True)
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-{r['class']}-{r['field']}.json"
+        json.dump(mig, open(os.path.join(migrations_dir(), name), "w"), indent=1)
+        out.append(f".ai/.state/migrations/{name} (for Unity: {len(binary) + len(ov_bin)} value(s) in binary files"
+                   + (f", {len(reserialize)} file(s) to re-save with the new default" if reserialize else "") + ")")
+    return out
+
+
+def same_default(a, b):
+    if a is UNKNOWN or b is UNKNOWN: return a is b
+    if a is ZERO or b is ZERO: return (a is ZERO or is_zero(a)) and (b is ZERO or is_zero(b))
+    return same(b, a)
+
+
+def main():
+    global ROOT, STAGED
+    args = sys.argv[1:]
+    if len(args) < 2: sys.exit(__doc__)
+    ROOT, cmd = os.path.abspath(args[0]), args[1]
+    STAGED = "--staged" in args
+    if git("rev-parse", "--verify", "-q", "HEAD") is None:
+        print("OK\n(no git history: field changes are not checked)"); return
+    if cmd in ("rename", "drop"):
+        st = load_state()
+        if cmd == "rename":
+            if len(args) < 4 or "." not in args[2]: sys.exit("usage: fields rename <Class.oldField> <newField>")
+            st["renames"][args[2]] = args[3]
+            if args[2] in st["drops"]: st["drops"].remove(args[2])
+        else:
+            if len(args) < 3 or "." not in args[2]: sys.exit("usage: fields drop <Class.field>")
+            if args[2] not in st["drops"]: st["drops"].append(args[2])
+            st["renames"].pop(args[2], None)
+        save_state(st)
+        print(f"Noted: {args[2]} " + (f"was renamed to {args[3]}." if cmd == "rename" else "can be dropped."))
+        if cmd == "drop": return
+        cmd = "apply"
+    if cmd == "apply":
+        action, unity, info, done = check(apply=True)
+        action = [a for a in action if "fields apply" not in a]
+        if done:
+            print("Moved saved values to the renamed fields:")
+            for d in done: print(f"  - {d}")
+            text_files = [d for d in done if not d.startswith(".ai/")]
+            if text_files:
+                print("Name these files in your changelog entry (e.g. \"" + text_files[0] + " - moved saved values of the renamed field\").")
+        else:
+            print("Nothing to move.")
+        for a in action: print("Still to do: " + a)
+        sys.exit(1 if action else 0)
+    if cmd == "check":
+        action, unity, info, _ = check()
+        print("ACTION" if action else "UNITY" if unity else "OK")
+        for a in action: print("- " + a)
+        for u in unity: print("- " + u)
+        for i in info: print("- " + i)
+        return
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

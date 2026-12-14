@@ -15,8 +15,10 @@ and a map of where each feature lives, so later agents (and people) can find the
 | `.ai/PROJECT_MAP.md` | Feature → scripts / prefabs / scenes / ScriptableObjects / how to extend. Can be split into `.ai/features/*.md`. |
 | `.ai/AI_CHANGELOG.md` | Log of agent changes, newest first (latest 20 entries). Older ones move to `.ai/changelog/YYYY-MM.md`. |
 | `.ai/generated/unity-facts.md` | **Generated** from the scenes, prefabs and Build Settings (text or binary): build scenes and whether they're enabled, what each scene/prefab uses, where each script is attached, unattached MonoBehaviours. Regenerated at session start when assets change. Needs `python3`. |
+| `.ai/generated/unity-console.md`, `unity-editor-facts.md` | **Written by the Unity Editor** through the bridge package (below): compile errors/warnings and Editor errors (git-ignored), and build target, defines, Build Settings, tags, layers, sorting layers, Addressables. |
+| `Packages/com.ai-docs.bridge/` | **Unity Editor bridge**, an embedded Editor-only package (nothing goes into builds). See "Unity Editor bridge" below. Leave it out with `install.sh --no-unity-bridge` (remembered as `UNITY_BRIDGE=no`). |
 | `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
-| `.ai/bin/ai-log.sh`, `.ai/bin/ai-unity-facts.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.) |
+| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-fields.py`, `ai_unity_reader.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.) |
 | `.ai/config` | Kit settings: which agents are set up, which commits must carry a changelog entry (`REQUIRE_LOG_FOR=ai\|all\|off`), and files that never need a log because Unity or an SDK rewrites them (`IGNORE_CHANGES`). |
 | Per-agent files | Only for the agents you choose, see below, including the `/map-project` and `/docs-check` commands. |
 
@@ -101,6 +103,8 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 | A file the map lists was deleted or moved | Which map paths to fix. |
 | A file Unity generates was edited (`*.csproj`, `*.sln`, `Library/`, ...) | To revert it and change the real source. |
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
+| Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook first waits (up to `UNITY_COMPILE_WAIT`, 40 s) for Unity to compile the change. |
+| A renamed or removed serialized field still has values saved in scenes/prefabs/assets | To run `fields apply` (rename), or `fields rename` / `fields drop` (removal), and not to add `[FormerlySerializedAs]`. |
 
 When it blocks for any reason, it also lists **new** files that aren't in the map yet, as a suggestion only (edits to existing unmapped files aren't nagged about). After 2 reminders in one turn it lets the agent stop, so it can never loop.
 
@@ -113,6 +117,18 @@ bash .ai/bin/ai-log.sh brief       # the session summary (for tools without hook
 ```
 ```bash
 bash .ai/bin/ai-log.sh verify      # are this working tree's changes logged? exit 1 + a log command to run if not
+```
+```bash
+bash .ai/bin/ai-log.sh fields      # serialized fields renamed/removed since the last commit: what happens to their saved values
+```
+```bash
+bash .ai/bin/ai-log.sh fields apply   # move saved values to renamed fields (text files now, binary ones via Unity)
+```
+```bash
+bash .ai/bin/ai-log.sh fields drop Mover.label           # a removed field's saved values can go
+```
+```bash
+bash .ai/bin/ai-log.sh fields rename Mover.speed moveSpeed   # a rename that wasn't detected
 ```
 ```bash
 bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
@@ -142,7 +158,7 @@ The map template and `AGENTS.md` tell agents to name the file when referring to 
 
 ### Git checks (everyone, every tool)
 - **git commit-msg** (AI-made commits): see "How enforcement works for every tool" above.
-- **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names. Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
+- **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, that commits a map with broken paths or names, or that renames or removes a serialized field whose saved values haven't moved yet (or aren't staged). Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
 - **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It fails a PR on map lint errors and reports possibly-out-of-date sections and coverage.
 
 ### Commit links without editing history
@@ -166,6 +182,24 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 **Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("Title")`), that name scenes in strings or constants (a prefix such as `"Carousel"` shows as the `Carousel*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
 
+### Serialized fields: renames without [FormerlySerializedAs]
+When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), `ai-fields.py` finds the values saved for it in project scenes, prefabs and `.asset` files (text and binary, components of that script and its subclasses, and prefab-instance overrides):
+- **Nothing saved, or every saved value equals the field's default** (from its initializer: numbers, strings, bools, enums, `Vector2/3/4`, `Color`, `Quaternion`, empty lists): the field just goes.
+- **Renamed** (one removed and one added field of the same type in the class, or said with `fields rename`): `fields apply` moves the values to the new name. Text files are rewritten at once (overrides too). Binary files are queued in `.ai/.state/migrations/` and the bridge applies them in the Editor once the new code compiles, then logs it in the changelog. **Saved values equal to the old default are left out, so they take the new default**, and those files are re-saved so the new value is written into them. Customized values keep their value. No attribute is added to the code.
+- **Removed and set somewhere**: reported until it's said to be a rename (`fields rename`) or that the values can go (`fields drop`).
+
+Fields inside `[Serializable]` classes nested in other components aren't followed yet, and values that can't be carried over (`AnimationCurve`, `Gradient`, `[SerializeReference]`) are listed in the Editor's log.
+
+### Unity Editor bridge
+`Packages/com.ai-docs.bridge` (Unity 2019.4 or later, Editor only):
+- writes **compile errors and warnings** after every compile, and the latest **errors and exceptions logged in the Editor** (with the project file and line), to `.ai/generated/unity-console.md`;
+- **refreshes the project when scripts change on disk**, so it compiles an agent's changes without waiting for Unity to get focus (menu **Tools › AI Docs › Refresh Scripts In Background** turns it off);
+- writes a heartbeat to `.ai/.state/unity-bridge.json`, so hooks know Unity is open, whether it's compiling or playing, and when it last compiled. Unity open: the Stop hook and `verify` wait for the compile and block on errors. Unity closed: nothing is waited for;
+- applies queued **field migrations** (above) and logs them;
+- writes **`.ai/generated/unity-editor-facts.md`** when those settings change (only when the content changes, so it doesn't churn in git).
+
+Tested in Unity 6000.0 (batch mode, and a running Editor driven from the shell); compiles against 2022.3. In batch mode it can be run with `-executeMethod AiDocs.Bridge.Bridge.RunOnce`. A project opened with compile errors already in it is reported after the next compile.
+
 ## Fail-safe
 Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/settings.json`, they stay silent in a project without `.ai/`, and a failing facts generator shows one short line, never a traceback. The only way a hook blocks is the Stop hook's deliberate "please log this" message, at most twice per turn.
 
@@ -176,7 +210,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-247 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+286 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
@@ -184,6 +218,7 @@ bash tests/run.sh check    # only sections whose name contains "check"
 - Tools without hooks (Codex, Copilot, Windsurf, Aider) are checked only when they run `verify` as told, and at commit time; an agent that never commits and skips `verify` isn't stopped.
 - Cursor hooks are experimental (their `stop` follow-up has been unreliable in some Cursor versions); Gemini CLI project hooks need to be trusted once in Gemini.
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
+- Compile errors are checked only while the Unity Editor is open with the bridge; a project opened with errors already in it shows them after the next compile.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
 
 ## Measuring whether it helps (the R&D part)

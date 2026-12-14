@@ -1,0 +1,267 @@
+// AI Docs Bridge: lets AI coding agents see what the Unity Editor sees.
+// - .ai/generated/unity-console.md: compile errors and warnings, and errors/exceptions logged in the Editor
+// - .ai/.state/unity-bridge.json: a heartbeat, so the kit's hooks know Unity is open and when it last compiled
+// - refreshes the project when scripts change on disk, even while Unity is in the background
+// - applies the serialized-field migrations queued in .ai/.state/migrations/ (see Migrations.cs)
+// - writes .ai/generated/unity-editor-facts.md (see EditorFacts.cs)
+// Part of the Agentic Documentation kit. Editor only: nothing of it goes into a build.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using UnityEditor;
+using UnityEditor.Compilation;
+using UnityEngine;
+
+namespace AiDocs.Bridge
+{
+    [InitializeOnLoad]
+    static class Bridge
+    {
+        internal static readonly string Root = Path.GetDirectoryName(Application.dataPath);
+        internal static string AiPath(string rel) { return Path.Combine(Path.Combine(Root, ".ai"), rel); }
+        internal static bool Enabled { get { return Directory.Exists(Path.Combine(Root, ".ai")); } }
+
+        const string StampKey = "AiDocs.CompiledAt", MessagesKey = "AiDocs.CompileMessages";
+        const string RefreshPref = "AiDocs.BackgroundRefresh";
+        const int MaxLogs = 30, MaxWarnings = 20;
+
+        static readonly List<CompilerMessage> compileMessages = new List<CompilerMessage>();
+        static readonly object logLock = new object();
+        static readonly List<string> logs = new List<string>();
+        static volatile bool logsDirty, scriptsChanged, migrationsChanged;
+        static double nextBeat, nextLogWrite, nextMigrationTry;
+        static FileSystemWatcher scriptWatcher, migrationWatcher;
+
+        static Bridge()
+        {
+            if (!Enabled) return;
+            CompilationPipeline.compilationStarted += _ => { lock (compileMessages) compileMessages.Clear(); Beat(); };
+            CompilationPipeline.assemblyCompilationFinished += (path, messages) => { lock (compileMessages) compileMessages.AddRange(messages); };
+            CompilationPipeline.compilationFinished += _ => OnCompiled();
+            Application.logMessageReceivedThreaded += OnLog;
+            EditorApplication.update += Update;
+            EditorApplication.delayCall += OnLoad;
+        }
+
+        static long Now { get { return DateTimeOffset.UtcNow.ToUnixTimeSeconds(); } }
+
+        static void OnLoad()
+        {
+            Watch();
+            if (string.IsNullOrEmpty(SessionState.GetString(StampKey, "")))
+            {
+                // Unity just started: the first compile happened before this code was loaded
+                if (EditorUtility.scriptCompilationFailed) CompilationPipeline.RequestScriptCompilation();
+                else SaveCompile(new CompilerMessage[0]);
+            }
+            WriteConsole();
+            Beat();
+            migrationsChanged = true;
+            EditorFacts.Schedule();
+        }
+
+        static void OnCompiled()
+        {
+            CompilerMessage[] messages;
+            lock (compileMessages) messages = compileMessages.ToArray();
+            SaveCompile(messages);
+            WriteConsole();
+            Beat();
+        }
+
+        // compile results are kept in SessionState, so they survive the domain reload after a successful compile
+        static void SaveCompile(CompilerMessage[] messages)
+        {
+            var sb = new StringBuilder();
+            foreach (var m in messages)
+                sb.Append(m.type == CompilerMessageType.Error ? "E" : "W").Append('\t')
+                  .Append(Rel(m.file)).Append('\t').Append(m.line).Append('\t')
+                  .Append(Clean(m.message)).Append('\n');
+            SessionState.SetString(MessagesKey, sb.ToString());
+            SessionState.SetString(StampKey, Now.ToString());
+        }
+
+        // "Assets/X.cs(2,47): error CS1525: Invalid expression" -> "CS1525: Invalid expression"
+        static string Clean(string message)
+        {
+            var s = (message ?? "").Replace('\n', ' ').Replace('\t', ' ');
+            var m = System.Text.RegularExpressions.Regex.Match(s, @"^.*?\(\d+,\d+\): (?:error|warning) (.*)$");
+            return m.Success ? m.Groups[1].Value : s;
+        }
+
+        static int ErrorCount()
+        {
+            return SessionState.GetString(MessagesKey, "").Split('\n').Count(r => r.StartsWith("E\t"));
+        }
+
+        static string Rel(string file)
+        {
+            if (string.IsNullOrEmpty(file)) return "";
+            file = file.Replace('\\', '/');
+            var root = Root.Replace('\\', '/') + "/";
+            return file.StartsWith(root) ? file.Substring(root.Length) : file;
+        }
+
+        static void OnLog(string message, string stack, LogType type)
+        {
+            if (type != LogType.Error && type != LogType.Exception && type != LogType.Assert) return;
+            if (message != null && message.StartsWith("[AI Docs]")) return;
+            var first = (message ?? "").Split('\n')[0].Trim();
+            if (first.Length > 300) first = first.Substring(0, 300) + "...";
+            var where = (stack ?? "").Split('\n').Select(l => l.Trim())
+                                     .FirstOrDefault(l => l.Contains("Assets/") || l.Contains("Packages/")) ?? "";
+            var at = where.LastIndexOf("(at ", StringComparison.Ordinal);
+            if (at >= 0) where = where.Substring(at + 4).TrimEnd(')');
+            var line = DateTime.Now.ToString("HH:mm:ss") + " " + type + ": " + first + (where.Length > 0 ? " (at `" + where + "`)" : "");
+            lock (logLock)
+            {
+                logs.RemoveAll(l => l.Substring(9) == line.Substring(9));
+                logs.Insert(0, line);
+                if (logs.Count > MaxLogs) logs.RemoveRange(MaxLogs, logs.Count - MaxLogs);
+            }
+            logsDirty = true;
+        }
+
+        internal static void WriteConsole()
+        {
+            if (!Enabled) return;
+            var stamp = SessionState.GetString(StampKey, "");
+            var rows = SessionState.GetString(MessagesKey, "").Split(new[] { '\n' }, StringSplitOptions.RemoveEmptyEntries)
+                                   .Select(r => r.Split('\t')).Where(r => r.Length >= 4).ToList();
+            var errors = rows.Where(r => r[0] == "E").ToList();
+            var warnings = rows.Where(r => r[0] == "W").ToList();
+            long t; long.TryParse(stamp, out t);
+            var when = t > 0 ? DateTimeOffset.FromUnixTimeSeconds(t).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : "not yet";
+            var sb = new StringBuilder();
+            sb.Append("# Unity console (generated)\n\n");
+            sb.Append("Written by the Unity Editor (AI Docs Bridge, `Packages/com.ai-docs.bridge`). Don't edit. ");
+            sb.Append("Compile results are rewritten after every compile; Editor errors are the latest ones since Unity started.\n\n");
+            sb.Append("Unity ").Append(Application.unityVersion).Append(" · last compile: ").Append(when)
+              .Append(" · ").Append(errors.Count).Append(" error(s), ").Append(warnings.Count).Append(" warning(s)\n");
+            sb.Append("<!-- compiled-at: ").Append(t).Append(" errors: ").Append(errors.Count).Append(" -->\n");
+            sb.Append("\n## Compile errors\n\n");
+            if (errors.Count == 0) sb.Append("- none\n");
+            foreach (var r in errors) sb.Append("- `").Append(r[1]).Append(':').Append(r[2]).Append("`: ").Append(r[3]).Append('\n');
+            sb.Append("\n## Compile warnings\n\n");
+            if (warnings.Count == 0) sb.Append("- none\n");
+            foreach (var r in warnings.Take(MaxWarnings)) sb.Append("- `").Append(r[1]).Append(':').Append(r[2]).Append("`: ").Append(r[3]).Append('\n');
+            if (warnings.Count > MaxWarnings) sb.Append("- ...and ").Append(warnings.Count - MaxWarnings).Append(" more\n");
+            sb.Append("\n## Errors and exceptions logged in the Editor (newest first)\n\n");
+            lock (logLock)
+            {
+                if (logs.Count == 0) sb.Append("- none\n");
+                foreach (var l in logs) sb.Append("- ").Append(l).Append('\n');
+            }
+            WriteIfChanged(AiPath(Path.Combine("generated", "unity-console.md")), sb.ToString());
+        }
+
+        internal static bool WriteIfChanged(string path, string text)
+        {
+            try
+            {
+                if (File.Exists(path) && File.ReadAllText(path) == text) return false;
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, text);
+                return true;
+            }
+            catch (Exception e) { Debug.LogWarning("[AI Docs] could not write " + path + ": " + e.Message); return false; }
+        }
+
+        static void Beat()
+        {
+            if (!Enabled) return;
+            var json = "{\"time\": " + Now + ", \"pid\": " + System.Diagnostics.Process.GetCurrentProcess().Id +
+                       ", \"unity\": \"" + Application.unityVersion + "\", \"compiling\": " +
+                       (EditorApplication.isCompiling ? "true" : "false") + ", \"playing\": " +
+                       (EditorApplication.isPlayingOrWillChangePlaymode ? "true" : "false") + ", \"errors\": " + ErrorCount() + ", \"compiledAt\": " +
+                       (SessionState.GetString(StampKey, "") == "" ? "0" : SessionState.GetString(StampKey, "")) +
+                       ", \"pendingMigrations\": " + Migrations.PendingCount() + "}\n";
+            try
+            {
+                var path = AiPath(Path.Combine(".state", "unity-bridge.json"));
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+                File.WriteAllText(path, json);
+            }
+            catch (Exception) { }
+        }
+
+        static void Watch()
+        {
+            try
+            {
+                scriptWatcher = new FileSystemWatcher(Application.dataPath, "*.cs") { IncludeSubdirectories = true };
+                FileSystemEventHandler h = (s, e) => scriptsChanged = true;
+                scriptWatcher.Changed += h; scriptWatcher.Created += h; scriptWatcher.Deleted += h;
+                scriptWatcher.Renamed += (s, e) => scriptsChanged = true;
+                scriptWatcher.EnableRaisingEvents = true;
+            }
+            catch (Exception e) { Debug.LogWarning("[AI Docs] can't watch scripts: " + e.Message); }
+            try
+            {
+                var dir = AiPath(Path.Combine(".state", "migrations"));
+                Directory.CreateDirectory(dir);
+                migrationWatcher = new FileSystemWatcher(dir, "*.json");
+                FileSystemEventHandler m = (s, e) => migrationsChanged = true;
+                migrationWatcher.Created += m; migrationWatcher.Changed += m;
+                migrationWatcher.EnableRaisingEvents = true;
+            }
+            catch (Exception) { }
+        }
+
+        internal static bool Busy
+        {
+            get
+            {
+                return EditorApplication.isCompiling || EditorApplication.isUpdating ||
+                       EditorApplication.isPlayingOrWillChangePlaymode;
+            }
+        }
+
+        static void Update()
+        {
+            var now = EditorApplication.timeSinceStartup;
+            if (now >= nextBeat) { nextBeat = now + 3; Beat(); }
+            if (logsDirty && now >= nextLogWrite) { nextLogWrite = now + 1; logsDirty = false; WriteConsole(); }
+            if (scriptsChanged && !Busy && EditorPrefs.GetBool(RefreshPref, true))
+            {
+                scriptsChanged = false;
+                AssetDatabase.Refresh();   // picks up scripts an agent changed, without waiting for Unity to get focus
+            }
+            if ((migrationsChanged || now >= nextMigrationTry) && !Busy)
+            {
+                migrationsChanged = false;
+                nextMigrationTry = now + 30;
+                Migrations.ApplyAll();
+            }
+            EditorFacts.Tick(now);
+        }
+
+        [MenuItem("Tools/AI Docs/Refresh Scripts In Background")]
+        static void ToggleRefresh() { EditorPrefs.SetBool(RefreshPref, !EditorPrefs.GetBool(RefreshPref, true)); }
+
+        [MenuItem("Tools/AI Docs/Refresh Scripts In Background", true)]
+        static bool ToggleRefreshCheck()
+        {
+            Menu.SetChecked("Tools/AI Docs/Refresh Scripts In Background", EditorPrefs.GetBool(RefreshPref, true));
+            return true;
+        }
+
+        [MenuItem("Tools/AI Docs/Apply Field Migrations Now")]
+        static void ApplyNow() { Migrations.ApplyAll(true); }
+
+        [MenuItem("Tools/AI Docs/Write Editor Facts Now")]
+        static void FactsNow() { EditorFacts.Write(); }
+
+        // for batch mode: Unity -batchmode -projectPath <p> -executeMethod AiDocs.Bridge.Bridge.RunOnce -quit
+        public static void RunOnce()
+        {
+            if (!EditorUtility.scriptCompilationFailed) SaveCompile(new CompilerMessage[0]);
+            WriteConsole();
+            Migrations.ApplyAll(true);
+            EditorFacts.Write();
+            Beat();
+        }
+    }
+}

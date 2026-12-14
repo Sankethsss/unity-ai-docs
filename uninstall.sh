@@ -10,7 +10,7 @@ DEST="${1:-}"; ALL="${2:-}"
 DEST="$(cd "$DEST" && pwd)"
 echo "Removing the Agentic Documentation kit from $DEST"
 
-for f in ai-log.sh ai-unity-facts.py ai-docs.version; do   # current location
+for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-docs.version; do   # current location
   [ -f "$DEST/.ai/bin/$f" ] && rm "$DEST/.ai/bin/$f" && echo "  removed  .ai/bin/$f"
 done
 rmdir "$DEST/.ai/bin" 2>/dev/null
@@ -18,6 +18,7 @@ for f in ai-log.sh ai-unity-facts.py ai-docs.version; do   # location before 0.7
   [ -f "$DEST/.claude/hooks/$f" ] && rm "$DEST/.claude/hooks/$f" && echo "  removed  .claude/hooks/$f"
 done
 rmdir "$DEST/.claude/hooks" 2>/dev/null
+[ -d "$DEST/Packages/com.ai-docs.bridge" ] && rm -rf "$DEST/Packages/com.ai-docs.bridge" && echo "  removed  Packages/com.ai-docs.bridge"
 
 unhook_json() {  # $1 = file: remove our hook entries (those mentioning ai-log.sh); delete the file if nothing is left
   local S="$1" rel="${1#"$DEST"/}"
@@ -103,7 +104,7 @@ fi
 
 GI="$DEST/.gitignore"
 if [ -f "$GI" ] && grep -q "^\.ai/\.state/" "$GI"; then
-  grep -v -e '^# Agentic Documentation hook state$' -e '^\.ai/\.state/$' "$GI" > "$GI.tmp"; mv "$GI.tmp" "$GI"
+  grep -v -e '^# Agentic Documentation hook state$' -e '^\.ai/\.state/$' -e '^\.ai/generated/unity-console\.md$' "$GI" > "$GI.tmp"; mv "$GI.tmp" "$GI"
   echo "  removed  .ai/.state/ from .gitignore"
 fi
 

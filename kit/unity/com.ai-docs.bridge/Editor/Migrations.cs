@@ -1,0 +1,388 @@
+// Applies the serialized-field migrations that `bash .ai/bin/ai-log.sh fields apply` queues in .ai/.state/migrations/.
+// When a field is renamed, the values saved under the old name in binary scenes, prefabs and assets are copied
+// here, once the code with the new name has compiled. This replaces [FormerlySerializedAs]: no attribute is added
+// to the code. Values equal to the old default were left out on purpose, so they take the new default; those files
+// are re-saved so the new value is written into them too.
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using UnityEditor;
+using UnityEditor.SceneManagement;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using Object = UnityEngine.Object;
+
+namespace AiDocs.Bridge
+{
+    static class Migrations
+    {
+        static string Dir { get { return Bridge.AiPath(Path.Combine(".state", "migrations")); } }
+        static readonly HashSet<string> warned = new HashSet<string>();
+
+        internal static int PendingCount()
+        {
+            try { return Directory.Exists(Dir) ? Directory.GetFiles(Dir, "*.json").Length : 0; }
+            catch (Exception) { return 0; }
+        }
+
+        internal static void ApplyAll(bool verbose = false)
+        {
+            if (!Bridge.Enabled || !Directory.Exists(Dir)) return;
+            var files = Directory.GetFiles(Dir, "*.json").OrderBy(f => f).ToArray();
+            if (files.Length == 0) return;
+            if (Bridge.Busy || EditorUtility.scriptCompilationFailed)
+            {
+                if (verbose) Debug.LogWarning("[AI Docs] Field migrations wait until scripts compile without errors and play mode is off.");
+                return;
+            }
+            foreach (var file in files)
+            {
+                Dictionary<string, object> m = null;
+                try
+                {
+                    m = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
+                    List<string> changed, notes;
+                    string wait;
+                    if (Apply(m, out changed, out notes, out wait))
+                    {
+                        File.Delete(file);
+                        warned.Remove(file);
+                        LogEntry(Str(m, "summary"), changed, notes);
+                        Debug.Log("[AI Docs] Applied field migration " + Str(m, "summary") + " to " + changed.Count + " file(s)." +
+                                  (notes.Count > 0 ? " Notes: " + string.Join("; ", notes.ToArray()) : ""));
+                    }
+                    else Warn(file, wait, verbose);
+                }
+                catch (Exception e) { Warn(file, e.GetType().Name + ": " + e.Message, true); }
+            }
+        }
+
+        static void Warn(string file, string why, bool always)
+        {
+            if (!always && !warned.Add(file)) return;
+            Debug.LogWarning("[AI Docs] Field migration " + Path.GetFileName(file) + " is waiting: " + why);
+        }
+
+        static string Str(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d != null && d.TryGetValue(k, out v) && v != null ? Convert.ToString(v, CultureInfo.InvariantCulture) : "";
+        }
+
+        static List<Dictionary<string, object>> List(Dictionary<string, object> d, string k)
+        {
+            object v;
+            if (!d.TryGetValue(k, out v) || !(v is List<object>)) return new List<Dictionary<string, object>>();
+            return ((List<object>)v).OfType<Dictionary<string, object>>().ToList();
+        }
+
+        static bool Apply(Dictionary<string, object> m, out List<string> changed, out List<string> notes, out string wait)
+        {
+            changed = new List<string>(); notes = new List<string>(); wait = null;
+            // the code must have the new field before values can be put into it
+            foreach (var f in List(m, "fields"))
+            {
+                var type = FindType(Str(f, "class"));
+                if (type == null) { wait = "class " + Str(f, "class") + " is not compiled (yet)"; return false; }
+                if (FindField(type, Str(f, "to")) == null) { wait = "field " + Str(f, "class") + "." + Str(f, "to") + " is not compiled (yet)"; return false; }
+            }
+            var values = List(m, "values");
+            var overrides = List(m, "overrides");
+            object rs;
+            var reserialize = m.TryGetValue("reserialize", out rs) && rs is List<object>
+                ? ((List<object>)rs).Select(x => Convert.ToString(x)).ToList() : new List<string>();
+            var paths = values.Select(v => Str(v, "file")).Concat(overrides.Select(o => Str(o, "file"))).Distinct().OrderBy(p => p).ToList();
+            foreach (var path in paths.Concat(reserialize))
+            {
+                var scene = SceneManager.GetSceneByPath(path);
+                if (path.EndsWith(".unity") && scene.isLoaded && scene.isDirty)
+                { wait = "save or close the open scene " + path; return false; }
+            }
+            foreach (var path in paths)
+            {
+                var vs = values.Where(v => Str(v, "file") == path).ToList();
+                var os = overrides.Where(o => Str(o, "file") == path).ToList();
+                if (path.EndsWith(".unity")) ApplyScene(path, vs, os, notes);
+                else ApplyAsset(path, vs, os, notes);
+                changed.Add(path);
+            }
+            var rest = reserialize.Where(p => File.Exists(Path.Combine(Bridge.Root, p))).ToList();
+            if (rest.Count > 0)
+            {
+                AssetDatabase.ForceReserializeAssets(rest);
+                foreach (var p in rest) if (!changed.Contains(p)) changed.Add(p);
+            }
+            AssetDatabase.SaveAssets();
+            return true;
+        }
+
+        static Type FindType(string name)
+        {
+            foreach (var t in TypeCache.GetTypesDerivedFrom<Object>())
+                if (t.Name == name && !t.IsAbstract) return t;
+            foreach (var t in TypeCache.GetTypesDerivedFrom<Object>())
+                if (t.Name == name) return t;
+            return null;
+        }
+
+        static FieldInfo FindField(Type t, string name)
+        {
+            for (; t != null; t = t.BaseType)
+            {
+                var f = t.GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                if (f != null) return f;
+            }
+            return null;
+        }
+
+        // ---------------------------------------------------------------- scenes, prefabs, assets
+
+        static void ApplyScene(string path, List<Dictionary<string, object>> values, List<Dictionary<string, object>> overrides, List<string> notes)
+        {
+            var scene = SceneManager.GetSceneByPath(path);
+            bool wasLoaded = scene.isLoaded;
+            if (!wasLoaded) scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+            try
+            {
+                var local = new Dictionary<long, Object>();
+                var all = new List<GameObject>();
+                foreach (var root in scene.GetRootGameObjects())
+                    foreach (var t in root.GetComponentsInChildren<Transform>(true)) all.Add(t.gameObject);
+                foreach (var go in all)
+                {
+                    AddLocal(local, go);
+                    foreach (var c in go.GetComponents<Component>()) if (c != null) AddLocal(local, c);
+                }
+                SetValues(path, values, local, notes);
+                foreach (var go in all.Where(PrefabUtility.IsOutermostPrefabInstanceRoot))
+                    RenameOverrides(go, overrides);
+                EditorSceneManager.MarkSceneDirty(scene);
+                EditorSceneManager.SaveScene(scene);
+            }
+            finally
+            {
+                if (!wasLoaded) EditorSceneManager.CloseScene(scene, true);
+            }
+        }
+
+        static void AddLocal(Dictionary<long, Object> local, Object o)
+        {
+            var id = GlobalObjectId.GetGlobalObjectIdSlow(o);
+            if (id.targetPrefabId == 0) local[unchecked((long)id.targetObjectId)] = o;
+        }
+
+        static void ApplyAsset(string path, List<Dictionary<string, object>> values, List<Dictionary<string, object>> overrides, List<string> notes)
+        {
+            if (values.Count > 0)
+            {
+                var local = new Dictionary<long, Object>();
+                foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
+                {
+                    string g; long lid;
+                    if (o != null && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out g, out lid)) local[lid] = o;
+                }
+                SetValues(path, values, local, notes);
+                AssetDatabase.SaveAssets();
+            }
+            if (overrides.Count > 0 && path.EndsWith(".prefab"))
+            {
+                var contents = PrefabUtility.LoadPrefabContents(path);
+                try
+                {
+                    foreach (var t in contents.GetComponentsInChildren<Transform>(true))
+                        if (t.gameObject != contents && PrefabUtility.IsOutermostPrefabInstanceRoot(t.gameObject))
+                            RenameOverrides(t.gameObject, overrides);
+                    PrefabUtility.SaveAsPrefabAsset(contents, path);
+                }
+                finally { PrefabUtility.UnloadPrefabContents(contents); }
+            }
+        }
+
+        static void SetValues(string path, List<Dictionary<string, object>> values, Dictionary<long, Object> local, List<string> notes)
+        {
+            foreach (var v in values)
+            {
+                long id;
+                Object target;
+                if (!long.TryParse(Str(v, "id"), out id) || !local.TryGetValue(id, out target))
+                { notes.Add(path + ": object " + Str(v, "id") + " not found"); continue; }
+                var so = new SerializedObject(target);
+                var prop = so.FindProperty(Str(v, "path"));
+                if (prop == null) { notes.Add(path + ": " + target.name + " has no field " + Str(v, "path")); continue; }
+                object value; v.TryGetValue("value", out value);
+                if (!Set(prop, value, local)) notes.Add(path + ": " + target.name + "." + Str(v, "path") + " could not be set (unsupported value)");
+                so.ApplyModifiedPropertiesWithoutUndo();
+                EditorUtility.SetDirty(target);
+            }
+        }
+
+        static void RenameOverrides(GameObject instanceRoot, List<Dictionary<string, object>> overrides)
+        {
+            if (overrides.Count == 0) return;
+            var mods = PrefabUtility.GetPropertyModifications(instanceRoot);
+            if (mods == null) return;
+            bool changed = false;
+            foreach (var mod in mods)
+            {
+                if (mod.target == null) continue;
+                string g; long lid;
+                if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(mod.target, out g, out lid)) continue;
+                foreach (var o in overrides)
+                    if (Str(o, "prefab") == g && Str(o, "target") == lid.ToString(CultureInfo.InvariantCulture) && mod.propertyPath == Str(o, "from"))
+                    { mod.propertyPath = Str(o, "to"); changed = true; }
+            }
+            if (changed) PrefabUtility.SetPropertyModifications(instanceRoot, mods);
+        }
+
+        // ---------------------------------------------------------------- values
+
+        static double Num(object v)
+        {
+            if (v is bool) return (bool)v ? 1 : 0;
+            if (v is string)
+            {
+                double d;
+                return double.TryParse((string)v, NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0;
+            }
+            return v == null ? 0 : Convert.ToDouble(v, CultureInfo.InvariantCulture);
+        }
+
+        static float F(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d != null && d.TryGetValue(k, out v) ? (float)Num(v) : 0f;
+        }
+
+        static bool Set(SerializedProperty p, object v, Dictionary<long, Object> local)
+        {
+            var d = v as Dictionary<string, object>;
+            switch (p.propertyType)
+            {
+                case SerializedPropertyType.Integer:
+                case SerializedPropertyType.Character:
+                    p.longValue = (long)Num(v); return true;
+                case SerializedPropertyType.Enum:
+                    p.intValue = (int)Num(v); return true;
+                case SerializedPropertyType.LayerMask:
+                    p.intValue = d != null ? (int)F(d, "m_Bits") : (int)Num(v); return true;
+                case SerializedPropertyType.Boolean:
+                    p.boolValue = Num(v) != 0; return true;
+                case SerializedPropertyType.Float:
+                    p.doubleValue = Num(v); return true;
+                case SerializedPropertyType.String:
+                    p.stringValue = v as string ?? ""; return true;
+                case SerializedPropertyType.Color:
+                    if (d == null) return false;
+                    p.colorValue = new Color(F(d, "r"), F(d, "g"), F(d, "b"), F(d, "a")); return true;
+                case SerializedPropertyType.Vector2:
+                    if (d == null) return false;
+                    p.vector2Value = new Vector2(F(d, "x"), F(d, "y")); return true;
+                case SerializedPropertyType.Vector3:
+                    if (d == null) return false;
+                    p.vector3Value = new Vector3(F(d, "x"), F(d, "y"), F(d, "z")); return true;
+                case SerializedPropertyType.Vector4:
+                    if (d == null) return false;
+                    p.vector4Value = new Vector4(F(d, "x"), F(d, "y"), F(d, "z"), F(d, "w")); return true;
+                case SerializedPropertyType.Vector2Int:
+                    if (d == null) return false;
+                    p.vector2IntValue = new Vector2Int((int)F(d, "x"), (int)F(d, "y")); return true;
+                case SerializedPropertyType.Vector3Int:
+                    if (d == null) return false;
+                    p.vector3IntValue = new Vector3Int((int)F(d, "x"), (int)F(d, "y"), (int)F(d, "z")); return true;
+                case SerializedPropertyType.Quaternion:
+                    if (d == null) return false;
+                    p.quaternionValue = new Quaternion(F(d, "x"), F(d, "y"), F(d, "z"), F(d, "w")); return true;
+                case SerializedPropertyType.Rect:
+                    if (d == null) return false;
+                    p.rectValue = new Rect(F(d, "x"), F(d, "y"), F(d, "width"), F(d, "height")); return true;
+                case SerializedPropertyType.ObjectReference:
+                case SerializedPropertyType.ExposedReference:
+                {
+                    object r = null;
+                    if (d != null) d.TryGetValue("$ref", out r);
+                    if (r == null) { p.objectReferenceValue = null; return true; }
+                    var o = Resolve(r as Dictionary<string, object>, local);
+                    if (o == null) return false;
+                    p.objectReferenceValue = o; return true;
+                }
+                case SerializedPropertyType.Generic:
+                    if (p.isArray)
+                    {
+                        var l = v as List<object>;
+                        if (l == null) return false;
+                        p.arraySize = l.Count;
+                        bool ok = true;
+                        for (int i = 0; i < l.Count; i++) ok &= Set(p.GetArrayElementAtIndex(i), l[i], local);
+                        return ok;
+                    }
+                    if (d == null) return false;
+                    bool all = true;
+                    foreach (var kv in d)
+                    {
+                        var c = p.FindPropertyRelative(kv.Key);
+                        if (c != null) all &= Set(c, kv.Value, local);
+                    }
+                    return all;
+                default:
+                    return false;   // AnimationCurve, Gradient, managed references: not carried over
+            }
+        }
+
+        static Object Resolve(Dictionary<string, object> r, Dictionary<long, Object> local)
+        {
+            if (r == null) return null;
+            long id;
+            if (!long.TryParse(Str(r, "id"), out id)) return null;
+            var guid = Str(r, "guid");
+            if (guid == "") { Object o; return local.TryGetValue(id, out o) ? o : null; }
+            var path = AssetDatabase.GUIDToAssetPath(guid);
+            if (string.IsNullOrEmpty(path))
+            {
+                if (guid == "0000000000000000e000000000000000") path = "Resources/unity_builtin_extra";
+                else if (guid == "0000000000000000f000000000000000") path = "Library/unity default resources";
+            }
+            if (!string.IsNullOrEmpty(path))
+                foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
+                {
+                    string g; long lid;
+                    if (o != null && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out g, out lid) && lid == id) return o;
+                }
+            foreach (var kind in new[] { 1, 2 })
+            {
+                GlobalObjectId gid;
+                if (GlobalObjectId.TryParse("GlobalObjectId_V1-" + kind + "-" + guid + "-" + unchecked((ulong)id) + "-0", out gid))
+                {
+                    var o = GlobalObjectId.GlobalObjectIdentifierToObjectSlow(gid);
+                    if (o != null) return o;
+                }
+            }
+            return null;
+        }
+
+        // ---------------------------------------------------------------- changelog
+
+        static void LogEntry(string summary, List<string> changed, List<string> notes)
+        {
+            var path = Bridge.AiPath("AI_CHANGELOG.md");
+            if (!File.Exists(path) || changed.Count == 0) return;
+            var text = File.ReadAllText(path);
+            const string marker = "<!-- NEW ENTRIES BELOW -->";
+            int i = text.IndexOf(marker, StringComparison.Ordinal);
+            if (i < 0) return;
+            int eol = text.IndexOf('\n', i);
+            if (eol < 0) { text += "\n"; eol = text.Length - 1; }
+            var nl = text.Contains("\r\n") ? "\r\n" : "\n";
+            var sb = new StringBuilder(nl);
+            sb.Append("## ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append(" - Moved saved values of renamed field ")
+              .Append(summary).Append(" (Unity Editor)").Append(nl);
+            foreach (var f in changed)
+                sb.Append("- `").Append(f).Append("` - saved values moved to the renamed field by the AI Docs Bridge, so they aren't lost").Append(nl);
+            foreach (var n in notes.Take(5)) sb.Append("- Note: ").Append(n).Append(nl);
+            File.WriteAllText(path, text.Insert(eol + 1, sb.ToString()));
+        }
+    }
+}

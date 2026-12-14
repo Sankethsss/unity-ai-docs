@@ -13,6 +13,8 @@ AI coding agents forget everything between sessions, and they spend much of thei
 - **A project map** (`.ai/PROJECT_MAP.md`, optionally split into `.ai/features/*.md`): where each feature lives (scripts, prefabs, scenes, data), how to extend it, and what silently breaks. Agents read it before they start, instead of searching the whole project.
 - **An AI changelog** (`.ai/AI_CHANGELOG.md`): every change an agent makes, with the files it touched and why. Old entries are archived by month.
 - **Generated Unity facts** (`.ai/generated/unity-facts.md`): which scenes are in the build, what each scene and prefab uses, where each script is attached, which scenes link to which, the values of scene-name fields (next/previous page, button targets) with the page order and any mismatches, which scripts load scenes, and missing scripts and references to deleted assets. Read straight from the scene and prefab files (binary ones too), so it can't go out of date.
+- **Serialized fields renamed without data loss**: when an agent (or anyone) renames a `public` / `[SerializeField]` field, the values saved in scenes, prefabs and assets move to the new name. No `[FormerlySerializedAs]` is added to the code.
+- **A Unity Editor bridge** (`Packages/com.ai-docs.bridge`): while Unity is open it compiles an agent's script changes in the background and tells the agent about compile errors before it finishes, and it writes exact Editor settings to `.ai/generated/unity-editor-facts.md`.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
 In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).
@@ -26,7 +28,8 @@ In a benchmark on a real project, agents with the docs used 56% fewer tokens (ab
 | `bash` | everything (macOS and Linux have it; on Windows use **Git Bash**) | `bash --version` |
 | `git` | change tracking, staleness warnings, the git checks (strongly recommended) | `git --version` |
 | `jq` | the installer (to merge hook settings) | `jq --version` |
-| `python3` | the generated Unity facts (everything else works without it) | `python3 --version` |
+| `python3` | the generated Unity facts and the serialized-field check (everything else works without it) | `python3 --version` |
+| Unity 2019.4 or later | the Unity Editor bridge (optional) | Unity Hub |
 
 On macOS, install anything missing with Homebrew, e.g. `brew install jq`.
 
@@ -49,8 +52,9 @@ Agentic Documentation Tool/
 │   ├── AGENTS.md         the rules every agent follows
 │   ├── CLAUDE.md         makes Claude Code load AGENTS.md
 │   ├── .ai/              starter map, changelog, config, templates
-│   ├── .ai/bin/          the shared scripts (ai-log.sh, ai-unity-facts.py)
+│   ├── .ai/bin/          the shared scripts (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai_unity_reader.py)
 │   ├── .claude/          Claude Code hook settings
+│   ├── unity/            the Unity Editor bridge package (copied to Packages/com.ai-docs.bridge)
 │   └── commands/         source text of the /map-project and /docs-check commands
 ├── extras/               optional CI workflow (GitHub Actions)
 ├── bench/                benchmark runner and the mlp-movie benchmark tasks
@@ -193,7 +197,10 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 | `.ai/templates/` | Entry formats for the changelog and map. Updated on re-install. | Yes |
 | `.ai/lint-ignore.txt` | Optional: names the map mentions on purpose that aren't in the code. | Yes |
 | `.ai/.state/` | Per-session scratch data for the hooks. Added to `.gitignore`. | No |
-| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-docs.version` | The shared scripts every tool calls, and the installed version. | Yes |
+| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-fields.py`, `ai_unity_reader.py`, `ai-docs.version` | The shared scripts every tool calls, and the installed version. | Yes |
+| `Packages/com.ai-docs.bridge/` | The Unity Editor bridge: an embedded, Editor-only package. Leave it out with `--no-unity-bridge`. | Yes |
+| `.ai/generated/unity-editor-facts.md` | Written by the Unity Editor (build target, defines, Build Settings, tags, layers, Addressables). | Yes |
+| `.ai/generated/unity-console.md` | Written by the Unity Editor: compile errors and Editor errors. Per machine, added to `.gitignore`. | No |
 | `CLAUDE.md`, `.claude/settings.json` | Claude Code: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
 | `GEMINI.md`, `.gemini/settings.json` | Gemini CLI: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
 | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json` | Cursor: always-applied rule; hooks (merged with yours). | Yes |
@@ -214,7 +221,9 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
    - no changelog entry: it gets a ready-to-run `log` command listing every changed file; it fills in what changed and why, and the command writes the entry;
    - the entry leaves out a changed file, or still has `<...>` placeholders;
    - it deleted or moved a file the map still lists;
-   - it edited a file Unity generates (`*.csproj`, `*.sln`) or converted a whole file's line endings.
+   - it edited a file Unity generates (`*.csproj`, `*.sln`) or converted a whole file's line endings;
+   - Unity is open and reports compile errors after its script changes (the hook first waits up to 40 s for Unity to compile them);
+   - it renamed or removed a serialized field whose values are still saved under the old name.
 
    After 2 reminders in one turn it's allowed to stop anyway, so it can never get stuck.
 
@@ -232,6 +241,16 @@ It writes the entry below the marker with the real time (agents can't make up ti
 
 **Claude Code asks permission** the first time an agent runs the `log` command. Choose "always allow" for this project, or add `"Bash(bash .ai/bin/ai-log.sh log:*)"` to `permissions.allow` in `.claude/settings.json` yourself (the installer doesn't change permissions).
 
+**Renaming serialized fields.** Rename the field in code, then run:
+
+```bash
+bash .ai/bin/ai-log.sh fields apply
+```
+
+It finds the values saved for the old name and moves them to the new one. Text scenes and prefabs are rewritten right away. Binary ones are queued, and the Unity Editor applies them as soon as the new code compiles (open Unity if it's closed; commits are blocked until then), then logs it in the changelog. Values equal to the old default are left out, so they take the new default; customized values keep theirs. A removed field that is set somewhere has to be confirmed: `fields drop Class.field` (the values can go) or `fields rename Class.old new` (it was a rename). A removed field that is saved nowhere, or only with its default value, just goes.
+
+**With Unity open**, the bridge refreshes the project when scripts change on disk, so it compiles an agent's changes even while you're in another window, and writes the result to `.ai/generated/unity-console.md`. Turn the background refresh off in **Tools › AI Docs › Refresh Scripts In Background**.
+
 ### Agents without hooks (Codex, Copilot, Windsurf, Aider, others)
 
 `AGENTS.md` tells them to:
@@ -241,7 +260,7 @@ It writes the entry below the marker with the real time (agents can't make up ti
 
 ### Git checks (everyone)
 
-- **pre-commit**, for every commit by anyone: blocks a commit that deletes or moves a file the map still lists, or that commits a map with broken paths or names.
+- **pre-commit**, for every commit by anyone: blocks a commit that deletes or moves a file the map still lists, that commits a map with broken paths or names, or that renames or removes a serialized field whose saved values haven't been moved (or aren't staged).
 - **commit-msg**, for commits made by AI agents: a commit that changes project files must include its changelog entry. AI commits are recognised by an `AI-Agent:` trailer or a known agent co-author (Claude, Copilot, Cursor, Codex, Gemini, Devin, aider and others).
 
 In an emergency, skip both once:
@@ -287,6 +306,12 @@ REQUIRE_LOG_FOR=ai
 
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list
 AGENTS=claude,codex,cursor,copilot,gemini,windsurf,aider
+
+# Unity Editor bridge: yes = install.sh adds/updates Packages/com.ai-docs.bridge, no = keep it out
+UNITY_BRIDGE=yes
+
+# Seconds the Stop hook and verify wait for an open Unity Editor to compile changed scripts
+UNITY_COMPILE_WAIT=40
 ```
 
 `IGNORE_CHANGES` lists files that never need a changelog entry, because Unity, the package manager or an SDK rewrites them on its own. Comma-separated globs; `*` also matches across folders:
@@ -330,6 +355,9 @@ Run from the project folder:
 | Command | What it does |
 |---|---|
 | `bash .ai/bin/ai-log.sh log "<title>" "<path> - <what and why>" ...` | Write a changelog entry with the current time. Options: `--why`, `--by`, `--feature`, `--map`, `--risks`, `--agent` |
+| `bash .ai/bin/ai-log.sh fields` | Serialized fields renamed or removed since the last commit, and what happens to their saved values |
+| `bash .ai/bin/ai-log.sh fields apply` | Move saved values to renamed fields (text files now, binary files through the Unity Editor) |
+| `bash .ai/bin/ai-log.sh fields rename <Class.old> <new>` / `fields drop <Class.field>` | Say a removed field was renamed, or that its saved values can go |
 | `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |
 | `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a `log` command to run if not |
 | `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
@@ -381,6 +409,12 @@ Shouldn't happen since v0.5.0: the git hook line does nothing if the script is m
 
 **The session summary says ".ai/generated/unity-facts.md could not be regenerated".**
 Run `bash .ai/bin/ai-log.sh unity-facts` to see the error. Usually `python3` is missing, or a scene file can't be read.
+
+**The agent waits up to 40 s before it finishes.**
+Unity is open and the hook is waiting for it to compile the agent's script changes. If Unity is busy (importing, a modal dialog), lower `UNITY_COMPILE_WAIT` in `.ai/config`. In play mode it doesn't wait.
+
+**"Saved values wait for the Unity Editor" and the commit is blocked.**
+A renamed field's values are queued for binary scenes or prefabs. Open the project in Unity (or switch to it): it applies them within seconds, logs it, and changes those files. Stage them and commit. If it keeps waiting, the Console shows why (`[AI Docs] Field migration ... is waiting: ...`), for example a scene that is open with unsaved changes.
 
 **Cursor doesn't ask the agent to keep working.**
 Cursor's `stop` follow-up has been unreliable in some versions. The rule file still tells the agent to log its work, and the git `commit-msg` check catches AI commits without an entry.

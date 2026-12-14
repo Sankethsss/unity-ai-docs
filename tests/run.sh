@@ -392,6 +392,126 @@ if ! skip; then
   has  "package guids are cached"                      "$(head -1 "$P/.ai/.state/package-guids.txt")" "com.unity.ugui@1"
 fi
 
+section "fields"
+if ! skip; then
+  P=$(new_project fields)
+  cat > "$P/Assets/Scripts/Mover.cs" <<'EOF'
+using UnityEngine;
+public enum Mode { Walk, Run = 5 }
+public class Mover : MonoBehaviour
+{
+    public float speed = 5f;                       // renamed to moveSpeed (default 8)
+    [SerializeField] private string label = "hi";  // removed, set in the prefab
+    public int unusedCount = 3, other;             // unusedCount removed: only default values saved
+    [System.NonSerialized] public int cache;       // not serialized
+    public Mode mode = Mode.Run;
+    public Vector3 offset = new Vector3(1, 2, 3);
+    public int Health { get; set; } = 3;
+    void Update() { int local = 1; }
+}
+EOF
+  printf 'fileFormatVersion: 2\nguid: 99990000999900009999000099990000\n' > "$P/Assets/Scripts/Mover.cs.meta"
+  mover() {  # $1 id, $2 speed, $3 label
+    printf -- '--- !u!1 &%s\nGameObject:\n  m_Name: Obj%s\n--- !u!114 &%s2\nMonoBehaviour:\n  m_GameObject: {fileID: %s}\n  m_Script: {fileID: 11500000, guid: 99990000999900009999000099990000, type: 3}\n  speed: %s\n  label: %s\n  unusedCount: 3\n  mode: 5\n  offset: {x: 1, y: 2, z: 3}\n' "$1" "$1" "$1" "$1" "$2" "$3"
+  }
+  { printf '%%YAML 1.1\n'; mover 10 12.5 hi; mover 20 5 hi; } > "$P/Assets/Scenes/Main.unity"
+  { printf '%%YAML 1.1\n'; mover 30 5 boss; } > "$P/Assets/Scenes/Boss.prefab"
+  printf 'fileFormatVersion: 2\nguid: abcdabcdabcdabcdabcdabcdabcdabcd\n' > "$P/Assets/Scenes/Boss.prefab.meta"
+  printf -- '--- !u!1001 &500\nPrefabInstance:\n  m_Modification:\n    m_Modifications:\n    - target: {fileID: 302, guid: abcdabcdabcdabcdabcdabcdabcdabcd, type: 3}\n      propertyPath: speed\n      value: 20\n      objectReference: {fileID: 0}\n' >> "$P/Assets/Scenes/Main.unity"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm mover )
+  # nothing changed yet
+  equals "no C# change: OK"                        "$(cli "$P" fields check | head -1)" "OK"
+  # rename speed -> moveSpeed (new default), remove label and unusedCount
+  python3 - "$P/Assets/Scripts/Mover.cs" <<'EOF'
+import sys; p = sys.argv[1]; s = open(p).read()
+s = s.replace("public float speed = 5f;", "public float moveSpeed = 8f;")
+s = s.replace('    [SerializeField] private string label = "hi";  // removed, set in the prefab\n', "")
+s = s.replace("public int unusedCount = 3, other;", "public int other;")
+open(p, "w").write(s)
+EOF
+  out="$(cli "$P" fields check)"
+  equals "rename + removal need action"            "$(printf '%s\n' "$out" | head -1)" "ACTION"
+  has  "rename found by type, values counted"      "$out" "\`Mover.speed\` was renamed to \`moveSpeed\`: 2 saved value(s) still use the old name"
+  has  "says not to add FormerlySerializedAs"      "$out" "don't add [FormerlySerializedAs]"
+  has  "removed field set somewhere is reported"   "$out" "\`Mover.label\` was removed but is set in 1 place(s), e.g. \`Assets/Scenes/Boss.prefab\` (= \"boss\")"
+  has  "offers rename and drop commands"           "$out" "fields rename Mover.label <newName>"
+  has  "default-only field can just go"            "$out" "\`Mover.unusedCount\`: removed; it is saved in 3 components, all with the default value, so it can just go"
+  hasnt "non-serialized fields are ignored"        "$out" "cache"
+  out="$(cli "$P" verify)"
+  has  "verify reports the field problems"         "$out" "Serialized fields you renamed or removed still have values saved"
+  # pre-commit blocks the rename while values aren't moved
+  ( cd "$P" && git add Assets/Scripts/Mover.cs )
+  out="$(cd "$P" && git commit -qm rename 2>&1)"; rc=$?
+  equals "pre-commit blocks an unmigrated rename"  "$rc" "1"
+  has  "pre-commit says why"                       "$out" "renames or removes serialized fields whose values are still saved"
+  # apply: text files rewritten
+  out="$(cli "$P" fields apply)"
+  has  "apply lists the rewritten files"           "$out" "Assets/Scenes/Main.unity"
+  has  "customized value carried to the new name"  "$(cat "$P/Assets/Scenes/Main.unity")" "  moveSpeed: 12.5"
+  hasnt "value equal to the old default left out"  "$(cat "$P/Assets/Scenes/Main.unity")" "  speed: 5"
+  has  "prefab override path renamed"              "$(cat "$P/Assets/Scenes/Main.unity")" "propertyPath: moveSpeed"
+  equals "prefab value at the old default left out" "$(grep -c 'speed' "$P/Assets/Scenes/Boss.prefab")" "0"
+  has  "re-save queued so files show the new default" "$(cat "$P"/.ai/.state/migrations/*.json)" "\"reserialize\""
+  equals "label still needs a decision"            "$(cli "$P" fields check | head -1)" "ACTION"
+  cli "$P" fields drop Mover.label >/dev/null
+  out="$(cli "$P" fields check)"
+  equals "after drop: OK"                          "$(printf '%s\n' "$out" | head -1)" "OK"
+  has  "drop is remembered"                        "$out" "dropped as you asked"
+  ( cd "$P" && git add Assets/Scripts/Mover.cs )
+  out="$(cd "$P" && git commit -qm "rename speed" 2>&1)"; rc=$?
+  equals "pre-commit blocks code without moved values" "$rc" "1"
+  has  "...and names the files to stage"           "$out" "not staged. Stage: \`Assets/Scenes/Main.unity\`"
+  ( cd "$P" && git add -A )
+  out="$(cd "$P" && git commit -qm "rename speed" 2>&1)"; rc=$?
+  equals "pre-commit passes once values moved"     "$rc" "0"
+  # FormerlySerializedAs keeps it quiet; an explicit rename works for ambiguous cases
+  P2=$(new_project fields2)
+  printf 'using UnityEngine;\npublic class Cfg : MonoBehaviour { public int a = 1; public int b = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  printf 'fileFormatVersion: 2\nguid: 77770000777700007777000077770000\n' > "$P2/Assets/Scripts/Cfg.cs.meta"
+  printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 77770000777700007777000077770000, type: 3}\n  a: 4\n  b: 9\n' > "$P2/Assets/Scenes/Cfg.unity"
+  install_kit "$P2"; ( cd "$P2" && git add -A && git commit -qm cfg )
+  printf 'using UnityEngine;\npublic class Cfg : MonoBehaviour { public int x = 1; public int y = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  out="$(cli "$P2" fields check)"
+  has  "two same-type renames are ambiguous"       "$out" "It may be renamed to one of: \`x\`, \`y\`"
+  cli "$P2" fields rename Cfg.a x >/dev/null; cli "$P2" fields rename Cfg.b y >/dev/null
+  has  "explicit renames move the values"          "$(cat "$P2/Assets/Scenes/Cfg.unity")" "  x: 4"
+  has  "...both of them"                           "$(cat "$P2/Assets/Scenes/Cfg.unity")" "  y: 9"
+  printf 'using UnityEngine;\nusing UnityEngine.Serialization;\npublic class Cfg : MonoBehaviour { [FormerlySerializedAs("a")] public int x = 1; [FormerlySerializedAs("b")] public int y = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
+  ( cd "$P2" && git checkout -q -- Assets/Scenes/Cfg.unity && rm -f .ai/.state/fields.json )
+  equals "FormerlySerializedAs counts as kept"     "$(cli "$P2" fields check | head -1)" "OK"
+fi
+
+section "bridge"
+if ! skip; then
+  P=$(new_project bridge); install_kit "$P"
+  has  "installer adds the Unity bridge package"   "$(cat "$P.install.log")" "Packages/com.ai-docs.bridge"
+  equals "package ships its .meta files"           "$(find "$P/Packages/com.ai-docs.bridge" -name '*.meta' | wc -l | tr -d ' ')" "7"
+  has  "unity console file is git-ignored"         "$(cat "$P/.gitignore")" ".ai/generated/unity-console.md"
+  ( cd "$P" && git add -A && git commit -qm kit )
+  # Unity open (fresh heartbeat), it compiled after the change and reports an error
+  printf 'using UnityEngine;\npublic class Enemy : MonoBehaviour { int x = ; }\n' > "$P/Assets/Scripts/Player/Enemy.cs"
+  mkdir -p "$P/.ai/.state" "$P/.ai/generated"
+  now=$(( $(date +%s) + 2 ))
+  printf '{"time": %s, "pid": 1, "unity": "6000.0.0f1", "compiling": false, "errors": 1, "compiledAt": %s, "pendingMigrations": 0}\n' "$now" "$now" > "$P/.ai/.state/unity-bridge.json"
+  printf '# Unity console (generated)\n\n## Compile errors\n\n- `Assets/Scripts/Player/Enemy.cs:2`: CS1525: Invalid expression term ;\n\n## Compile warnings\n\n- none\n' > "$P/.ai/generated/unity-console.md"
+  out="$(cli "$P" verify)"
+  has  "verify blocks on Unity compile errors"     "$out" "Unity reports compile errors"
+  has  "...with the error line"                    "$out" "Enemy.cs:2\`: CS1525"
+  has  "brief says Unity is open"                  "$(cli "$P" brief)" "Unity Editor is open"
+  has  "brief lists the compile errors"            "$(cli "$P" brief)" "Unity reports 1 compile error(s)"
+  # Unity closed (old heartbeat): no compile check, no wait
+  printf '{"time": 100, "compiledAt": 100, "compiling": false}\n' > "$P/.ai/.state/unity-bridge.json"
+  hasnt "closed Unity: compile errors not checked" "$(cli "$P" verify)" "Unity reports compile errors"
+  has  "brief says Unity is not open"              "$(cli "$P" brief)" "Unity Editor is not open"
+  # opting out
+  P2=$(new_project bridge2); "$ROOT/install.sh" "$P2" --no-unity-bridge > "$P2.install.log" 2>&1
+  equals "--no-unity-bridge leaves it out"         "$([ -d "$P2/Packages/com.ai-docs.bridge" ] && echo yes || echo no)" "no"
+  install_kit "$P2"
+  equals "...and stays out on re-install"          "$([ -d "$P2/Packages/com.ai-docs.bridge" ] && echo yes || echo no)" "no"
+  "$ROOT/uninstall.sh" "$P" > /dev/null 2>&1
+  equals "uninstall removes the bridge"            "$([ -d "$P/Packages/com.ai-docs.bridge" ] && echo yes || echo no)" "no"
+fi
+
 # ---------------------------------------------------------------- changelog + map tools
 
 section "maptools"

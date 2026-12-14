@@ -11,7 +11,7 @@
         "hooks": [ { "type": "command", "timeout": 10, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" track || true" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "timeout": 30, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" check || true" } ] }
+      { "hooks": [ { "type": "command", "timeout": 120, "command": "bash \"$CLAUDE_PROJECT_DIR/.ai/bin/ai-log.sh\" check || true" } ] }
     ]
   }
 }

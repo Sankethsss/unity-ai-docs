@@ -11,6 +11,13 @@ REQUIRE_LOG_FOR=ai
 # * also matches across folders, e.g. Assets/*/Editor/*Versions.json
 IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
 
+# Unity Editor bridge (Packages/com.ai-docs.bridge): reports compile errors to agents, refreshes scripts in the
+# background and applies field migrations. yes = install.sh adds/updates it, no = leave it out (and keep it out).
+UNITY_BRIDGE=yes
+
+# How long (seconds) the Stop hook and verify wait for an open Unity Editor to compile changed scripts.
+UNITY_COMPILE_WAIT=40
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
 # Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
 AGENTS=claude
