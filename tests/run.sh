@@ -509,6 +509,218 @@ if ! skip; then
   hasnt "older stale names don't block a new change" "$(cli "$P" verify)" "Ghost"
 fi
 
+section "scenetools"
+if ! skip; then
+  P=$(new_project scenetools)
+  mkdir -p "$P/Assets/Prefabs" "$P/Assets/UI" "$P/Assets/Anim" "$P/Packages/com.fake.ui"
+  printf 'using UnityEngine;\npublic class Menu : MonoBehaviour { public string title; public GameObject panel; public void Open(string s) {} }\n' > "$P/Assets/Scripts/Menu.cs"
+  printf 'fileFormatVersion: 2\nguid: 66666666666666666666666666666666\n' > "$P/Assets/Scripts/Menu.cs.meta"
+  printf 'public class MainMenu : Menu { }\n' > "$P/Assets/Scripts/MainMenu.cs"
+  printf 'fileFormatVersion: 2\nguid: 77777777777777777777777777777777\n' > "$P/Assets/Scripts/MainMenu.cs.meta"
+  printf 'using UnityEngine;\npublic class Caller : MonoBehaviour { void Start() { GetComponent<MainMenu>().Open("x"); } }\n' > "$P/Assets/Scripts/Caller.cs"
+  printf 'namespace UI { public class Button {} }\n' > "$P/Packages/com.fake.ui/Button.cs"
+  printf 'fileFormatVersion: 2\nguid: 4e29b1a8efbd4b44bb3f3716e73f07ff\n' > "$P/Packages/com.fake.ui/Button.cs.meta"
+  printf 'png' > "$P/Assets/UI/btn.png"; printf 'fileFormatVersion: 2\nguid: 99999999999999999999999999999999\n' > "$P/Assets/UI/btn.png.meta"
+  cat > "$P/Assets/Prefabs/Popup.prefab" <<'EOF'
+%YAML 1.1
+--- !u!1 &100
+GameObject:
+  m_Name: Popup
+  m_Component:
+  - component: {fileID: 101}
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_GameObject: {fileID: 100}
+  m_Children:
+  - {fileID: 111}
+  m_Father: {fileID: 0}
+--- !u!1 &110
+GameObject:
+  m_Name: Label
+  m_Component:
+  - component: {fileID: 111}
+  - component: {fileID: 112}
+  m_IsActive: 1
+--- !u!4 &111
+Transform:
+  m_GameObject: {fileID: 110}
+  m_Children: []
+  m_Father: {fileID: 101}
+--- !u!102 &112
+TextMesh:
+  m_GameObject: {fileID: 110}
+  m_Text: Default
+EOF
+  printf 'fileFormatVersion: 2\nguid: 88888888888888888888888888888888\n' > "$P/Assets/Prefabs/Popup.prefab.meta"
+  cat > "$P/Assets/Scenes/Level1.unity" <<'EOF'
+%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Name: Canvas
+  m_Component:
+  - component: {fileID: 11}
+  m_IsActive: 1
+--- !u!224 &11
+RectTransform:
+  m_GameObject: {fileID: 10}
+  m_Children:
+  - {fileID: 21}
+  - {fileID: 31}
+  - {fileID: 41}
+  m_Father: {fileID: 0}
+--- !u!1 &20
+GameObject:
+  m_Name: Start
+  m_Component:
+  - component: {fileID: 21}
+  - component: {fileID: 22}
+  - component: {fileID: 23}
+  m_IsActive: 1
+--- !u!224 &21
+RectTransform:
+  m_GameObject: {fileID: 20}
+  m_Children: []
+  m_Father: {fileID: 11}
+--- !u!114 &22
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 4e29b1a8efbd4b44bb3f3716e73f07ff, type: 3}
+  m_OnClick:
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 23}
+        m_MethodName: Open
+        m_Mode: 5
+        m_Arguments:
+          m_StringArgument: go
+--- !u!114 &23
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 77777777777777777777777777777777, type: 3}
+  title: Hi
+  panel: {fileID: 30}
+--- !u!1 &30
+GameObject:
+  m_Name: Panel
+  m_Component:
+  - component: {fileID: 31}
+  - component: {fileID: 32}
+  m_IsActive: 0
+--- !u!4 &31
+Transform:
+  m_GameObject: {fileID: 30}
+  m_Children: []
+  m_Father: {fileID: 11}
+--- !u!212 &32
+SpriteRenderer:
+  m_GameObject: {fileID: 30}
+  m_Sprite: {fileID: 21300000, guid: 99999999999999999999999999999999, type: 3}
+--- !u!1001 &40
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 11}
+    m_Modifications:
+    - target: {fileID: 100, guid: 88888888888888888888888888888888, type: 3}
+      propertyPath: m_Name
+      value: My Popup
+      objectReference: {fileID: 0}
+    - target: {fileID: 112, guid: 88888888888888888888888888888888, type: 3}
+      propertyPath: m_Text
+      value: Hello
+      objectReference: {fileID: 0}
+    - target: {fileID: 101, guid: 88888888888888888888888888888888, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 3
+      objectReference: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: 88888888888888888888888888888888, type: 3}
+--- !u!4 &41 stripped
+Transform:
+  m_CorrespondingSourceObject: {fileID: 101, guid: 88888888888888888888888888888888, type: 3}
+  m_PrefabInstance: {fileID: 40}
+EOF
+  cat > "$P/Assets/Anim/Open.anim" <<'EOF'
+%YAML 1.1
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: Open
+  m_Events:
+  - time: 0.5
+    functionName: Open
+    data: 
+EOF
+  printf 'fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' > "$P/Assets/Anim/Open.anim.meta"
+  install_kit "$P"
+  out="$(cli "$P" scene Level1)"
+  has  "scene: header with object counts"            "$out" "\`Assets/Scenes/Level1.unity\` (text): 3 GameObjects, 1 prefab instance"
+  has  "scene: nested objects and components"        "$out" "  - Start: Button, MainMenu"
+  has  "scene: button onClick call with argument"    "$out" "· Button.onClick → MainMenu.Open(\"go\")"
+  has  "scene: script field values, refs as paths"   "$out" "· MainMenu: title = \"Hi\", panel = \`Canvas/Panel\`"
+  has  "scene: inactive objects"                     "$out" "  - Panel (inactive): SpriteRenderer"
+  has  "scene: asset references as paths"            "$out" "· SpriteRenderer: sprite = \`Assets/UI/btn.png\`"
+  has  "scene: prefab instance with its name"        "$out" "  - My Popup  [prefab instance of \`Assets/Prefabs/Popup.prefab\`]"
+  has  "scene: overrides resolved inside the prefab" "$out" "overrides: \`Label\` › TextMesh.m_Text = \"Hello\""
+  has  "scene: layout overrides only counted"        "$out" "1 position/size override not shown"
+  out="$(cli "$P" scene Level1 --find open)"
+  has  "scene --find keeps matches and parents"      "$out" "  - Start: Button, MainMenu"
+  hasnt "scene --find drops the rest"                "$out" "My Popup"
+  out="$(cli "$P" scene Level1 --path Panel)"
+  has  "scene --path shows one subtree"              "$out" "(under \`Canvas\`)"
+  hasnt "...and nothing else"                        "$out" "Start"
+  has  "scene: a prefab file"                        "$(cli "$P" scene Popup)" "  - Label: TextMesh"
+  has  "scene: unknown name"                         "$(cli "$P" scene Nope)" "No scene or prefab named \`Nope\`"
+  out="$(cli "$P" refs Menu)"
+  has  "refs: subclasses are included"               "$out" "subclasses (included below): \`MainMenu\`"
+  has  "refs: attached through a subclass"           "$out" "\`Assets/Scenes/Level1.unity\`: \`Canvas/Start\` (as \`MainMenu\`)"
+  has  "refs: button calls into the class"           "$out" "\`Canvas/Start\` › Button.onClick → MainMenu.Open(\"go\")"
+  has  "refs: code using a subclass"                 "$out" "\`Assets/Scripts/Caller.cs:2\`"
+  hasnt "refs: not the script's own .meta"           "$out" "Import settings"
+  out="$(cli "$P" refs MainMenu.Open)"
+  has  "refs Class.Method: button call"              "$out" "Button.onClick → MainMenu.Open(\"go\")"
+  has  "refs Class.Method: animation event"          "$out" "\`Assets/Anim/Open.anim\`: clip \`Open\` at 0.5 s calls \`Open\`"
+  has  "refs Class.Method: code"                     "$out" "GetComponent<MainMenu>().Open(\"x\")"
+  out="$(cli "$P" refs Popup)"
+  has  "refs prefab: its instances"                  "$out" "\`Assets/Scenes/Level1.unity\`: \`Canvas/My Popup\`"
+  has  "refs asset: fields that point to it"         "$(cli "$P" refs Assets/UI/btn.png)" "\`Canvas/Panel\` › SpriteRenderer.m_Sprite"
+  has  "refs scene: not in Build Settings"           "$(cli "$P" refs Level2)" "not in Build Settings"
+  has  "refs scene: in Build Settings"               "$(cli "$P" refs Level1)" "listed in Build Settings (enabled)"
+  has  "refs: nothing uses it"                       "$(cli "$P" refs Unused)" "Nothing in the project's scenes, prefabs, assets, settings or code refers to it."
+  has  "refs: unknown name"                          "$(cli "$P" refs Nothing)" "Nothing named \`Nothing\`"
+fi
+
+section "mergelog"
+if ! skip; then
+  P=$(new_project mergelog); install_kit "$P"
+  has  "installer adds the changelog merge lines"    "$(cat "$P/.gitattributes")" ".ai/AI_CHANGELOG.md merge=ai-changelog"
+  has  "git-hooks sets up the merge driver"          "$(git -C "$P" config --get merge.ai-changelog.driver)" "merge-changelog %O %A %B"
+  add_entry "$P" "## 2026-12-01 09:00 - Old entry
+- \`Assets/Scripts/Util.cs\` - old"
+  ( cd "$P" && git add -A && git commit -qm kit && git checkout -qb feat )
+  add_entry "$P" "## 2026-12-02 10:00 - Feature entry
+- \`Assets/Scripts/Util.cs\` - from the branch"
+  ( cd "$P" && git commit -qam feat && git checkout -q main )
+  add_entry "$P" "## 2026-12-03 09:00 - Main entry
+- \`Assets/Scripts/Util.cs\` - from main"
+  python3 - "$P/.ai/AI_CHANGELOG.md" <<'EOF'
+import sys; p = sys.argv[1]; s = open(p).read()   # main archives the old entry meanwhile
+open(p, "w").write(s.replace("## 2026-12-01 09:00 - Old entry\n- `Assets/Scripts/Util.cs` - old\n", ""))
+EOF
+  ( cd "$P" && git commit -qam main )
+  out="$(cd "$P" && git merge -q feat -m merge 2>&1)"; rc=$?
+  equals "merge of two new entries doesn't conflict" "$rc" "0"
+  L="$(cat "$P/.ai/AI_CHANGELOG.md")"
+  has  "...keeps the branch's entry"                 "$L" "## 2026-12-02 10:00 - Feature entry"
+  has  "...keeps main's entry"                       "$L" "## 2026-12-03 09:00 - Main entry"
+  equals "...newest first"                           "$(grep -o '^## 2026-12-0[0-9]' "$P/.ai/AI_CHANGELOG.md" | tr '\n' ' ')" "## 2026-12-03 ## 2026-12-02 "
+  hasnt "...an entry one side archived stays gone"   "$L" "Old entry"
+  hasnt "...no conflict markers"                     "$L" "<<<<<<<"
+  ( cd "$P" && "$ROOT/uninstall.sh" . >/dev/null 2>&1 )
+  equals "uninstall removes the merge driver"        "$(git -C "$P" config --get merge.ai-changelog.driver || echo none)" "none"
+  equals "...and the .gitattributes lines"           "$(grep -c ai-changelog "$P/.gitattributes" 2>/dev/null || echo 0)" "0"
+fi
+
 section "bridge"
 if ! skip; then
   P=$(new_project bridge); install_kit "$P"

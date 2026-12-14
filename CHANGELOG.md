@@ -6,6 +6,23 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.12.0 (2026-12-14)
+
+### Added
+- **`scene`: look inside a scene or prefab** (`ai-log.sh scene <name>`, `ai-scene.py`). Prints the GameObject tree of a text or binary scene or prefab: components, inactive objects, disabled components, project script field values (references as object or asset paths), other components' asset references and text, **UnityEvent calls saved in the Inspector** (`Button.onClick → StartButton.OnClicked()`), **prefab instances with their overrides** (resolved to the object inside the prefab), and missing scripts. `--find`, `--path`, `--depth`; stops at 300 lines unless `--all`. On mlp-movie's binary `Title` scene it shows the title buttons, their `onClick` sound calls, the `StartButton` / `PlaySingAlong` fields and the five prefab instances.
+- **`refs`: what uses this** (`ai-log.sh refs <path | name | Class | Class.Member>`). For a script: where it's attached (subclasses included), ScriptableObjects of the class, UnityEvent calls into it, code. For a method: button calls, animation events, code (also by name in strings). For a prefab or asset: instances, fields in scenes, prefabs and assets, Addressables addresses, import settings, `Resources.Load` paths. For a scene: Build Settings, fields and overrides that name it, code. Agents are told to run it before renaming, moving or deleting something.
+- **Changelog merges without conflicts.** A git merge driver (`ai-merge-changelog.py`) for `.ai/AI_CHANGELOG.md` and `.ai/changelog/*.md` keeps the entries both branches added, drops entries either one archived, and sorts them newest first. The installer adds the `.gitattributes` lines; `git-hooks` sets up the driver in each clone; without it git merges as before.
+- **Features guide** (`docs/FEATURES.md`): every feature of the kit, grouped by the problem it solves.
+
+### Changed
+- `ai_unity_reader.py` reads whole objects from text scenes and prefabs (nested fields, lists, UnityEvent calls), like it already did for binary ones, and has a shared asset-guid index.
+- `AGENTS.md`: use `scene` to look inside scenes and prefabs, and `refs` before renaming, moving or deleting. `/map-project` mentions both.
+
+### Upgrade note
+- Re-run `install.sh` and commit `.gitattributes` with the rest. Teammates run `bash .ai/bin/ai-log.sh git-hooks` once in their clone to get the merge driver.
+
+---
+
 ## 0.11.2 (2026-12-14)
 
 Found by checking a real change in mlp-movie (a title-button refactor done by an agent).

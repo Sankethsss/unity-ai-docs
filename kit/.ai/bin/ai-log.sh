@@ -18,6 +18,13 @@
 #   fields [check|apply|rename <Class.old> <new>|drop <Class.field>]
 #                keep values saved in scenes/prefabs when serialized fields are renamed or removed (ai-fields.py);
 #                the Stop hook, verify and pre-commit run the check. Binary files are finished by the Unity bridge.
+#   scene <scene|prefab> [--path <GameObject path>] [--find <text>] [--depth <n>] [--all]
+#                the GameObject tree of a scene or prefab (text or binary): components, field values, button calls,
+#                prefab instances and overrides (ai-scene.py)
+#   refs <asset path | name | Class | Class.Member>
+#                everything that uses it: scenes, prefabs, assets, Build Settings, Addressables, animation events, code
+#   merge-changelog <base> <ours> <theirs>
+#                git merge driver (set up by git-hooks): merges both branches' changelog entries, newest first
 # Git hooks (any person or tool):
 #   pre-commit   block commits that delete/move files the map lists, or that break the map
 #   commit-msg   block AI-made commits (AI-Agent: trailer or agent co-author) that change project files without
@@ -64,7 +71,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -421,7 +428,18 @@ install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line,
 
 install_git_hooks() {
   is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
-  install_git_hook pre-commit; install_git_hook commit-msg
+  install_git_hook pre-commit; install_git_hook commit-msg; install_merge_driver
+}
+
+# Changelog merges: two branches that each add an entry would conflict (both insert below the marker). The
+# .gitattributes lines (added by install.sh) name this driver; git config is per clone, so git-hooks sets it.
+# If the kit is removed, the driver falls back to git's normal merge.
+install_merge_driver() {
+  local pre; pre="$(git_prefix)"
+  git -C "$ROOT" config merge.ai-changelog.name "Agentic Documentation changelog (keeps both branches' entries)"
+  git -C "$ROOT" config merge.ai-changelog.driver \
+    'f="$(git rev-parse --show-toplevel)/'"$pre"'.ai/bin/ai-log.sh"; if [ -f "$f" ]; then bash "$f" merge-changelog %O %A %B; else git merge-file %A %O %B; fi'
+  echo "git merge driver for the changelog is set up (both branches' entries are kept)."
 }
 
 pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with AI_DOCS_SKIP=1 git commit ...
@@ -996,6 +1014,18 @@ verify)
   verify || exit 1
   ;;
 
+scene|refs)
+  cmd="$MODE"; [ "$cmd" = scene ] && cmd=outline
+  shift
+  py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
+  "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" "$cmd" "$@" || exit $?
+  ;;
+
+merge-changelog)   # git merge driver: $2 base, $3 ours (result), $4 theirs
+  if py="$(python_cmd)" && "$py" "$HOOKS_DIR/ai-merge-changelog.py" "$2" "$3" "$4"; then exit 0; fi
+  git merge-file "$3" "$2" "$4"; exit $?
+  ;;
+
 commit-msg)
   commit_msg "${2:-}" || exit 1
   ;;
@@ -1051,7 +1081,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

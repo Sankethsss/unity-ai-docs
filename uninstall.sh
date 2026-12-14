@@ -10,7 +10,7 @@ DEST="${1:-}"; ALL="${2:-}"
 DEST="$(cd "$DEST" && pwd)"
 echo "Removing the Agentic Documentation kit from $DEST"
 
-for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-docs.version; do   # current location
+for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-scene.py ai-merge-changelog.py ai-docs.version; do   # current location
   [ -f "$DEST/.ai/bin/$f" ] && rm "$DEST/.ai/bin/$f" && echo "  removed  .ai/bin/$f"
 done
 rmdir "$DEST/.ai/bin" 2>/dev/null
@@ -100,6 +100,16 @@ if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       echo "  removed  git $hk check"
     fi
   done
+fi
+
+GA="$DEST/.gitattributes"
+if [ -f "$GA" ] && grep -q "merge=ai-changelog" "$GA"; then
+  grep -v -e '^# Agentic Documentation: merge changelog entries from both branches$' -e 'merge=ai-changelog$' "$GA" > "$GA.tmp"; mv "$GA.tmp" "$GA"
+  [ -s "$GA" ] || rm -f "$GA"
+  echo "  removed  changelog merge lines from .gitattributes"
+fi
+if git -C "$DEST" config --get merge.ai-changelog.driver >/dev/null 2>&1; then
+  git -C "$DEST" config --remove-section merge.ai-changelog 2>/dev/null && echo "  removed  git changelog merge driver"
 fi
 
 GI="$DEST/.gitignore"

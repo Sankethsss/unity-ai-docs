@@ -358,6 +358,8 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh fields` | Serialized fields renamed or removed since the last commit, and what happens to their saved values |
 | `bash .ai/bin/ai-log.sh fields apply` | Move saved values to renamed fields (text files now, binary files through the Unity Editor) |
 | `bash .ai/bin/ai-log.sh fields rename <Class.old> <new>` / `fields drop <Class.field>` | Say a removed field was renamed, or that its saved values can go |
+| `bash .ai/bin/ai-log.sh scene <scene or prefab> [--find <text>] [--path <GameObject path>] [--depth <n>]` | The GameObject tree of a scene or prefab (text or binary): components, script field values, button `onClick` calls, asset references, prefab instances and their overrides |
+| `bash .ai/bin/ai-log.sh refs <path, name, Class or Class.Method>` | Everything that uses it: where it's attached, fields and button calls in scenes and prefabs, prefab instances, Build Settings, Addressables, animation events, other assets and code |
 | `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |
 | `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a `log` command to run if not |
 | `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
@@ -366,7 +368,7 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh unity-facts` | Regenerate `.ai/generated/unity-facts.md` now |
 | `bash .ai/bin/ai-log.sh split-map` | Move each feature into `.ai/features/<name>.md`; the map becomes an index |
 | `bash .ai/bin/ai-log.sh archive` | Move changelog entries beyond the newest 20 into monthly files |
-| `bash .ai/bin/ai-log.sh git-hooks` | Install the git checks in this clone |
+| `bash .ai/bin/ai-log.sh git-hooks` | Install the git checks and the changelog merge driver in this clone |
 
 ---
 

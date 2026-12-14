@@ -2,7 +2,7 @@
 
 Kit version: see `VERSION`. This is a prototype, so versions stay below 1.0.0.
 
-**What's new:** see the [changelog](CHANGELOG.md). **New here? Start with the [setup guide](docs/SETUP_GUIDE.md)**: requirements, step-by-step install, what lands in your project, how it works day to day, configuration and troubleshooting. This README is the reference.
+**What's new:** see the [changelog](CHANGELOG.md). **Every feature explained:** [features guide](docs/FEATURES.md). **New here? Start with the [setup guide](docs/SETUP_GUIDE.md)**: requirements, step-by-step install, what lands in your project, how it works day to day, configuration and troubleshooting. This README is the reference.
 
 A drop-in kit that makes AI agents keep a record of everything they change in a Unity project,
 and a map of where each feature lives, so later agents (and people) can find the right files fast.
@@ -18,7 +18,8 @@ and a map of where each feature lives, so later agents (and people) can find the
 | `.ai/generated/unity-console.md`, `unity-editor-facts.md` | **Written by the Unity Editor** through the bridge package (below): compile errors/warnings and Editor errors (git-ignored), and build target, defines, Build Settings, tags, layers, sorting layers, Addressables. |
 | `Packages/com.ai-docs.bridge/` | **Unity Editor bridge**, an embedded Editor-only package (nothing goes into builds). See "Unity Editor bridge" below. Leave it out with `install.sh --no-unity-bridge` (remembered as `UNITY_BRIDGE=no`). |
 | `.ai/templates/` | Entry formats for the changelog (full and short) and the map. |
-| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-fields.py`, `ai_unity_reader.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.) |
+| `.gitattributes` lines | Changelog merges keep both branches' entries (see "Changelog merges" below). |
+| `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-fields.py`, `ai-scene.py`, `ai-merge-changelog.py`, `ai_unity_reader.py` | The shared scripts: every agent's hooks, the git checks and the manual commands use them. (Before v0.7.0 they lived in `.claude/hooks/`; the installer moves them.) |
 | `.ai/config` | Kit settings: which agents are set up, which commits must carry a changelog entry (`REQUIRE_LOG_FOR=ai\|all\|off`), and files that never need a log because Unity or an SDK rewrites them (`IGNORE_CHANGES`). |
 | Per-agent files | Only for the agents you choose, see below, including the `/map-project` and `/docs-check` commands. |
 
@@ -132,6 +133,12 @@ bash .ai/bin/ai-log.sh fields drop Mover.label           # a removed field's sav
 bash .ai/bin/ai-log.sh fields rename Mover.speed moveSpeed   # a rename that wasn't detected
 ```
 ```bash
+bash .ai/bin/ai-log.sh scene Title --find start   # a scene or prefab's GameObjects, components, field values, button calls
+```
+```bash
+bash .ai/bin/ai-log.sh refs StartButton           # everything that uses a script, asset, prefab, scene or Class.Method
+```
+```bash
 bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
 ```
 ```bash
@@ -156,6 +163,29 @@ Split the map when it gets long. Agents then read only the feature file they nee
 - lists lines that may refer to other sections ("see the X gotchas", "above", "below"). After the split those sections are in other files, so change each line to name the file, e.g. "see the gotchas in `.ai/features/<name>.md`". It flags lines and does not rewrite them, because which section a reference means can't be worked out reliably.
 
 The map template and `AGENTS.md` tell agents to name the file when referring to another feature, so new text doesn't need fixing later.
+
+### Look inside scenes and prefabs: `scene`
+`ai-scene.py` reads a scene or prefab (text, or binary from Unity 5.x to 6) and prints its GameObject tree, so agents can see binary scenes they can't open:
+- each object's components (Transform, RectTransform and CanvasRenderer left out), inactive objects and disabled components;
+- project scripts' field values, with references written as object paths (`Canvas/Panel`) or asset paths;
+- other components' asset references (sprites, clips, controllers) and text;
+- **UnityEvent calls** saved in the Inspector, e.g. `Button.onClick → StartButton.OnClicked()` and where the target is;
+- **prefab instances** with their prefab, name and overrides (resolved to the object and component inside the prefab; position/size overrides are only counted);
+- missing scripts.
+
+`--find <text>` keeps the matching objects and their parents, `--path <GameObject path>` shows one subtree, `--depth <n>` limits the levels. Output stops at 300 lines unless `--all`.
+
+### What uses this: `refs`
+`refs <asset path | name | Class | Class.Member>` lists everything that refers to it, so an agent can check before renaming, moving or deleting:
+- **scripts:** every scene and prefab object it's attached to (through subclasses too, which are listed), ScriptableObject assets of the class, UnityEvent calls into it, and code that names it;
+- **`Class.Method`:** UnityEvent calls (buttons), animation events (in `.anim` files and model import settings), and code, including the method name in strings or `nameof`;
+- **prefabs and assets:** prefab instances, fields in scenes, prefabs and other assets (materials, ScriptableObjects, animator controllers), Addressables entries with their address, import settings, `Resources.Load` paths and code strings;
+- **scenes:** Build Settings (and whether enabled), fields and prefab overrides that hold the scene's name, and code.
+
+Files are found by a byte search for the guid (text or binary) first and only those are parsed, so it takes a few seconds on a large project. Repeated lines (the same field on many objects of one file) are folded into one.
+
+### Changelog merges
+Two branches that each add a changelog entry would conflict, since both insert below the marker. The installer adds `.gitattributes` lines that send `.ai/AI_CHANGELOG.md` and `.ai/changelog/*.md` to a merge driver (`ai-merge-changelog.py`, set up per clone by `git-hooks`). It keeps the entries both branches added, drops entries either one removed (archiving), and sorts them newest first. Rebases and cherry-picks use it too. A clone without the driver set up, or a project without the kit, falls back to git's normal merge.
 
 ### Git checks (everyone, every tool)
 - **git commit-msg** (AI-made commits): see "How enforcement works for every tool" above.
@@ -212,7 +242,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-294 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+333 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.

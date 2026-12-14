@@ -19,6 +19,8 @@ At the start of each session you are shown the mapped features, the latest chang
 ## Before you change anything
 1. Read the part of the map for the feature(s) your task touches. Start from the files it lists instead of searching the whole project.
 2. Check the recent changelog entries for work on the same area.
+3. To see inside a scene or prefab (binary ones too): `bash .ai/bin/ai-log.sh scene <name> [--find <text>] [--path <GameObject path>]`. It lists the GameObjects, their components, script field values, button `onClick` calls and prefab overrides.
+4. Before you rename, move or delete a script, method, prefab, scene or other asset, run `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>`. It lists everything that uses it: where it's attached, fields and button calls in scenes and prefabs, Build Settings, Addressables, animation events and code.
 
 ## After you change anything under `Assets/`, `Packages/` or `ProjectSettings/`
 1. **Log it with one command** (it adds the entry below the `NEW ENTRIES BELOW` marker with the current time; don't read or edit the changelog yourself):

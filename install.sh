@@ -118,8 +118,10 @@ add_config_default UNITY_COMPILE_WAIT
 set_config AGENTS "$AGENTS"
 mkdir -p "$DEST/.ai/templates" "$DEST/.ai/bin"
 cp "$KIT/.ai/templates/"*.md "$DEST/.ai/templates/";            echo "  updated  .ai/templates/"
-cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$KIT/.ai/bin/ai_unity_reader.py" "$KIT/.ai/bin/ai-fields.py" "$DEST/.ai/bin/"
-chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py"; echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai_unity_reader.py)"
+cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$KIT/.ai/bin/ai_unity_reader.py" "$KIT/.ai/bin/ai-fields.py" \
+   "$KIT/.ai/bin/ai-scene.py" "$KIT/.ai/bin/ai-merge-changelog.py" "$DEST/.ai/bin/"
+chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py" "$DEST/.ai/bin/ai-scene.py" "$DEST/.ai/bin/ai-merge-changelog.py"
+echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai-scene.py, ai-merge-changelog.py, ai_unity_reader.py)"
 # Before 0.7.0 the scripts lived in .claude/hooks/: remove the old copies (hook settings are swapped below)
 if [ -f "$DEST/.claude/hooks/ai-log.sh" ]; then
   rm -f "$DEST/.claude/hooks/ai-log.sh" "$DEST/.claude/hooks/ai-unity-facts.py" "$DEST/.claude/hooks/ai-docs.version"
@@ -205,6 +207,17 @@ GI="$DEST/.gitignore"
 if ! grep -qs "^\.ai/\.state/" "$GI"; then printf '\n# Agentic Documentation hook state\n.ai/.state/\n' >> "$GI"; echo "  updated  .gitignore"; fi
 if ! grep -qs "^\.ai/generated/unity-console\.md" "$GI"; then printf '.ai/generated/unity-console.md\n' >> "$GI"; fi
 
+# .gitattributes: changelog merges keep both branches' entries (the driver itself is set per clone by git-hooks)
+GA="$DEST/.gitattributes"
+if ! grep -qs "merge=ai-changelog" "$GA"; then
+  [ -s "$GA" ] && [ -n "$(tail -c1 "$GA")" ] && echo >> "$GA"
+  printf '# Agentic Documentation: merge changelog entries from both branches
+.ai/AI_CHANGELOG.md merge=ai-changelog
+.ai/changelog/*.md merge=ai-changelog
+' >> "$GA"
+  echo "  updated  .gitattributes (changelog merge driver)"
+fi
+
 # Unity Editor bridge: an embedded, Editor-only package (compile errors for agents, background refresh, field migrations)
 [ -n "$NO_BRIDGE" ] && set_config UNITY_BRIDGE no
 if [ "$(grep -E '^UNITY_BRIDGE=' "$DEST/.ai/config" 2>/dev/null | tail -n1 | cut -d= -f2)" = no ]; then
@@ -215,7 +228,7 @@ else
   echo "  updated  Packages/com.ai-docs.bridge (Unity Editor bridge; Unity picks it up on its next refresh)"
 fi
 
-# git pre-commit + commit-msg checks for this clone (other clones: bash .ai/bin/ai-log.sh git-hooks)
+# git pre-commit + commit-msg checks and the changelog merge driver for this clone (other clones: bash .ai/bin/ai-log.sh git-hooks)
 CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" git-hooks | sed 's/^/  /' || echo "  !! git hooks not installed"
 
 # Generate the Unity facts once now (refreshed at session start, or by "brief", when assets change)

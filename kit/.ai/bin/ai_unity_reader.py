@@ -337,3 +337,169 @@ def component_fields(data, known=None):
             elif cid == 1001: problems.append((where, "override", "", "", g, ()))
             else: problems.append((where, "ref", comp, f, g, ()))
     return comps, overrides, sorted(set(problems), key=lambda x: (x[1] != "script", x[0], x[2], x[3], x[4]))
+
+
+# ---------------------------------------------------------------- whole objects from text (YAML) files
+# yaml_objects() above keeps only top-level simple fields; yaml_full() keeps everything (nested maps, lists, UnityEvent
+# calls), in the same shape as objects() for binary files. Unity writes a small, regular YAML subset.
+def _flow(s, i=0):
+    """Parse a flow value ({a: 1, b: {c: 2}}, [x, y] or a scalar) starting at s[i] -> (value, next index)."""
+    while i < len(s) and s[i] == " ": i += 1
+    if i < len(s) and s[i] == "{":
+        d, i = {}, i + 1
+        while True:
+            while i < len(s) and s[i] in " ,": i += 1
+            if i >= len(s) or s[i] == "}": return _pptr(d), i + 1
+            j = s.index(":", i); k = s[i:j].strip()
+            if k == "guid":   # keep it text: an all-digit guid must not become a number
+                e = j + 1
+                while e < len(s) and s[e] not in ",}": e += 1
+                d[k], i = s[j + 1:e].strip(), e
+            else:
+                v, i = _flow(s, j + 1); d[k] = v
+    if i < len(s) and s[i] == "[":
+        out, i = [], i + 1
+        while True:
+            while i < len(s) and s[i] in " ,": i += 1
+            if i >= len(s) or s[i] == "]": return out, i + 1
+            v, i = _flow(s, i); out.append(v)
+    if i < len(s) and s[i] in "'\"":
+        q, j = s[i], i + 1
+        while j < len(s):
+            if s[j] == q and not (q == "'" and s[j + 1:j + 2] == "'"): break
+            j += 2 if (q == "'" and s[j] == "'") else 1
+        return s[i + 1:j].replace("''", "'") if q == "'" else s[i + 1:j], j + 1
+    j = i
+    while j < len(s) and s[j] not in ",}]": j += 1
+    return _yaml_scalar(s[i:j]), j
+
+
+def _pptr(d):
+    if "fileID" in d:
+        return {"m_FileID": 0, "m_PathID": int(d["fileID"]) if str(d["fileID"]).lstrip("-").isdigit() else 0,
+                "guid": d.get("guid")}
+    return d
+
+
+def _value(text):
+    text = text.strip()
+    if text[:1] in "{[": return _flow(text)[0]
+    if text[:1] in "'\"": return _flow(text)[0]
+    return _yaml_scalar(text)
+
+
+def _block(lines, i, ind):
+    """Parse the block (map or list) whose lines start at lines[i] with indentation ind -> (value, next i)."""
+    if i < len(lines) and lines[i][1].startswith("- "):
+        out = []
+        while i < len(lines) and lines[i][0] == ind and lines[i][1].startswith("- "):
+            rest = lines[i][1][2:]
+            if re.match(r"^[\w\[\]. ]+:( |$)", rest) and not rest.startswith("{"):
+                lines[i] = (ind + 2, rest)            # "- key: v" starts a map one level in
+                v, i = _block(lines, i, ind + 2)
+            else:
+                v, i = _value(rest), i + 1
+                while i < len(lines) and lines[i][0] > ind: i += 1
+            out.append(v)
+        return out, i
+    d = {}
+    while i < len(lines) and lines[i][0] == ind and not lines[i][1].startswith("- "):
+        m = re.match(r"^([^:]+?):(?: (.*))?$", lines[i][1])
+        if not m: i += 1; continue
+        k, rest = m.group(1).strip(), m.group(2)
+        i += 1
+        if rest is None or rest == "":
+            if i < len(lines) and (lines[i][0] > ind or (lines[i][0] == ind and lines[i][1].startswith("- "))):
+                d[k], i = _block(lines, i, lines[i][0])
+            else:
+                d[k] = ""
+        else:
+            parts = [rest]
+            while i < len(lines) and lines[i][0] > ind:   # a plain or quoted scalar wrapped onto more lines
+                parts.append(lines[i][1]); i += 1
+            d[k] = _value(" ".join(parts))
+    return d, i
+
+
+_DOC_ALL = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n(.*?)(?=^--- !u!|\Z)", re.S | re.M)
+
+
+def yaml_full(text):
+    """-> ([], [(pathID, classID, type name, dict)]): every object of a text scene, prefab or asset, whole. PPtrs are
+    {"m_FileID": 0, "m_PathID": id, "guid": g or None}. Stripped objects (stand-ins for objects of a prefab instance)
+    are included, with "__stripped": True."""
+    out = []
+    for cid, pid, stripped, body in _DOC_ALL.findall(text):
+        rows = body.split("\n")
+        typ = rows[0].strip().rstrip(":")
+        lines = [(len(l) - len(l.lstrip(" ")), l.strip()) for l in rows[1:] if l.strip()]
+        try:
+            d = _block(lines, 0, lines[0][0])[0] if lines else {}
+        except Exception:
+            d = {}
+        if not isinstance(d, dict): d = {}
+        if stripped: d["__stripped"] = True
+        out.append((int(pid), int(cid), typ, d))
+    return [], out
+
+
+def read_objects(data):
+    """objects() for binary files, yaml_full() for text ones; None if unreadable."""
+    if data[:5] == b"%YAML" or data[:1] == b"%":
+        return yaml_full(data.decode("utf-8", "replace"))
+    try:
+        return objects(data)
+    except Exception:
+        return None
+
+
+def guid_of(pp, ext):
+    """The asset guid a PPtr points to, or None for a reference inside the same file (or no reference)."""
+    if not isinstance(pp, dict): return None
+    if pp.get("guid"): return pp["guid"]
+    fid = pp.get("m_FileID", 0)
+    return ext[fid - 1] if isinstance(fid, int) and 0 < fid <= len(ext) else None
+
+
+def is_pptr(v):
+    return isinstance(v, dict) and "m_PathID" in v and "m_FileID" in v and len(v) <= 3
+
+
+# ---------------------------------------------------------------- every asset's guid
+def asset_index(root):
+    """{guid: project-relative path} of every asset in Assets/, embedded packages and Library/PackageCache (cached in
+    .ai/.state/package-guids.txt, the same cache the facts generator uses)."""
+    rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
+    out = {}
+    def scan(top):
+        for d, dirs, files in os.walk(top):
+            for f in files:
+                if not f.endswith(".meta"): continue
+                try:
+                    m = re.search(r"guid: ([0-9a-f]{32})", open(os.path.join(d, f), errors="ignore").read(512))
+                except OSError:
+                    continue
+                if m: out[m.group(1)] = rel(os.path.join(d, f[:-5]))
+    cache_dir = os.path.join(root, "Library", "PackageCache")
+    if os.path.isdir(cache_dir):
+        sig = "|".join(sorted(os.listdir(cache_dir)))
+        cache_file = os.path.join(root, ".ai", ".state", "package-guids.txt")
+        try:
+            lines = open(cache_file, errors="ignore").read().split("\n")
+            if lines[0] == sig:
+                out.update(dict(l.split(" ", 1) for l in lines[1:] if " " in l))
+        except OSError:
+            pass
+        if not out:
+            scan(cache_dir)
+            if os.path.isdir(os.path.join(root, ".ai")):
+                try:
+                    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+                    open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in out.items()))
+                except OSError:
+                    pass
+    pk = os.path.join(root, "Packages")
+    for d in (os.listdir(pk) if os.path.isdir(pk) else []):
+        if os.path.isdir(os.path.join(pk, d)): scan(os.path.join(pk, d))
+    scan(os.path.join(root, "Assets"))
+    return out
