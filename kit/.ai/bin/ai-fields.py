@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import objects, guid_hex, BUILTIN_GUID  # noqa: E402
+from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -42,12 +42,21 @@ def git(*args, binary=False):
     return r.stdout if binary else r.stdout.decode("utf-8", "replace")
 
 
+_git = None
+
+
+def git_file(spec):   # all files from git through one process
+    global _git
+    if _git is None or _git.root != ROOT: _git = GitFiles(ROOT)
+    return _git.get(spec)
+
+
 def base_file(path):   # the file at HEAD, or None
-    return git("show", f"HEAD:{path}", binary=True)
+    return git_file(f"HEAD:{path}")
 
 
 def target_file(path):   # the file being checked: working copy, or the index with --staged
-    if STAGED: return git("show", f":{path}", binary=True)
+    if STAGED: return git_file(f":{path}")
     try: return open(os.path.join(ROOT, path), "rb").read()
     except OSError: return None
 
@@ -507,7 +516,7 @@ def analyse():
             if p not in cache: cache[p] = base_data(p)
             data = cache[p]
             if not data or not (contains_guid(data, guids) or name.encode() in data): continue
-            try: sv = Saved(data, guids)
+            try: sv = saved(p, data, guids)
             except Exception: r["unread"].append(p); continue
             for pid in sv.comps:
                 found, v = sv.value(pid, name)
@@ -526,8 +535,17 @@ def target_is(prefab_guid, tid, guids, cache, base_data):
     p = PREFAB_PATHS().get(prefab_guid)
     if not p: return False
     if p not in cache: cache[p] = base_data(p)
-    try: return tid in Saved(cache[p], guids).comps
+    try: return tid in saved(p, cache[p], guids).comps
     except Exception: return False
+
+
+_saved = {}
+
+
+def saved(p, data, guids):   # Saved(), once per file and class (each removed field of a class reads the same files)
+    key = (p, frozenset(guids))
+    if key not in _saved: _saved[key] = Saved(data, guids)
+    return _saved[key]
 
 
 _prefab_paths = None

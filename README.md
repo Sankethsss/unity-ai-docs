@@ -106,7 +106,7 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 | The change renamed or removed code the map names (e.g. a method in a flow) | Which names, in which map file. Only names the changed scripts had before count, so older stale names don't block an unrelated task (`lint` lists those). |
 | A file Unity generates was edited (`*.csproj`, `*.sln`, `Library/`, ...) | To revert it and change the real source. |
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
-| Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook first waits (up to `UNITY_COMPILE_WAIT`, 40 s) for Unity to compile the change. |
+| Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook asks Unity to compile the change and waits for it (up to `UNITY_COMPILE_WAIT`, 40 s; it stops after `UNITY_START_WAIT`, 12 s, if Unity doesn't start, and doesn't wait again for the same scripts). |
 | A renamed or removed serialized field still has values saved in scenes/prefabs/assets | To run `fields apply` (rename), or `fields rename` / `fields drop` (removal), and not to add `[FormerlySerializedAs]`. |
 | The change breaks references (see "Guard" below): a `.meta` deleted or given a new guid, a file moved without its `.meta`, a deleted asset still in use, a renamed or removed method that buttons or animation events still call | What breaks and where, with the fix (`fix-guid`, `calls apply`, restoring the file) or `guard accept` if it should break. |
 

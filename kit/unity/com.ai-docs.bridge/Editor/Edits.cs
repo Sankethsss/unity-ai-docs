@@ -92,7 +92,7 @@ namespace AiDocs.Bridge
                 bool wasLoaded = scene.isLoaded;
                 if (wasLoaded && scene.isDirty)
                 { message = what + ": the scene is open in the Editor with unsaved changes; save or revert it, then run the edit again"; return false; }
-                if (!wasLoaded) scene = EditorSceneManager.OpenScene(file, OpenSceneMode.Additive);
+                if (!wasLoaded) { Bridge.WatchOpenScenes(); scene = EditorSceneManager.OpenScene(file, OpenSceneMode.Additive); }
                 try
                 {
                     var roots = scene.GetRootGameObjects();

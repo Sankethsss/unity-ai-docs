@@ -43,7 +43,41 @@ namespace AiDocs.Bridge
 
         internal static List<string> Created(List<string> before, string scenePath)
         {
-            return before == null ? new List<string>() : FilesNear(scenePath).Except(before).ToList();
+            var made = before == null ? new List<string>() : FilesNear(scenePath).Except(before).ToList();
+            foreach (var f in made) reported.Add(f);
+            return made;
+        }
+
+        // Opening and closing a scene next to the open ones can make Unity regenerate the open scene's lighting a few
+        // seconds later (Assets/Scenes/<Scene>/LightingData.asset, ReflectionProbe-0.exr, ...). Before the bridge opens a
+        // scene, it notes the files near every open scene; 10 s later it logs the files that appeared since.
+        static Dictionary<string, List<string>> lateWatch;
+        static double lateCheckAt;
+        static readonly HashSet<string> reported = new HashSet<string>();
+
+        internal static void WatchOpenScenes()
+        {
+            if (lateWatch == null)
+            {
+                lateWatch = new Dictionary<string, List<string>>();
+                for (int i = 0; i < UnityEngine.SceneManagement.SceneManager.sceneCount; i++)
+                {
+                    var p = UnityEngine.SceneManagement.SceneManager.GetSceneAt(i).path;
+                    if (!string.IsNullOrEmpty(p) && !lateWatch.ContainsKey(p)) lateWatch[p] = FilesNear(p);
+                }
+            }
+            lateCheckAt = EditorApplication.timeSinceStartup + 10;
+        }
+
+        static void CheckLateFiles(double now)
+        {
+            if (lateWatch == null || now < lateCheckAt || Busy) return;
+            var made = new List<string>();
+            foreach (var kv in lateWatch)
+                foreach (var f in FilesNear(kv.Key).Except(kv.Value))
+                    if (!reported.Contains(f) && !made.Contains(f)) made.Add(f);
+            lateWatch = null;
+            if (made.Count > 0) Migrations.LateFiles(made);
         }
 
         const string StampKey = "AiDocs.CompiledAt", MessagesKey = "AiDocs.CompileMessages";
@@ -54,7 +88,7 @@ namespace AiDocs.Bridge
         static readonly object logLock = new object();
         static readonly List<string> logs = new List<string>();
         static volatile bool logsDirty, scriptsChanged, migrationsChanged, editsChanged;
-        static double nextBeat, nextLogWrite, nextMigrationTry, nextEditTry;
+        static double nextBeat, nextLogWrite, nextMigrationTry, nextEditTry, nextRefreshCheck;
         static FileSystemWatcher scriptWatcher, migrationWatcher, editWatcher;
         static bool started;
 
@@ -266,6 +300,7 @@ namespace AiDocs.Bridge
                 scriptsChanged = false;
                 AssetDatabase.Refresh();   // picks up scripts an agent changed, without waiting for Unity to get focus
             }
+            if (now >= nextRefreshCheck && !Busy) { nextRefreshCheck = now + 1; RefreshIfAsked(); }
             if ((migrationsChanged || now >= nextMigrationTry) && !Busy)
             {
                 migrationsChanged = false;
@@ -278,7 +313,26 @@ namespace AiDocs.Bridge
                 nextEditTry = now + 5;
                 Edits.ApplyAll();
             }
+            CheckLateFiles(now);
             EditorFacts.Tick(now);
+        }
+
+        // The Stop hook / verify waits for script changes to compile and writes .ai/.state/refresh-request (the newest
+        // script's time) when Unity hasn't compiled them: refresh now, and compile if Unity's last compile is older.
+        // File watchers can miss changes (some drives, or an Editor in the background), and a refresh that finds
+        // nothing new doesn't compile, so the hook would otherwise wait for nothing.
+        static void RefreshIfAsked()
+        {
+            var path = AiPath(Path.Combine(".state", "refresh-request"));
+            if (!File.Exists(path) || !EditorPrefs.GetBool(RefreshPref, true)) return;   // the user turned it off
+            long newest = 0, stamp = 0;
+            try { long.TryParse(File.ReadAllText(path).Trim(), out newest); File.Delete(path); }
+            catch (Exception) { return; }
+            scriptsChanged = false;
+            AssetDatabase.Refresh();
+            long.TryParse(SessionState.GetString(StampKey, "0"), out stamp);
+            if (!EditorApplication.isCompiling && newest >= stamp) CompilationPipeline.RequestScriptCompilation();
+            Beat();
         }
 
         [MenuItem("Tools/AI Docs/Refresh Scripts In Background")]

@@ -196,6 +196,7 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 | `.ai/config` | Kit settings (section 7). | Yes |
 | `/map-project`, `/docs-check` commands | One file each in `.claude/commands/`, `.cursor/commands/`, `.gemini/commands/`, `.github/prompts/`, `.windsurf/workflows/` (for the tools you chose). A command file of yours with the same name is kept. | Yes |
 | `.ai/templates/` | Entry formats for the changelog and map. Updated on re-install. | Yes |
+| `.ai/AGENT_REFERENCE.md` | Details of every command and check, for agents that need them (the short rules are in `AGENTS.md`). Updated on re-install. | Yes |
 | `.ai/lint-ignore.txt` | Optional: names the map mentions on purpose that aren't in the code. | Yes |
 | `.ai/.state/` | Per-session scratch data for the hooks. Added to `.gitignore`. | No |
 | `.ai/bin/ai-log.sh`, `ai-unity-facts.py`, `ai-fields.py`, `ai_unity_reader.py`, `ai-docs.version` | The shared scripts every tool calls, and the installed version. | Yes |
@@ -314,6 +315,9 @@ UNITY_BRIDGE=yes
 
 # Seconds the Stop hook and verify wait for an open Unity Editor to compile changed scripts
 UNITY_COMPILE_WAIT=40
+
+# Seconds to wait for Unity to start compiling before giving up (no second wait for the same scripts)
+UNITY_START_WAIT=12
 ```
 
 `IGNORE_CHANGES` lists files that never need a changelog entry, because Unity, the package manager or an SDK rewrites them on its own. Comma-separated globs; `*` also matches across folders:
@@ -418,8 +422,8 @@ Shouldn't happen since v0.5.0: the git hook line does nothing if the script is m
 **The session summary says ".ai/generated/unity-facts.md could not be regenerated".**
 Run `bash .ai/bin/ai-log.sh unity-facts` to see the error. Usually `python3` is missing, or a scene file can't be read.
 
-**The agent waits up to 40 s before it finishes.**
-Unity is open and the hook is waiting for it to compile the agent's script changes. If Unity is busy (importing, a modal dialog), lower `UNITY_COMPILE_WAIT` in `.ai/config`. In play mode it doesn't wait.
+**The agent waits before it finishes.**
+Unity is open and the hook is waiting for it to compile the agent's script changes (it asks the bridge to compile them at once). If Unity doesn't start compiling within `UNITY_START_WAIT` (12 s), for example because a modal dialog is open, the hook stops waiting and won't wait again for the same scripts. A compile that started is waited for up to `UNITY_COMPILE_WAIT` (40 s). In play mode it doesn't wait.
 
 **"Saved values wait for the Unity Editor" and the commit is blocked.**
 A renamed field's values are queued for binary scenes or prefabs. Open the project in Unity (or switch to it): it applies them within seconds, logs it, and changes those files. Stage them and commit. If it keeps waiting, the Console shows why (`[AI Docs] Field migration ... is waiting: ...`), for example a scene that is open with unsaved changes.

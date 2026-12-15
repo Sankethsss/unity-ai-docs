@@ -14,6 +14,8 @@ for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-scene.py
   [ -f "$DEST/.ai/bin/$f" ] && rm "$DEST/.ai/bin/$f" && echo "  removed  .ai/bin/$f"
 done
 rmdir "$DEST/.ai/bin" 2>/dev/null
+[ -f "$DEST/.ai/AGENT_REFERENCE.md" ] && rm "$DEST/.ai/AGENT_REFERENCE.md" && echo "  removed  .ai/AGENT_REFERENCE.md"
+for f in scan-index.json eval-cache compile-gave-up refresh-request; do rm -rf "$DEST/.ai/.state/$f"; done
 for f in ai-log.sh ai-unity-facts.py ai-docs.version; do   # location before 0.7.0
   [ -f "$DEST/.claude/hooks/$f" ] && rm "$DEST/.claude/hooks/$f" && echo "  removed  .claude/hooks/$f"
 done

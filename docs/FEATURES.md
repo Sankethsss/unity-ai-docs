@@ -30,6 +30,7 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 | 20 | [Install, upgrade, uninstall](#20-install-upgrade-uninstall) | One script, safe to re-run, keeps your own files | When you run it |
 | 21 | [Fail-safe design](#21-fail-safe-design) | Hooks can never break or loop a session | Always |
 | 22 | [Tests, CI and benchmark](#22-tests-ci-and-benchmark) | Proof it works, and whether it saves tokens | Kit maintainers |
+| 23 | [Speed and token use](#23-speed-and-token-use) | Checks that take seconds, rules that cost few tokens | Always |
 
 ---
 
@@ -190,7 +191,7 @@ No attribute is ever added to the code. The Stop hook, `verify` and the pre-comm
 While Unity is open it:
 - writes **compile errors and warnings**, and errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md`;
 - **refreshes the project when scripts change on disk**, so an agent's changes compile without Unity having focus (Tools › AI Docs › Refresh Scripts In Background);
-- writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, wait for the compile (up to `UNITY_COMPILE_WAIT`, 40 s) and block on errors. With Unity closed or in play mode nothing is waited for;
+- writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, ask Unity to compile changed scripts and wait for it (up to `UNITY_COMPILE_WAIT`, 40 s; `UNITY_START_WAIT`, 12 s, if Unity doesn't start compiling) and block on errors. With Unity closed or in play mode nothing is waited for;
 - **applies queued field migrations** (feature 14) and **renamed-method calls** (feature 12), and logs them in the changelog;
 - **applies queued scene and prefab edits** (feature 13);
 - writes **`.ai/generated/unity-editor-facts.md`**: build target, scripting defines, application id, Build Settings, tags, layers, sorting layers and Addressables groups.
@@ -237,7 +238,7 @@ Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Antigravit
 - Re-running is how you upgrade. It says whether it's installing, upgrading (from which version) or re-applying, and stamps the version.
 - It never overwrites your map or changelog, replaces only its own rules block and hook entries, and keeps your own hooks and command files.
 - Works with a Unity project in a subfolder of a bigger repository, symlinked paths, git worktrees, Windows (Git Bash) and projects without git.
-- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`.
+- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`, `UNITY_START_WAIT`.
 
 ## 21. Fail-safe design
 - Every hook has a timeout and can't fail a session; hooks are silent in a project without `.ai/`.
@@ -250,3 +251,14 @@ Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Antigravit
 - **`tests/run.sh`:** the full suite (install, every hook case, facts on text and binary scenes, field renames, the bridge, every agent's adapter, Windows and symlinked paths). Run it before every kit change.
 - **CI:** `extras/github-ai-docs.yml` fails a pull request on map lint errors and reports stale sections and coverage.
 - **Benchmark:** `bench/` runs the same tasks in real Claude Code sessions with and without the docs and compares tokens, time and mistakes (`bench/README.md`, `BENCHMARK.md`).
+
+## 23. Speed and token use
+The Stop hook and `verify` run every check at the end of each turn, so they are built to be quick:
+- **Unity compile wait:** when Unity hasn't compiled the agent's scripts, the hook writes `.ai/.state/refresh-request` and the bridge refreshes and compiles at once (file watchers can miss changes, and an Editor in the background may not notice them). If Unity doesn't start compiling within `UNITY_START_WAIT` (12 s), the hook stops waiting, says so, and doesn't wait again for the same scripts.
+- **Cached project scan:** what each scene, prefab, asset and `.meta` refers to (guids, methods called by name) is kept in `.ai/.state/scan-index.json`, keyed by each file's size and time, so the guard and `refs` open only the files that matter. Each object's calls and references are worked out once per run.
+- **Only what can break:** the guard skips the project scan when no file was deleted, no `.meta` changed and no script changed; a script whose method names stayed the same (and no saved data changed) isn't searched for.
+- **Reused answers:** the Stop hook and `verify` keep their last answer in `.ai/.state/eval-cache/`, and reuse it while the changed files, the map, the changelog and Unity's compile state are the same.
+- **One process:** the guard and the fields check run in one Python process (`ai-scene.py checks`); files are read from git through one `git cat-file --batch`; the hook reads the bridge heartbeat and the map once per run.
+- **Fewer tokens:** the rules block in `AGENTS.md` (loaded in every session) is short; the details are in `.ai/AGENT_REFERENCE.md`, read when needed. `unity-facts.md` starts with a contents list giving each section's lines, so an agent reads only the section it needs.
+
+Measured on mlp-movie (37 scenes, 113 scripts, the Editor open in the background): `verify` went from 54 s to 4.6 s (7 s when it has Unity compile a change first; 0.3 s when nothing changed since the last run); the guard from 7.4 s to 1.9 s; the fields check from 2 s to 1.1 s; `lint` from 2.6 s to 0.4 s; `AGENTS.md` from 8.4 KB to 3.8 KB.

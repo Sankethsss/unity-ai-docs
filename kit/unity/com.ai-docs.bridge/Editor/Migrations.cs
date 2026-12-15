@@ -153,7 +153,7 @@ namespace AiDocs.Bridge
         {
             var scene = SceneManager.GetSceneByPath(path);
             bool wasLoaded = scene.isLoaded;
-            if (!wasLoaded) scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+            if (!wasLoaded) { Bridge.WatchOpenScenes(); scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive); }
             try
             {
                 var local = new Dictionary<long, Object>();
@@ -402,7 +402,7 @@ namespace AiDocs.Bridge
                 {
                     var scene = SceneManager.GetSceneByPath(path);
                     bool wasLoaded = scene.isLoaded;
-                    if (!wasLoaded) scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+                    if (!wasLoaded) { Bridge.WatchOpenScenes(); scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive); }
                     try
                     {
                         foreach (var root in scene.GetRootGameObjects())
@@ -462,6 +462,13 @@ namespace AiDocs.Bridge
         }
 
         // ---------------------------------------------------------------- changelog
+
+        internal static void LateFiles(List<string> made)
+        {
+            LogEntry("Files Unity created after the AI Docs Bridge opened a scene", made, new List<string>(),
+                     "created by Unity a few seconds after the bridge opened and closed a scene (e.g. lighting data of an open scene); keep them or delete them",
+                     new List<string>());
+        }
 
         static void LogEntry(string title, List<string> changed, List<string> notes, string why, List<string> made)
         {

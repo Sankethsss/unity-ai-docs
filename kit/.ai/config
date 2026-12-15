@@ -18,6 +18,10 @@ UNITY_BRIDGE=yes
 # How long (seconds) the Stop hook and verify wait for an open Unity Editor to compile changed scripts.
 UNITY_COMPILE_WAIT=40
 
+# If the Unity Editor hasn't started compiling changed scripts this many seconds after the hook asked it to (an Editor
+# in the background, or with background refresh turned off), stop waiting; later checks don't wait again for them.
+UNITY_START_WAIT=12
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
 # Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
 AGENTS=claude

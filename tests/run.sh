@@ -1338,6 +1338,89 @@ EOF
   has  "errored pairs are skipped"                    "$out" "skipped"
 fi
 
+section "speed"
+if ! skip; then
+  P=$(new_project speed); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  has  "rules point to the reference file"           "$(cat "$P/AGENTS.md")" ".ai/AGENT_REFERENCE.md"
+  has  "the reference file is installed"             "$(cat "$P/.ai/AGENT_REFERENCE.md")" "What the Stop hook checks"
+  has  "facts start with a contents list"            "$(cat "$P/.ai/generated/unity-facts.md")" "## Contents"
+  l="$(grep -o 'Scenes: lines [0-9]*' "$P/.ai/generated/unity-facts.md" | head -n1 | awk '{print $3}')"
+  equals "...whose line numbers are right"           "$(sed -n "${l}p" "$P/.ai/generated/unity-facts.md")" "## Scenes"
+  # the guard's cached scan follows file changes
+  sed -i.bak 's/public void Open(string s)/public void Show(string s)/' "$P/Assets/Scripts/Menu.cs" && rm "$P/Assets/Scripts/Menu.cs.bak"
+  has  "guard finds the renamed method"              "$(cli "$P" guard)" "\`Menu.Open\` looks renamed to \`Show\`"
+  [ -f "$P/.ai/.state/scan-index.json" ] && ok "the scan is cached" || bad "the scan is cached"
+  sed -i.bak 's/m_MethodName: Open/m_MethodName: Show/' "$P/Assets/Scenes/Level1.unity" && rm "$P/Assets/Scenes/Level1.unity.bak"
+  sed -i.bak 's/functionName: Open/functionName: Show/' "$P/Assets/Anim/Open.anim" && rm "$P/Assets/Anim/Open.anim.bak"
+  equals "...and sees the files that changed since"  "$(cli "$P" guard | head -n1)" "OK"
+  out="$(python3 "$P/.ai/bin/ai-scene.py" "$P" checks)"
+  has  "checks: guard and fields in one run"         "$out" "=== fields"
+  equals "...guard part first"                       "$(printf '%s\n' "$out" | head -n1)" "OK"
+  ( cd "$P" && git reset -q --hard )
+  # a body-only script edit doesn't scan the project
+  rm -f "$P/.ai/.state/scan-index.json"
+  printf '\n// comment\n' >> "$P/Assets/Scripts/Caller.cs"
+  equals "body-only edit: guard OK"                  "$(cli "$P" guard | head -n1)" "OK"
+  [ ! -f "$P/.ai/.state/scan-index.json" ] && ok "...without scanning scenes" || bad "...without scanning scenes"
+  # verify reuses its answer while nothing changed
+  out1="$(cli "$P" verify)"
+  [ -f "$P/.ai/.state/eval-cache/key" ] && ok "verify keeps its answer" || bad "verify keeps its answer"
+  printf 'CACHED' > "$P/.ai/.state/eval-cache/problems"
+  has  "...and reuses it when nothing changed"       "$(cli "$P" verify)" "CACHED"
+  sleep 1; printf '// more\n' >> "$P/Assets/Scripts/Caller.cs"
+  hasnt "...but not after a file changes"            "$(cli "$P" verify)" "CACHED"
+  # Unity open but not compiling: ask it to, give up quickly, and don't wait again for the same scripts
+  sleep 1 & spid=$!
+  printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": 1, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" > "$P/.ai/.state/unity-bridge.json"
+  printf 'UNITY_START_WAIT=2\n' >> "$P/.ai/config"
+  s=$(date +%s); out="$(cli "$P" verify)"; e=$(( $(date +%s) - s ))
+  has  "Unity not compiling: says so"                "$out" "Unity hasn't compiled your latest script changes"
+  [ "$e" -le 8 ] && ok "...after a short wait (${e}s)" || bad "...after a short wait (${e}s)"
+  [ -f "$P/.ai/.state/refresh-request" ] && ok "...and asked the bridge to compile" || bad "...and asked the bridge to compile"
+  printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": 1, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" > "$P/.ai/.state/unity-bridge.json"
+  rm -rf "$P/.ai/.state/eval-cache"
+  s=$(date +%s); out="$(cli "$P" verify)"; e=$(( $(date +%s) - s ))
+  [ "$e" -le 1 ] && ok "...no second wait for the same scripts (${e}s)" || bad "...no second wait for the same scripts (${e}s)"
+  printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": %s, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" "$(( $(date +%s) + 5 ))" > "$P/.ai/.state/unity-bridge.json"
+  hasnt "once Unity compiled, no note"               "$(cli "$P" verify)" "hasn't compiled"
+  [ ! -f "$P/.ai/.state/compile-gave-up" ] && ok "...and the give-up mark is cleared" || bad "...and the give-up mark is cleared"
+  wait "$spid" 2>/dev/null
+fi
+
+section "moviefixes"
+if ! skip; then
+  P=$(new_project moviefixes); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  # log: paths with " - " in their name (common in Unity)
+  printf 'x' > "$P/Assets/UI/Nav UI - Canvas.png"
+  cli "$P" log "Dash names" --why "test" "Assets/UI/Nav UI - Canvas.png - added - for the nav bar" "Assets/UI/btn.png - recoloured" >/dev/null 2>&1
+  has  "log keeps a path with ' - ' whole"           "$(cat "$P/.ai/AI_CHANGELOG.md")" "\`Assets/UI/Nav UI - Canvas.png\` - added - for the nav bar"
+  ( cd "$P" && git rm -q Assets/Prefabs/Popup.prefab Assets/Prefabs/Popup.prefab.meta 2>/dev/null; mv Assets/Prefabs Assets/Prefabs.x 2>/dev/null; true )
+  cli "$P" log "Gone" "Assets/Prefabs/Popup.prefab - removed - unused" >/dev/null 2>&1
+  has  "...also for a deleted file (from HEAD)"      "$(cat "$P/.ai/AI_CHANGELOG.md")" "\`Assets/Prefabs/Popup.prefab\` - removed - unused"
+  ( cd "$P" && rm -rf Assets/Prefabs.x && git reset -q --hard && git clean -qfd Assets )
+  # instances of a deleted prefab are named after it
+  ( cd "$P" && git rm -q Assets/Prefabs/Popup.prefab Assets/Prefabs/Popup.prefab.meta )
+  sed -i.bak '/propertyPath: m_Name/,+1d' "$P/Assets/Scenes/Level1.unity" 2>/dev/null; rm -f "$P/Assets/Scenes/Level1.unity.bak"
+  has  "deleted prefab: instances named after it"    "$(cli "$P" guard)" "\`Canvas/Popup\`"
+  ( cd "$P" && git reset -q --hard )
+  # refs Class.Method: a word inside a string isn't a code use
+  printf 'using UnityEngine;\npublic class Dialog : MonoBehaviour { void A() { Debug.Log("Menu Open"); } }\n' > "$P/Assets/Scripts/Dialog.cs"
+  out="$(cli "$P" refs Menu.Open)"
+  hasnt "refs: strings aren't code uses"             "$(printf '%s\n' "$out" | sed -n '/^## Code (/,/^## /p' | grep -v 'by name')" "Dialog.cs"
+  rm -f "$P/Assets/Scripts/Dialog.cs"
+  # the facts script never writes into a folder that isn't a project
+  out="$(cd "$TMP" && python3 "$P/.ai/bin/ai-unity-facts.py" --help)"
+  has  "facts --help prints the usage"               "$out" "Usage:"
+  ( cd "$TMP" && python3 "$P/.ai/bin/ai-unity-facts.py" not-a-project >/dev/null 2>&1 ); rc=$?
+  equals "facts refuses a folder without Assets/"    "$rc" "2"
+  [ ! -e "$TMP/not-a-project" ] && ok "...and creates nothing" || bad "...and creates nothing"
+  # Stop hook: a second Stop right after the first is answered from the cache, even when the first had Unity compile
+  turn "$P"; printf '// x\n' >> "$P/Assets/Scripts/Caller.cs"; edited "$P" Assets/Scripts/Caller.cs
+  check "$P" >/dev/null
+  printf 'CACHED' > "$P/.ai/.state/eval-cache/problems"
+  has  "second Stop reuses the answer"               "$(hook "$P" check '{"session_id":"t"}' | jq -r '.reason // empty')" "CACHED"
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

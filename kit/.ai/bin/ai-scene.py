@@ -13,7 +13,8 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, BUILTIN_GUID, REMAPPED_GUIDS, OLD_UI)
+from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+                              REMAPPED_GUIDS, OLD_UI)
 
 
 def _one_line_errors(kind, err, tb):   # never dump a traceback into an agent's context
@@ -41,6 +42,7 @@ ARG = {2: "m_ObjectArgument", 3: "m_IntArgument", 4: "m_FloatArgument", 5: "m_St
 rel = lambda p: os.path.relpath(p, ROOT).replace(os.sep, "/")
 stem = lambda p: os.path.splitext(os.path.basename(p))[0]
 _index = None
+GONE = {}   # guid -> name of an asset deleted by the change being checked (to name instances of a deleted prefab)
 
 
 def index():
@@ -144,7 +146,8 @@ class Doc:
         for m in s.mods(pid):
             if m.get("propertyPath") == "m_Name" and self_root(s, pid, m): return str(m.get("value", ""))
         g = s.prefab_of(pid)
-        return stem(index()[g]) if g in index() else "prefab instance"
+        if g in index(): return stem(index()[g])
+        return GONE.get(g, "prefab instance")
 
     def path(s, node):
         names, seen = [], set()
@@ -550,14 +553,22 @@ def ancestry(cls, bases):
     return out
 
 
-def code_hits(src, pattern, skip_file=None, only=None, limit=40):
+def no_strings(t):   # strip_comments, and string literals emptied (line numbers kept)
+    t = strip_comments(t)
+    t = re.sub(r'@"(?:[^"]|"")*"', lambda m: '""' + "\n" * m.group(0).count("\n"), t)
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', t)
+
+
+def code_hits(src, pattern, skip_file=None, only=None, limit=40, strings=True):
+    """Lines of code that match. strings=False: matches inside string literals don't count."""
     rx = re.compile(pattern)
     out = []
     for f, t in src.items():
         if f == skip_file or (only is not None and f not in only): continue
         clean = strip_comments(t).split("\n")
-        for n, line in enumerate(clean, 1):
-            if rx.search(line): out.append(f"`{f}:{n}`: `{short(line.strip(), 100)}`")
+        look = clean if strings else no_strings(t).split("\n")
+        for n, line in enumerate(look, 1):
+            if rx.search(line): out.append(f"`{f}:{n}`: `{short(clean[n - 1].strip() if n <= len(clean) else line.strip(), 100)}`")
     return out
 
 
@@ -625,8 +636,35 @@ def read_bytes(f):   # each file is read once per run (the guard searches severa
     return _bytes[f]
 
 
-def find_uses(files, src, decl, guids, family, cls=None, member=None, target_path=None, guid=None):
-    """Everything that refers to the given guids / class family / member / scene -> {section: [lines]}."""
+def doc_events(doc, pid):   # events() of one object, worked out once per run (the guard asks many times)
+    c = doc.__dict__.setdefault("_events", {})
+    if pid not in c: c[pid] = events(doc, doc.obj[pid][2])
+    return c[pid]
+
+
+def doc_sites(doc, pid):   # pptr_sites() of one object, once per run
+    c = doc.__dict__.setdefault("_sites", {})
+    if pid not in c:
+        out = []; pptr_sites(doc.obj[pid][2], "", out); c[pid] = out
+    return c[pid]
+
+
+_scanned = None
+
+
+def scannable(f):
+    return os.path.splitext(f)[1] in SERIALIZED or f.endswith((".meta", ".asset"))
+
+
+def scanned(files):
+    global _scanned
+    if _scanned is None: _scanned = scan_index(ROOT, [f for f in files if scannable(f)])
+    return _scanned
+
+
+def find_uses(files, src, decl, guids, family, cls=None, member=None, target_path=None, guid=None, calls_only=False):
+    """Everything that refers to the given guids / class family / member / scene -> {section: [lines]}.
+    calls_only: just the UnityEvent calls into the class (files that call no method by name aren't opened)."""
     sections = {}
     def add(sec, line): sections.setdefault(sec, []).append(line)
 
@@ -635,23 +673,35 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
     for g in guids: needles += [g.encode(), swapped(g)]
     scene_name = stem(target_path) if target_path and target_path.endswith(".unity") else None
     class_names = [c.encode() for c, _ in family] if cls else []
+    class_set = {c for c, _ in family} if cls else set()
     meth = member.encode() if member else None
-    for f in files:
+    summ = scanned(files)
+    for f in summ:
         ext = os.path.splitext(f)[1]
         is_meta = f.endswith(".meta")
-        if not (ext in SERIALIZED or is_meta or f.endswith(".asset")): continue
         if is_meta and f[:-5] == target_path: continue
-        data = read_bytes(f)
-        if data is None: continue
-        if is_meta:
-            own = re.search(rb"guid: ([0-9a-f]{32})", data[:512])
-            if own and own.group(1).decode() in guids: continue   # the .meta of the asset itself or a subclass
-        hit_guid = any(n in data for n in needles)
-        hit_name = bool(scene_name) and scene_name.encode() in data and not is_meta
-        hit_cls = bool(class_names) and any(c in data for c in class_names)
-        hit_meth = bool(meth) and meth in data
+        s = summ.get(f)
+        if s is not None and "x" not in s and not scene_name:   # what the file refers to is known: no need to read it
+            if is_meta and s.get("o") in guids: continue
+            hit_guid = not guids.keys().isdisjoint(s.get("g", ()))
+            hit_name = False
+            hit_cls = not class_set.isdisjoint(s.get("t", ()))
+            hit_meth = bool(member) and member in s.get("m", ())
+            if calls_only and not (s.get("m") and (hit_guid or hit_cls)): continue
+        else:
+            data = read_bytes(f)
+            if data is None: continue
+            if is_meta:
+                own = re.search(rb"guid: ([0-9a-f]{32})", data[:512])
+                if own and own.group(1).decode() in guids: continue   # the .meta of the asset itself or a subclass
+            hit_guid = any(n in data for n in needles)
+            hit_name = bool(scene_name) and scene_name.encode() in data and not is_meta
+            hit_cls = bool(class_names) and any(c in data for c in class_names)
+            hit_meth = bool(meth) and meth in data
         anim = ext in (".anim", ".controller") or is_meta   # animation events name only the method
         if not (hit_guid or hit_name or (member and hit_meth and (hit_guid or hit_cls or anim))): continue
+        data = read_bytes(f)
+        if data is None: continue
         if is_meta:
             if hit_guid: add("Import settings of other assets", f"`{f[:-5]}`")
             elif hit_meth and member and re.search(rb"functionName: " + re.escape(meth) + rb"\b", data):
@@ -667,7 +717,7 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             cid, t, v = doc.obj[pid]
             if doc.is_stub(pid): continue
             if member:
-                for field, where, c, m, arg, tid in events(doc, v):
+                for field, where, c, m, arg, tid in doc_events(doc, pid):
                     tg = doc.comp_name(tid) if tid in doc.obj and doc.obj[tid][0] == 114 else None
                     if m == member and (c in dict(family) or (tg and tg[0] in dict(family))):
                         add("UnityEvent calls (Inspector-wired, e.g. buttons)",
@@ -706,15 +756,13 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
                 else:
                     add("ScriptableObject assets of this class", f"`{f}`" + (f": `{v.get('m_Name')}`" if v.get("m_Name") else "") + as_)
                 found = True
-            sites = []
-            pptr_sites(v, "", sites)
-            for field, pp in sites:
+            for field, pp in ([] if calls_only else doc_sites(doc, pid)):
                 if field == "m_Script": continue
                 if guid_of(pp, doc.ext) in guids:
                     add("Referenced by fields" if scene_like else "Other assets", f"`{f}`: {obj_label(doc, pid)}.{field}")
                     found = True
             if cls and not member:
-                for field, where, c, m, arg, tid in events(doc, v):
+                for field, where, c, m, arg, tid in doc_events(doc, pid):
                     tg = doc.comp_name(tid)[0] if tid in doc.obj and doc.obj[tid][0] == 114 else None
                     if c in dict(family) or tg in dict(family):
                         add("UnityEvent calls (Inspector-wired, e.g. buttons)",
@@ -736,6 +784,7 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             else:
                 add("Other assets", f"`{f}` (mentions its guid)")
 
+    if calls_only: return sections
     # ---- Build Settings, Resources, code
     if scene_name:
         bs = os.path.join(ROOT, "ProjectSettings", "EditorBuildSettings.asset")
@@ -753,8 +802,8 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
         for h in code_hits(src, r'"' + re.escape(key) + r'"'): add("Code", h)
     if member:
         fam_files = {decl[c] for c, _ in family if c in decl}
-        users = {f for f, t in src.items() if any(re.search(r"\b%s\b" % re.escape(c), t) for c, _ in family)}
-        for h in code_hits(src, r"\b%s\b" % re.escape(member), only=fam_files | users): add("Code", h)
+        users = {f for f, t in src.items() if any(re.search(r"\b%s\b" % re.escape(c), no_strings(t)) for c, _ in family)}
+        for h in code_hits(src, r"\b%s\b" % re.escape(member), only=fam_files | users, strings=False): add("Code", h)
         for h in code_hits(src, r'"%s"|nameof\(\s*%s\s*\)' % (re.escape(member), re.escape(member)),
                            only=set(src) - fam_files - users): add("Code (by name in a string)", h)
     elif cls:
@@ -892,12 +941,21 @@ def git_out(*args, binary=False):
     return r.stdout if binary else r.stdout.decode("utf-8", "replace")
 
 
+_git = None
+
+
+def git_file(spec):
+    global _git
+    if _git is None: _git = GitFiles(ROOT)
+    return _git.get(spec)
+
+
 def head_file(path):
-    return git_out("show", f"HEAD:./{path}", binary=True)
+    return git_file(f"HEAD:./{path}")
 
 
 def target_file(path, staged):
-    if staged: return git_out("show", f":./{path}", binary=True)
+    if staged: return git_file(f":./{path}")
     try: return open(os.path.join(ROOT, path), "rb").read()
     except OSError: return None
 
@@ -996,8 +1054,10 @@ def analyse_guard(staged=False):
     if not st: return problems, notes, waiting, renames
     gstate = guard_state()
     accepted = set(gstate.get("accept", []))
-    idx = index()
-    files = project_files()
+    # only deleted files, changed .meta files and changed scripts can break references: skip the project scan otherwise
+    need_scan = any(c == "D" or p.endswith(".meta") or (c == "M" and p.endswith(".cs")) for p, c in st.items())
+    idx = index() if need_scan else {}
+    files = project_files() if need_scan else []
     exists = (lambda p: git_out("ls-files", "--error-unmatch", "--", p) is not None and st.get(p) != "D") if staged \
         else (lambda p: os.path.exists(os.path.join(ROOT, p)))
     now_guids = set(idx)
@@ -1069,6 +1129,7 @@ def analyse_guard(staged=False):
     for p in sorted(deleted):
         g = head_guid.get(p)
         if not g or g in now_guids or p in moved_from.values() or p in accepted: continue
+        GONE[g] = stem(p)
         s_, d_, b_ = code()
         secs = find_uses(files, s_, d_, {g: stem(p)}, [], None, None, p, g)
         secs.pop("Code", None); secs.pop("Code (by name in a string)", None) if p.endswith(".cs") else None
@@ -1093,11 +1154,13 @@ def analyse_guard(staged=False):
             for c, ms in methods_of(t).items(): now_methods.setdefault(c, {}).update(ms)
         declared_anywhere = {n for ms in now_methods.values() for n in ms}
         by_path = {pp: gg for gg, pp in idx.items()}
+        data_changed = any(scannable(p) and not p.endswith(".meta") for p in st)   # saved calls may have changed too
         for f in sorted(cs):
             old = methods_of((head_file(f) or b"").decode("utf-8", "replace"))
             new = methods_of((target_file(f, staged) or b"").decode("utf-8", "replace"))
             for cls in new:
                 oms = old.get(cls, {})
+                if set(oms) == set(new[cls]) and not data_changed: continue   # nothing renamed or removed here
                 inherited = set()
                 for a in ancestry(cls, b_): inherited |= set(now_methods.get(a, {}))
                 gone = [n for n in oms if n not in new[cls] and n not in inherited]
@@ -1105,7 +1168,7 @@ def analyse_guard(staged=False):
                 # also: saved calls into this class that name a method it doesn't have (e.g. renamed twice since the commit)
                 fam0 = family_of(cls, d_, b_, by_path)
                 names0 = {c for c, _ in fam0}
-                secs0 = find_uses(files, s_, d_, {gg: c for c, gg in fam0 if gg}, fam0, cls, None, None, None)
+                secs0 = find_uses(files, s_, d_, {gg: c for c, gg in fam0 if gg}, fam0, cls, None, None, None, calls_only=True)
                 unchanged = lambda line: (re.match(r"`([^`]+)`", line) or [None, None])[1] not in st
                 for line in secs0.get("UnityEvent calls (Inspector-wired, e.g. buttons)", []):
                     cm = re.search(r"→ (\w+)\.(\w+)\(", line)
@@ -1483,12 +1546,41 @@ def edit_status():
     if q and not bridge_live(): print("Unity isn't open: queued edits are applied when it is.")
     return 0
 
+def checks(args):
+    """The guard, then "=== fields" and the fields check (ai-fields.py check), in one process: the Stop hook and
+    verify need both. A part that fails prints ERROR instead."""
+    import importlib.util
+    staged = ["--staged"] if "--staged" in args else []
+    try:
+        guard(staged)
+    except Exception as e:
+        print(f"ERROR\n{type(e).__name__}: {e}")
+    sys.stdout.flush()
+    print("=== fields")
+    argv = sys.argv
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location("ai_fields", os.path.join(here, "ai-fields.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.argv = ["ai-fields.py", ROOT, "check"] + staged
+        spec.loader.exec_module(mod)
+        mod.main()
+    except SystemExit as e:
+        if e.code not in (None, 0): print(f"ERROR\n{e.code}")
+    except Exception as e:
+        print(f"ERROR\n{type(e).__name__}: {e}")
+    finally:
+        sys.argv = argv
+    return 0
+
+
 if __name__ == "__main__":
     cmd = sys.argv[2] if len(sys.argv) > 2 else ""
     rest = sys.argv[3:]
     if cmd == "outline": sys.exit(outline(rest))
     if cmd == "refs": sys.exit(refs(rest))
     if cmd == "guard": sys.exit(guard(rest))
+    if cmd == "checks": sys.exit(checks(rest))
     if cmd == "calls": sys.exit(calls(rest))
     if cmd == "fix-guid": sys.exit(fix_guid(rest))
     if cmd == "edit": sys.exit(edit(rest))

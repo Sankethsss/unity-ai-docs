@@ -156,7 +156,10 @@ in_watch() {  # a project file whose changes must be logged? (not .meta, not the
   return 1
 }
 
-is_git() { git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+is_git() {  # asked once per run
+  [ -n "${IS_GIT:-}" ] || { if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then IS_GIT=yes; else IS_GIT=no; fi; }
+  [ "$IS_GIT" = yes ]
+}
 
 git_prefix() { git -C "$ROOT" rev-parse --show-prefix 2>/dev/null; }   # "" at the repo root, "Game/" in a subfolder
 
@@ -184,9 +187,14 @@ map_files() {
   [ -d "$FEATURES" ] && find "$FEATURES" -type f -name '*.md' | sort
 }
 
-in_map() {  # is this path mentioned anywhere in the map?
+in_map() {  # is this path mentioned anywhere in the map? (the map is read once per run)
   local f
-  while IFS= read -r f; do grep -qF -- "$1" "$f" && return 0; done < <(map_files)
+  if [ -z "${MAP_LOADED:-}" ]; then
+    MAP_TEXT=""; while IFS= read -r f; do MAP_TEXT="$MAP_TEXT
+$(cat "$f" 2>/dev/null)"; done < <(map_files)
+    MAP_LOADED=1
+  fi
+  case "$MAP_TEXT" in *"$1"*) return 0 ;; esac
   return 1
 }
 
@@ -281,11 +289,18 @@ python_cmd() {  # prints python3 (or python), or fails
 
 BRIDGE_STATE="$AI/.state/unity-bridge.json"
 CONSOLE="$AI/generated/unity-console.md"
-bridge_field() { sed -n "s/.*\"$1\": \([0-9a-z]*\).*/\1/p" "$BRIDGE_STATE" 2>/dev/null; }
+OS_NAME="$(uname -s 2>/dev/null)"
+BRIDGE_JSON=""
+bridge_load() { BRIDGE_JSON=""; [ -f "$BRIDGE_STATE" ] && IFS= read -r BRIDGE_JSON < "$BRIDGE_STATE" 2>/dev/null; return 0; }
+bf() {  # BF = a field of the heartbeat read by the last bridge_load (no extra processes)
+  local re="\"$1\": ([0-9a-z]+)"; BF=""
+  if [[ $BRIDGE_JSON =~ $re ]]; then BF="${BASH_REMATCH[1]}"; fi
+}
+bridge_field() { bridge_load; bf "$1"; printf '%s' "$BF"; }
 bridge_live() {  # is the Unity Editor open with the AI Docs bridge? (heartbeat in the last 15 s, and its process runs)
-  local t p; t="$(bridge_field time)"; p="$(bridge_field pid)"
+  local t p; bridge_load; bf time; t="$BF"; bf pid; p="$BF"
   [ -n "$t" ] && [ $(( $(date +%s) - t )) -le 15 ] || return 1
-  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac   # Windows pids aren't Git Bash pids
+  case "$OS_NAME" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac   # Windows pids aren't Git Bash pids
   [ -z "$p" ] || [ "$p" = 0 ] || kill -0 "$p" 2>/dev/null || ps -p "$p" >/dev/null 2>&1
 }
 console_errors() {  # the compile errors Unity reported, one "- `file:line`: message" per line
@@ -293,16 +308,40 @@ console_errors() {  # the compile errors Unity reported, one "- `file:line`: mes
 }
 mtime() { date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
 
+run_checks() {  # the guard and the fields check, in one python process: CHECK_GUARD / CHECK_FIELDS ("" if not run)
+  local py out
+  CHECK_GUARD=""; CHECK_FIELDS=""
+  py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-scene.py" ] || return 0
+  out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" checks 2>/dev/null)" || return 0
+  CHECK_GUARD="${out%%
+=== fields*}"
+  case "$out" in *"
+=== fields
+"*) CHECK_FIELDS="${out#*
+=== fields
+}" ;; esac
+  case "$CHECK_GUARD" in ERROR*) CHECK_GUARD="" ;; esac
+  case "$CHECK_FIELDS" in ERROR*) CHECK_FIELDS="" ;; esac
+  return 0
+}
+
+request_compile() {  # ask the Unity bridge to refresh now and compile scripts saved after its last compile
+  mkdir -p "$AI/.state" 2>/dev/null; printf '%s\n' "${1:-$(date +%s)}" > "$AI/.state/refresh-request" 2>/dev/null; return 0
+}
+
 guard_checks() {  # adds to PROBLEMS / NOTE: what the change broke (ai-scene.py guard; needs git and python)
   [ ${#FILES[@]} -eq 0 ] && return 0
   local py out first body notes start wait
   py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-scene.py" ] || return 0
-  out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)" || return 0
-  first="$(printf '%s\n' "$out" | head -n1)"
-  if [ "$first" = UNITY ] && bridge_live; then   # Unity renames calls in binary files once the new code compiles
-    wait="$(config UNITY_COMPILE_WAIT 40)"; start="$(date +%s)"
+  out="$CHECK_GUARD"
+  if [ -z "$out" ]; then out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)" || return 0; fi
+  first="${out%%
+*}"
+  if [ "$first" = UNITY ] && bridge_live && [ -z "${UNITY_STUCK:-}" ]; then   # Unity renames calls in binary files once the new code compiles
+    wait="$(config UNITY_COMPILE_WAIT 40)"; start="$(date +%s)"; request_compile
     while [ "$first" = UNITY ] && [ $(( $(date +%s) - start )) -lt "$wait" ]; do
-      sleep 2; out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)"; first="$(printf '%s\n' "$out" | head -n1)"
+      sleep 2; out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)"; first="${out%%
+*}"
     done
   fi
   body="$(printf '%s\n' "$out" | tail -n +2 | sed '/^--- notes$/,$d')"
@@ -311,7 +350,7 @@ guard_checks() {  # adds to PROBLEMS / NOTE: what the change broke (ai-scene.py 
     ACTION) PROBLEMS="$PROBLEMS
 Your change breaks references that Unity only reports at runtime (or not at all). Fix these:
 $body" ;;
-    UNITY) NOTE="$NOTE
+    UNITY) NO_CACHE=1; NOTE="$NOTE
 Waiting for the Unity Editor (open it and it finishes these; commits are blocked until then):
 $body" ;;
   esac
@@ -328,19 +367,37 @@ unity_checks() {  # in: FILES[]. adds to PROBLEMS / NOTE: saved values of rename
   wait="$(config UNITY_COMPILE_WAIT 40)"
   # 1. Unity compiles what the agent changed: wait for it (the bridge refreshes in the background), then read the errors
   if bridge_live && [ "$(bridge_field playing)" = true ]; then
+    NO_CACHE=1
     NOTE="$NOTE
 Unity is in play mode, so it doesn't compile script changes yet; compile errors weren't checked."
   elif bridge_live; then
     for f in "${cs[@]}"; do [ -f "$ROOT/$f" ] && { m="$(mtime "$ROOT/$f")"; [ "$m" -gt "$newest" ] && newest="$m"; }; done
-    start="$(date +%s)"
+    # Unity hasn't compiled these yet: ask the bridge to (it refreshes and compiles at once, even in the background).
+    # If Unity doesn't start compiling within UNITY_START_WAIT seconds, stop waiting, and don't wait again for the
+    # same scripts (UNITY_STUCK), so later checks are quick.
+    local quick seen="" gave elapsed
+    quick="$(config UNITY_START_WAIT 12)"; start="$(date +%s)"
+    gave="$(cat "$AI/.state/compile-gave-up" 2>/dev/null)"
+    bridge_load; bf compiledAt
+    if [ "${BF:-0}" -lt "$newest" ] 2>/dev/null; then
+      if [ "$gave" = "$newest" ]; then
+        UNITY_STUCK=1
+      else
+        request_compile "$newest"
+      fi
+    fi
     while :; do
-      [ "$(bridge_field compiledAt)" -ge "$newest" ] 2>/dev/null && [ "$(bridge_field compiling)" = false ] && break
-      if [ $(( $(date +%s) - start )) -ge "$wait" ] || ! bridge_live; then
+      bridge_load; bf compiling; [ "$BF" = true ] && seen=1
+      local c="$BF"; bf compiledAt
+      [ "$BF" -ge "$newest" ] 2>/dev/null && [ "$c" = false ] && { rm -f "$AI/.state/compile-gave-up"; break; }
+      elapsed=$(( $(date +%s) - start ))
+      if [ -n "${UNITY_STUCK:-}" ] || [ "$elapsed" -ge "$wait" ] || { [ -z "$seen" ] && [ "$elapsed" -ge "$quick" ]; } || ! bridge_live; then
+        [ "$gave" = "$newest" ] || printf '%s\n' "$newest" > "$AI/.state/compile-gave-up" 2>/dev/null; UNITY_STUCK=1
         NOTE="$NOTE
-Unity hadn't compiled your latest script changes after ${wait}s, so compile errors weren't checked. Look at .ai/generated/unity-console.md before relying on them."
+Unity hasn't compiled your latest script changes (it didn't start within ${quick}s; give the Editor focus if it's in the background), so compile errors weren't checked. Look at .ai/generated/unity-console.md before relying on them."
         newest=-1; break
       fi
-      sleep 2
+      sleep 1
     done
     if [ "$newest" -ge 0 ]; then
       errs="$(console_errors)"
@@ -351,8 +408,10 @@ $(printf '%s\n' "$errs" | head -n 10)"
   fi
   # 2. serialized fields that were renamed or removed: their saved values
   py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-fields.py" ] || return 0
-  out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)" || return 0
-  first="$(printf '%s\n' "$out" | head -n1)"; rest="$(printf '%s\n' "$out" | tail -n +2)"
+  out="$CHECK_FIELDS"
+  if [ -z "$out" ]; then out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)" || return 0; fi
+  first="${out%%
+*}"; rest="$(printf '%s\n' "$out" | tail -n +2)"
   printf '%s\n' "$rest" | grep -q "aren't checked" && NOTE="$NOTE
 $(printf '%s\n' "$rest" | grep "aren't checked")"
   case "$first" in
@@ -360,7 +419,8 @@ $(printf '%s\n' "$rest" | grep "aren't checked")"
 Serialized fields you renamed or removed still have values saved in scenes, prefabs or assets, and Unity would drop them. Don't add [FormerlySerializedAs]; the kit moves the values:
 $rest" ;;
     UNITY)
-      if bridge_live; then   # Unity applies queued values once the new code has compiled
+      NO_CACHE=1
+      if bridge_live && [ -z "${UNITY_STUCK:-}" ]; then   # Unity applies queued values once the new code has compiled
         start="$(date +%s)"
         while [ -n "$(ls "$AI/.state/migrations/" 2>/dev/null | grep '\.json$')" ] && [ $(( $(date +%s) - start )) -lt "$wait" ]; do sleep 2; done
         out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)"
@@ -398,29 +458,30 @@ lint_names() {  # backticked code names (Class, Class.Member) in the map that ap
   map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' \
     | grep -E '^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*(\(\))?$' | grep -E '[A-Z.]' \
     | grep -vE '\.(cs|json|xml|md|txt|unity|prefab|asset|asmdef|mat|anim|controller|png|jpg|psd|wav|mp3|ogg|ttf|dll|aar|jar|plist|exr|meta)$' \
-    | sed 's/()$//' | sort -u | while IFS= read -r t; do
-      [ -f "$ignore" ] && { grep -qxF -- "$t" "$ignore" || grep -qxF -- "${t%%.*}" "$ignore"; } && continue
-      miss=""
-      for part in $(printf '%s' "$t" | tr '.' ' '); do grep -qxF -- "$part" "$ids" || miss=1; done
-      [ -n "$miss" ] && printf '%s\n' "$t"
-    done
+    | sed 's/()$//' | sort -u | LC_ALL=C awk -v ids="$ids" -v ign="$ignore" '
+      BEGIN { while ((getline l < ids) > 0) known[l] = 1
+              while ((getline l < ign) > 0) { sub(/\r$/, "", l); skip[l] = 1 } }
+      { if ($0 in skip) next
+        n = split($0, part, "."); if (part[1] in skip) next
+        for (i = 1; i <= n; i++) if (!(part[i] in known)) { print; next } }'
   rm -f "$ids"
 }
 
 stale_names() {  # in: FILES[]. map names this change made stale: in a changed script at HEAD, now nowhere in the code
-  local f t part old missing="" hit
+  local f t specs="" missing="" tmp="$AI/.state/old-names.$$"
   is_git || return 0
-  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) old="$old
-$(git -C "$ROOT" show "HEAD:./$f" 2>/dev/null)" ;; esac; done
-  [ -n "$old" ] || return 0
+  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) specs="$specs
+HEAD:./$f" ;; esac; done
+  [ -n "$specs" ] || return 0
   missing="$(lint_names)"; [ -n "$missing" ] || return 0
-  old="$(printf '%s\n' "$old" | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u)"
-  printf '%s\n' "$missing" | while IFS= read -r t; do
-    hit=""
-    for part in $(printf '%s' "$t" | tr '.' ' '); do printf '%s\n' "$old" | grep -qxF -- "$part" && hit=1; done
-    [ -n "$hit" ] || continue
+  # the changed scripts as they were at HEAD (one git process), as a list of identifiers
+  printf '%s\n' "${specs#?}" | git -C "$ROOT" cat-file --batch 2>/dev/null | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp"
+  printf '%s\n' "$missing" | LC_ALL=C awk -v oldf="$tmp" '
+    BEGIN { while ((getline l < oldf) > 0) old[l] = 1 }
+    { n = split($0, part, "."); for (i = 1; i <= n; i++) if (part[i] in old) { print; next } }' | while IFS= read -r t; do
     printf '%s (%s)\n' "$t" "$(map_files | while IFS= read -r m; do grep -qF -- "\`$t" "$m" && printf '%s\n' "${m#"$ROOT"/}"; done | paste -sd, - | sed 's/,/, /g')"
   done
+  rm -f "$tmp"
 }
 
 coverage_rows() {  # "1|0<TAB>path" for each project script, prefab and scene: is it mentioned in the map?
@@ -576,17 +637,87 @@ config() {  # value of KEY=value in .ai/config, or $2 as the default
   printf '%s' "${v:-$2}"
 }
 
+split_change() {  # "path - text" -> p, rest. Unity names often contain " - " ("Nav UI - Canvas.prefab"): use the first
+  # split whose path exists (or existed at HEAD), else the first whose last part has an extension, else the first
+  local s="$1" head="" tail cand q first="" ext=""
+  tail="$s"
+  while :; do
+    case "$tail" in *" - "*) ;; *) break ;; esac
+    head="${head:+$head - }${tail%% - *}"; tail="${tail#* - }"
+    cand="${head#\`}"; cand="${cand%\`}"; q="$(norm_path "$cand")"
+    case "$q" in /*|[a-z]:/*) q="$(to_rel "$q")" ;; *) q="${q#./}" ;; esac
+    [ -z "$first" ] && first="$head|$tail"
+    if [ -e "$ROOT/$q" ] || { is_git && git -C "$ROOT" cat-file -e "HEAD:./$q" 2>/dev/null; }; then p="$head"; rest="$tail"; return 0; fi
+    case "${q##*/}" in *.*) [ -z "$ext" ] && ext="$head|$tail" ;; esac
+  done
+  [ -n "$ext" ] && first="$ext"
+  p="${first%%|*}"; rest="${first#*|}"
+}
+
 is_new_file() {  # not in the last commit (or no git to tell): only new files are suggested for the map
   is_git || return 0
   ! git -C "$ROOT" cat-file -e "HEAD:$(git_prefix)$1" 2>/dev/null
 }
 
+file_stamps() {  # "time size path" of each existing file given (one process)
+  [ $# -eq 0 ] && return 0
+  if [ -z "${STAT_KIND:-}" ]; then
+    if stat -f '%Fm' "$AI" >/dev/null 2>&1; then STAT_KIND=bsd; else STAT_KIND=gnu; fi
+  fi
+  if [ "$STAT_KIND" = bsd ]; then stat -f '%Fm %z %N' -- "$@" 2>/dev/null
+  else stat -c '%.9Y %s %n' -- "$@" 2>/dev/null || stat -c '%Y %s %n' -- "$@" 2>/dev/null; fi
+  return 0
+}
+
+eval_key() {  # what evaluate's answer depends on: the changed files and their times, the map, the changelog, Unity
+  printf '%s %s\n' "$(eval_files_key)" "$(bridge_load; bf compiledAt; printf 'compiled %s ' "$BF"; bf errors; printf 'errors %s ' "$BF"; file_stamps "$CONSOLE" | cksum)"
+}
+
+eval_files_key() {  # the files part of eval_key
+  local f paths=()
+  for f in "${FILES[@]+"${FILES[@]}"}"; do [ -e "$ROOT/$f" ] && paths+=("$ROOT/$f"); done
+  while IFS= read -r f; do paths+=("$f"); done < <(map_files)
+  for f in "$CHANGELOG" "$AI/config" "$AI/lint-ignore.txt" "$AI/.state/guard.json" "$AI/.state/fields.json" \
+           "$AI/.state/migrations" "$AI/.state/compile-gave-up"; do [ -e "$f" ] && paths+=("$f"); done
+  {
+    printf '%s\n' "$MODE $STATE $AGENT_NAME" "${FILES[@]+"${FILES[@]}"}" "--" "${GEN[@]+"${GEN[@]}"}" "--" "$NEWTEXT" "--"
+    git -C "$ROOT" rev-parse HEAD 2>/dev/null
+    ls "$AI/.state/migrations" 2>/dev/null
+    file_stamps "${paths[@]}"
+  } | cksum
+}
+
+read_exact() { local v; v="$(cat "$1" 2>/dev/null; printf x)"; printf '%s' "${v%x}"; }
+
 evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking), NOTE (advice only)
+  # With EVAL_CACHE set (Stop hook, verify): the last answer is reused if nothing it depends on has changed.
+  # Saved under the state after the checks (they may have had Unity compile), if no file changed meanwhile.
+  local cache="$AI/.state/eval-cache" key="" before=""
+  if [ -n "${EVAL_CACHE:-}" ]; then
+    key="$(eval_key)"
+    if [ -f "$cache/key" ] && [ "$(cat "$cache/key" 2>/dev/null)" = "$key" ]; then
+      PROBLEMS="$(read_exact "$cache/problems")"; NOTE="$(read_exact "$cache/note")"
+      return 0
+    fi
+    before="${key%% *}"
+  fi
+  evaluate_now
+  if [ -n "$key" ]; then key="$(eval_key)"; [ "${key%% *}" = "$before" ] || key=""; fi
+  if [ -n "$key" ] && [ -z "${NO_CACHE:-}" ]; then
+    mkdir -p "$cache" 2>/dev/null && printf '%s' "$PROBLEMS" > "$cache/problems" && printf '%s' "$NOTE" > "$cache/note" \
+      && printf '%s\n' "$key" > "$cache/key"
+  else
+    rm -f "$cache/key" 2>/dev/null
+  fi
+  return 0
+}
+
+evaluate_now() {
   local f base e list agent_opt missing=() stale=() unmapped=() eol=()
-  PROBLEMS=""; NOTE=""
+  PROBLEMS=""; NOTE=""; NO_CACHE=""; CHECK_GUARD=""; CHECK_FIELDS=""
   for f in "${FILES[@]+"${FILES[@]}"}"; do
-    base="$(basename "$f")"
-    [ -n "$NEWTEXT" ] && ! printf '%s' "$NEWTEXT" | grep -qF -- "$base" && missing+=("$f")
+    base="${f##*/}"
+    if [ -n "$NEWTEXT" ]; then case "$NEWTEXT" in *"$base"*) ;; *) missing+=("$f") ;; esac; fi
     if [ -e "$ROOT/$f" ]; then
       in_map "$f" || ! is_new_file "$f" || unmapped+=("$f")
       e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
@@ -661,6 +792,7 @@ The map still names code that your change removed or renamed. Update these menti
     while IFS= read -r f; do PROBLEMS="$PROBLEMS
   - $f"; done <<< "$names"
   fi
+  [ ${#FILES[@]} -gt 0 ] && run_checks
   guard_checks
   unity_checks
   PROBLEMS="${PROBLEMS#?}"
@@ -686,7 +818,7 @@ verify() {  # for agents without hooks: check this working tree's uncommitted ch
   while IFS= read -r f; do GEN+=("$f"); done < <(collect_porcelain $GENERATED_GLOBS)
   NEWTEXT=""; [ -f "$CHANGELOG" ] && NEWTEXT="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
   AGENT_NAME="<your tool and model>"
-  evaluate
+  EVAL_CACHE=1 evaluate
   rm -rf "$STATE"
   if [ -z "$PROBLEMS" ]; then
     echo "OK: ${#FILES[@]} changed project file(s), all logged; nothing for the map to fix.${NOTE}"; return 0
@@ -827,7 +959,7 @@ log_entry() {
   local paths=() texts=()
   for a in "${changes[@]}"; do
     case "$a" in
-      *" - "*) p="${a%% - *}"; rest="${a#* - }" ;;
+      *" - "*) split_change "$a" ;;
       *) echo "ai-log: write each change as \"<path> - <what changed>\": $a" >&2; return 1 ;;
     esac
     p="${p#\`}"; p="${p%\`}"; p="$(norm_path "$p")"
@@ -1054,7 +1186,7 @@ check)
   model="$(cat "$STATE/model" 2>/dev/null)"
   case "$FMT" in cursor) AGENT_NAME="Cursor" ;; gemini) AGENT_NAME="Gemini CLI" ;; antigravity) AGENT_NAME="Antigravity" ;; *) AGENT_NAME="Claude Code" ;; esac
   AGENT_NAME="$AGENT_NAME${model:+ ($model)}"
-  evaluate
+  EVAL_CACHE=1 evaluate
 
   [ -z "$PROBLEMS" ] && { stop_passed; exit 0; }
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)

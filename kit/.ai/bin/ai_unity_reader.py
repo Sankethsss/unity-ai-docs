@@ -2,7 +2,7 @@
 
 Shared by ai-unity-facts.py and ai-fields.py.
 """
-import os, re, struct
+import json, os, re, struct, subprocess
 
 
 # ================================================================ reading serialized Unity files
@@ -466,7 +466,15 @@ def is_pptr(v):
 
 
 # ---------------------------------------------------------------- every asset's guid
-def asset_index(root):
+_assets = {}
+
+
+def asset_index(root):   # once per process (the combined checks share it)
+    if root not in _assets: _assets[root] = _asset_index(root)
+    return _assets[root]
+
+
+def _asset_index(root):
     """{guid: project-relative path} of every asset in Assets/, embedded packages and Library/PackageCache.
 
     Package guids are cached in .ai/.state/package-guids.txt (keyed by the PackageCache folder names), and the guid
@@ -544,4 +552,124 @@ def asset_index(root):
             os.replace(tmp, meta_file)
         except OSError:
             pass
+    return out
+
+
+# ---------------------------------------------------------------- files from git, many at once
+class GitFiles:
+    """Reads files from git ("HEAD:./path", ":./path" for the index) through one `git cat-file --batch` process,
+    instead of starting `git show` for each file."""
+
+    def __init__(s, root):
+        s.root, s.proc, s.cache = root, None, {}
+
+    def get(s, spec):
+        if spec in s.cache: return s.cache[spec]
+        data = None
+        try:
+            if s.proc is None:
+                s.proc = subprocess.Popen(["git", "-C", s.root, "cat-file", "--batch"], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            s.proc.stdin.write(spec.encode("utf-8") + b"\n"); s.proc.stdin.flush()
+            head = s.proc.stdout.readline().split()
+            if len(head) == 3 and head[2].isdigit():
+                body = s.proc.stdout.read(int(head[2])); s.proc.stdout.read(1)
+                if head[1] == b"blob": data = body
+            elif not head:
+                raise OSError("git cat-file stopped")
+        except (OSError, ValueError):
+            if s.proc: s.proc.kill()
+            s.proc = None
+            try:   # fall back to one process per file
+                r = subprocess.run(["git", "-C", s.root, "show", spec], capture_output=True)
+                data = r.stdout if r.returncode == 0 else None
+            except OSError:
+                data = None
+        s.cache[spec] = data
+        return data
+
+
+# ---------------------------------------------------------------- what each scene, prefab and asset refers to
+SCAN_VERSION = 1
+_GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")
+_CALL_TXT = re.compile(rb"(?:m_MethodName|functionName): *([A-Za-z_][A-Za-z0-9_]*)")
+_TYPE_TXT = re.compile(rb"m_TargetAssemblyTypeName: *([^,\r\n]+)")
+_scans = {}
+
+
+def _short_type(t):
+    return t.split(",")[0].strip().split(".")[-1].split("+")[-1]
+
+
+def summarize(data, is_meta=False):
+    """-> {"o": own guid (.meta), "g": [guids it refers to], "m": [methods it calls by name (UnityEvents,
+    animation events)], "t": [classes those calls name]}, or {"x": 1} if the file can't be read here."""
+    g, m, t, own = set(), set(), set(), None
+    if is_meta or data[:1] == b"%":
+        g = {x.decode() for x in _GUID_TXT.findall(data)}
+        m = {x.decode() for x in _CALL_TXT.findall(data)}
+        t = {_short_type(x.decode("utf-8", "replace")) for x in _TYPE_TXT.findall(data)}
+        if is_meta:
+            mm = re.search(rb"guid: ([0-9a-f]{32})", data[:512])
+            own = mm.group(1).decode() if mm else None
+            g.discard(own)
+    else:
+        try: res = objects(data)
+        except Exception: res = None
+        if not res: return {"x": 1}
+        ext, objs = res
+        g = {x for x in ext if x} | {x.decode() for x in _GUID_TXT.findall(data)}
+
+        def walk(v):
+            if isinstance(v, dict):
+                for k, x in v.items():
+                    if isinstance(x, str):
+                        if k in ("m_MethodName", "functionName") and x: m.add(x)
+                        elif k == "m_TargetAssemblyTypeName" and x: t.add(_short_type(x))
+                    elif isinstance(x, (dict, list)): walk(x)
+            elif isinstance(v, list):
+                for x in v:
+                    if isinstance(x, (dict, list)): walk(x)
+        for pid, cid, typ, v in objs: walk(v)
+    out = {k: sorted(v) for k, v in (("g", g), ("m", m), ("t", t)) if v}
+    if own: out["o"] = own
+    return out
+
+
+def scan_index(root, files):
+    """{path: summarize()} for the given project-relative files. Kept in .ai/.state/scan-index.json, keyed by each
+    file's size and modification time, so later runs read only the files that changed."""
+    if root in _scans: return _scans[root]
+    path = os.path.join(root, ".ai", ".state", "scan-index.json")
+    can_cache = os.path.isdir(os.path.join(root, ".ai"))
+    old = {}
+    if can_cache:
+        try:
+            j = json.load(open(path, encoding="utf-8"))
+            if j.get("v") == SCAN_VERSION: old = j.get("files", {})
+        except (OSError, ValueError):
+            pass
+    new, out, changed = {}, {}, False
+    for f in files:
+        full = os.path.join(root, f)
+        try: st = os.stat(full)
+        except OSError: continue
+        key = f"{st.st_size}:{st.st_mtime_ns}"
+        hit = old.get(f)
+        if hit and hit[0] == key:
+            summ = hit[1]
+        else:
+            try: summ = summarize(open(full, "rb").read(), f.endswith(".meta"))
+            except OSError: continue
+            changed = True
+        new[f] = [key, summ]; out[f] = summ
+    if can_cache and (changed or len(new) != len(old)):
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + f".{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh: json.dump({"v": SCAN_VERSION, "files": new}, fh, separators=(",", ":"))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    _scans[root] = out
     return out

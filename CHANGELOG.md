@@ -6,6 +6,38 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.15.0 (2026-12-15)
+
+Speed and token use. Measured on mlp-movie (37 scenes, 113 scripts, the Unity Editor open in the background), with identical results before and after.
+
+### Faster
+- **Unity compile wait: 40 s → about 3 s.** `verify` took 54 s, of which 40 s were spent waiting for a compile that never came: Unity hadn't noticed Antigravity's script edits, so every Stop waited the full `UNITY_COMPILE_WAIT`. Now the hook writes `.ai/.state/refresh-request`, and the bridge refreshes and compiles at once (also when a refresh finds nothing new to compile). Tested in the live Editor: picked up and compiled in 2 s. If Unity doesn't start compiling within `UNITY_START_WAIT` (new setting, 12 s), the hook stops waiting, says so, and doesn't wait again for the same scripts.
+- **Guard: 7.4 s → 1.9 s.** What each scene, prefab, asset and `.meta` refers to (guids, methods called by name) is cached in `.ai/.state/scan-index.json`, keyed by each file's size and time, so only files that matter are opened. Each object's calls and references are worked out once per run, and the search for calls into a changed class opens only files that call methods by name. `refs` uses the same cache.
+- **The guard skips what can't break:** no project scan when no file was deleted, no `.meta` changed and no script changed; a class whose method names didn't change (and no saved data changed) isn't searched.
+- **Fields check: 2 s → 1.1 s.** Files are read from git through one `git cat-file --batch` instead of a `git show` per file, and each file is parsed once per class.
+- **One Python process** for the guard and the fields check (`ai-scene.py checks`), sharing the asset index.
+- **Repeat checks are reused:** the Stop hook and `verify` keep their last answer (`.ai/.state/eval-cache/`) and reuse it while the changed files, the map, the changelog and Unity's compile state are the same: 0.3 s.
+- **Fewer processes in the hook script:** the bridge heartbeat, the map and the git check are read once per run; the map-name checks use one `awk` pass instead of a `grep` per name (`lint`: 2.6 s → 0.4 s).
+- Overall `verify`: **54 s → 4.6 s** (7 s when it has Unity compile a change first).
+
+### Fewer tokens
+- **`AGENTS.md` rules block: 8.4 KB → 3.8 KB** (loaded in every session, and copied to the Cursor, Copilot and Windsurf rules). The details (every option, the full list of what the Stop hook and git checks block) moved to `.ai/AGENT_REFERENCE.md`, which agents open when they need it.
+- **`unity-facts.md` starts with a contents list** giving each section's line range, so an agent can read just the section it needs.
+
+### Fixed (from testing 0.15.0 in mlp-movie)
+Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI and Antigravity, a live method rename and scene edit through the open Unity Editor, and commit checks in a separate worktree.
+- **`log` cut paths that contain " - "**, which Unity names often do (`Nav UI - Canvas.prefab` was logged as `Nav UI`). It now uses the split whose path exists (or existed in the last commit), else the one whose name has an extension.
+- **Files Unity creates after the bridge closes a scene weren't reported.** When the bridge opens a scene next to the open one (renaming calls, moving field values, `edit`), Unity can regenerate the open scene's lighting a few seconds later (`Assets/Scenes/Title/LightingData.asset`, `ReflectionProbe-0.exr`). The bridge now looks again 10 s later and logs such files in a changelog entry of their own.
+- **The result cache missed the second Stop** when the first one had Unity compile: the answer is now saved under the state after the checks (Unity's compile time and console).
+- **`refs Class.Method` counted a word inside a string as a code use** (e.g. `"Close"` in a dialog in a plugin). Such lines are now under "Code (by name in a string)" only.
+- **Instances of a deleted prefab were called "prefab instance"** in the guard's report; they now carry the prefab's name.
+- **`ai-unity-facts.py --help` wrote a facts file into a folder named `--help`.** It prints the usage, and refuses a folder without `Assets/`.
+
+### Upgrade note
+- Re-run `install.sh`. The bridge package is updated: Unity picks it up on its next refresh (switch to the Editor once).
+
+---
+
 ## 0.14.0 (2026-12-15)
 
 ### Added

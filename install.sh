@@ -123,9 +123,11 @@ add_config_default REQUIRE_LOG_FOR
 add_config_default IGNORE_CHANGES
 add_config_default UNITY_BRIDGE
 add_config_default UNITY_COMPILE_WAIT
+add_config_default UNITY_START_WAIT
 set_config AGENTS "$AGENTS"
 mkdir -p "$DEST/.ai/templates" "$DEST/.ai/bin"
 cp "$KIT/.ai/templates/"*.md "$DEST/.ai/templates/";            echo "  updated  .ai/templates/"
+cp "$KIT/.ai/AGENT_REFERENCE.md" "$DEST/.ai/AGENT_REFERENCE.md";   echo "  updated  .ai/AGENT_REFERENCE.md"
 cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$KIT/.ai/bin/ai_unity_reader.py" "$KIT/.ai/bin/ai-fields.py" \
    "$KIT/.ai/bin/ai-scene.py" "$KIT/.ai/bin/ai-merge-changelog.py" "$DEST/.ai/bin/"
 chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py" "$DEST/.ai/bin/ai-scene.py" "$DEST/.ai/bin/ai-merge-changelog.py"
