@@ -752,3 +752,17 @@ def upgrades(root, data):
     if not old or not cur: return None
     major = lambda s: tuple(s.split(".")[:2])
     return old if major(old) != major(cur) else None
+
+
+def file_sha1(root, rel):
+    import hashlib
+    try: return hashlib.sha1(open(os.path.join(root, rel), "rb").read()).hexdigest()
+    except OSError: return None
+
+
+def job_stamp(root, files):
+    """What a job for the Unity bridge depends on: the branch and commit, and the content of each file it changes
+    (the bridge waits if any of them differ when it gets to the job)."""
+    out = repo_stamp(root)
+    out["hashes"] = {f: h for f in sorted(set(files)) for h in [file_sha1(root, f)] if h}
+    return out

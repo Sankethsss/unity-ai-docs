@@ -253,7 +253,7 @@ It finds the values saved for the old name and moves them to the new one. Text s
 
 **With Unity open**, the bridge refreshes the project when scripts change on disk while an agent is working (its hooks ran in the last 30 minutes), so it compiles an agent's changes even while you're in another window, and writes the result to `.ai/generated/unity-console.md`. Teammates who don't run an agent keep Unity's normal behaviour (refresh when Unity gets focus), so a branch switch doesn't trigger a background reload. Turn it off entirely in **Tools › AI Docs › Refresh Scripts In Background**.
 
-Jobs queued for the bridge (`edit`, and `calls apply` / `fields apply` for binary files) carry the branch and commit they were made on. If you switch branches before Unity applies them, they wait (a warning in the Console, and a line in the session summary) and are applied when you switch back; delete the file in `.ai/.state/edits/` or `.ai/.state/migrations/` to drop one.
+Jobs queued for the bridge (`edit`, and `calls apply` / `fields apply` for binary files) record the branch, the commit and the content of every file they change. If anything moved before Unity gets to a job (another branch, a reset, a file checked out, stashed, reverted or saved), it waits, with a warning in the Console and a line in the session summary. Jobs older than `JOB_MAX_DAYS` (7) wait too, and one that keeps failing is set aside. `bash .ai/bin/ai-log.sh jobs` shows the queue and its history; `jobs retry <id>` re-queues a job for the files as they are now, `jobs drop <id>` removes it. If Unity stops while applying a job, an edit that adds something (an object, a component, a button call) isn't repeated; it's reported so you can check the scene.
 
 ### Agents without hooks (Codex, Copilot, Windsurf, Aider, others)
 
@@ -380,6 +380,7 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh coverage` | Project scripts, prefabs and scenes the map doesn't mention |
 | `bash .ai/bin/ai-log.sh stats [days]` | How often the checks ran, blocked (and why), were skipped or too slow on this machine, and the commits that skipped them |
 | `bash .ai/bin/ai-log.sh ci [<base>]` | The pull-request check: the whole branch since `<base>` (used by `extras/github-ai-docs.yml`) |
+| `bash .ai/bin/ai-log.sh jobs` | Jobs queued for the Unity Editor, why any of them wait, and their history; `jobs retry <id>`, `jobs drop <id>` |
 | `bash .ai/bin/ai-log.sh warm` | Build the check caches now (done in the background after install and in a new clone) |
 | `bash .ai/bin/ai-log.sh unity-facts` | Regenerate `.ai/generated/unity-facts.md` now |
 | `bash .ai/bin/ai-log.sh split-map` | Move each feature into `.ai/features/<name>.md`; the map becomes an index |

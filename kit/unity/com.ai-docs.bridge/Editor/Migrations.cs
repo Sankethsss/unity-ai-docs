@@ -46,20 +46,25 @@ namespace AiDocs.Bridge
                 try
                 {
                     m = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
-                    var why = Bridge.WrongRepoState(m);
-                    if (why != null)
-                    {
-                        if (warned.Add(file))
-                            Debug.LogWarning("[AI Docs] Not applying " + Str(m, "summary") + " yet: " + why + ". It stays queued and is applied after you switch back; delete " +
-                                             Path.GetFileName(file) + " in .ai/.state/migrations/ to drop it.");
-                        continue;
-                    }
+                    var why = Jobs.Blocked(m);
+                    if (why != null) { Jobs.WarnOnce(file, "Queued change " + Str(m, "summary") + " (" + Path.GetFileName(file) + ")", why); continue; }
+                    // renaming calls and moving values are safe to repeat, so an interrupted attempt is simply run again
+                    if (Jobs.WasInterrupted(file)) Jobs.Log(file, "running again after an interrupted attempt");
+                    var before = Jobs.Take(Jobs.Files(m));
                     List<string> changed, notes;
                     string wait;
                     bool calls = Str(m, "kind") == "calls";
-                    if (calls ? ApplyCalls(m, out changed, out notes, out wait) : Apply(m, out changed, out notes, out wait))
+                    Jobs.Begin(file);
+                    bool ok;
+                    try { ok = calls ? ApplyCalls(m, out changed, out notes, out wait) : Apply(m, out changed, out notes, out wait); }
+                    finally { Jobs.End(file); }
+                    if (ok)
                     {
+                        notes.AddRange(Jobs.RewriteNotes(before));
+                        Jobs.Rechain(before, file);
                         File.Delete(file);
+                        Jobs.Done(file);
+                        Jobs.Log(file, "applied to " + changed.Count + " file(s)" + (notes.Count > 0 ? "; " + string.Join("; ", notes.ToArray()) : ""));
                         warned.Remove(file);
                         if (calls) LogEntry("Renamed the saved calls " + Str(m, "summary"), changed, notes,
                                             "saved button / animation-event calls renamed to the new method name by the AI Docs Bridge", created);
@@ -71,7 +76,7 @@ namespace AiDocs.Bridge
                     }
                     else Warn(file, wait, verbose);
                 }
-                catch (Exception e) { Warn(file, e.GetType().Name + ": " + e.Message, true); }
+                catch (Exception e) { Warn(file, e.GetType().Name + ": " + e.Message, true); Jobs.Failed(file, e.GetType().Name + ": " + e.Message); }
             }
         }
 

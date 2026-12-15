@@ -26,6 +26,10 @@ UNITY_START_WAIT=12
 # making the commit wait: the commit goes through marked "AI-Docs-Skipped: checks timed out", and CI checks it. 0 = no limit.
 COMMIT_CHECK_BUDGET=3
 
+# Jobs queued for the Unity Editor (scene edits, call renames, field moves) older than this many days aren't applied
+# on their own: `bash .ai/bin/ai-log.sh jobs retry <id>` or `jobs drop <id>` decides. 0 = no limit.
+JOB_MAX_DAYS=7
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
 # Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
 AGENTS=claude

@@ -218,7 +218,9 @@ No attribute is ever added to the code. The Stop hook, `verify` and the pre-comm
 While Unity is open it:
 - writes **compile errors and warnings**, and errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md`;
 - **refreshes the project when scripts change on disk while an agent works** (and when a hook asks), so an agent's changes compile without Unity having focus, while teammates without an agent keep Unity's refresh-on-focus (Tools › AI Docs › Refresh Scripts In Background);
-- **applies queued jobs only on their own branch:** after a branch switch they wait until you switch back;
+- **applies a queued job only to the state it was made for** (branch, commit, and the content of each file); otherwise it waits;
+- **manages the job queue:** running marks (no double `create` after a crash), a retry limit, an age limit (`JOB_MAX_DAYS`), a job log, and `ai-log.sh jobs` / `jobs retry` / `jobs drop`;
+- **reports saves that rewrote far more than the change** (a Unity version upgrade, or most of a text file);
 - writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, ask Unity to compile changed scripts and wait for it (up to `UNITY_COMPILE_WAIT`, 40 s; `UNITY_START_WAIT`, 12 s, if Unity doesn't start compiling) and block on errors. With Unity closed or in play mode nothing is waited for;
 - **applies queued field migrations** (feature 14) and **renamed-method calls** (feature 12), and logs them in the changelog;
 - **applies queued scene and prefab edits** (feature 13);

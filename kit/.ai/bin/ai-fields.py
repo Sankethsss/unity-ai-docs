@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades  # noqa: E402
+from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -870,7 +870,8 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
                "values": [{"file": p, "id": str(pid), "path": r["to"], "value": to_json(v)} for p, pid, v, _ in binary],
                "overrides": [{"file": p, "prefab": g, "target": str(tid), "from": ppath, "to": r["to"] + ppath[len(r["field"]):]}
                              for p, g, tid, ppath, val, _ in ov_bin],
-               "reserialize": reserialize, **repo_stamp(ROOT)}
+               "reserialize": reserialize,
+               **job_stamp(ROOT, [p for p, *_ in binary] + [x[0] for x in ov_bin] + list(reserialize))}
         os.makedirs(migrations_dir(), exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + f"-{r['class']}-{r['field']}.json"
         json.dump(mig, open(os.path.join(migrations_dir(), name), "w"), indent=1)

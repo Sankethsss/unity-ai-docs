@@ -37,7 +37,7 @@ Every reference in scenes and prefabs goes through the guid in the asset's `.met
 - `bash .ai/bin/ai-log.sh fix-guid` (no argument) lists missing scripts in scenes and prefabs and the script to repoint them to.
 
 ## Changing scenes and prefabs
-`bash .ai/bin/ai-log.sh edit <scene or prefab> ...` (run it without operations for the list: set a field, wire or unwire a button, add or remove a component, create, delete, rename or (de)activate an object). The Unity Editor makes the change and saves the file, so it works on binary files and can't corrupt them.
+`bash .ai/bin/ai-log.sh edit <scene or prefab> ...` (a binary file saved by an older Unity needs `--allow-upgrade`, since Unity rewrites it; run it without operations for the list: set a field, wire or unwire a button, add or remove a component, create, delete, rename or (de)activate an object). The Unity Editor makes the change and saves the file, so it works on binary files and can't corrupt them.
 
 ## The map
 Edit it only when you added a feature; added, moved, renamed or deleted files; changed how a feature is extended; or something it says is now wrong. A fix inside files the map already lists needs no map edit. Use `.ai/templates/map-feature.md` for new features, write paths in full from `Assets/`, refer to other features by file (`.ai/features/<name>.md`), and update that feature's `Last updated` line.
@@ -57,3 +57,6 @@ They apply to every tool and person: commits that delete or move files the map s
 
 ## Not logged
 `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `.meta`-only changes, and files listed in `IGNORE_CHANGES` in `.ai/config` (Unity rewrites those on its own). Old changelog entries are archived by the hook.
+
+## Jobs for the Unity Editor
+`edit`, and `calls apply` / `fields apply` for binary files, queue jobs that the Unity Editor applies. A job waits if the branch, the commit or one of its files changed since it was queued, or if it is older than `JOB_MAX_DAYS`. `bash .ai/bin/ai-log.sh jobs` lists them and why they wait; `jobs retry <id>` re-queues one for the files as they are now (check the file first), `jobs drop <id>` removes it.

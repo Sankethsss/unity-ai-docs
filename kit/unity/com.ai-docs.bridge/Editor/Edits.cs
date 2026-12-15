@@ -28,7 +28,8 @@ namespace AiDocs.Bridge
             catch (Exception) { return 0; }
         }
 
-        static readonly HashSet<string> waiting = new HashSet<string>();
+        // edits that are safe to run twice (setting a value, a name, active, removing): repeated after an interruption
+        static readonly HashSet<string> Again = new HashSet<string> { "set", "active", "rename", "unwire", "remove-component", "delete" };
 
         internal static void ApplyAll()
         {
@@ -41,15 +42,30 @@ namespace AiDocs.Bridge
                 try
                 {
                     var e = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
-                    var why = Bridge.WrongRepoState(e);
-                    if (why != null)
+                    var why = Jobs.Blocked(e);
+                    if (why != null) { Jobs.WarnOnce(file, "Edit " + id, why); continue; }
+                    // Unity stopped while applying it last time: an edit that adds something (an object, a component, a
+                    // button call) may already be there, so it isn't repeated
+                    if (Jobs.WasInterrupted(file) && Again.Contains(Str(e, "op")) == false)
                     {
-                        if (waiting.Add(file))
-                            Debug.LogWarning("[AI Docs] Edit " + id + " waits: " + why + ". It is applied after you switch back; delete " +
-                                             Path.GetFileName(file) + " in .ai/.state/edits/ to drop it.");
-                        continue;
+                        ok = false;
+                        message = "interrupted: Unity stopped while applying `" + Str(e, "op") + "` to `" + Str(e, "file") + "`, and that operation isn't safe to repeat. " +
+                                  "Look at the scene (`bash .ai/bin/ai-log.sh scene ...`) and queue the edit again if it's missing";
+                        Jobs.End(file);
                     }
-                    ok = Apply(e, out message);
+                    else
+                    {
+                        var before = Jobs.Take(Jobs.Files(e));
+                        Jobs.Begin(file);
+                        try { ok = Apply(e, out message); }
+                        finally { Jobs.End(file); }
+                        if (ok)
+                        {
+                            var notes = Jobs.RewriteNotes(before);
+                            if (notes.Count > 0) message += ". " + string.Join(". ", notes.ToArray());
+                            Jobs.Rechain(before, file);
+                        }
+                    }
                 }
                 catch (Exception ex) { ok = false; message = ex.GetType().Name + ": " + ex.Message; }
                 try
@@ -59,6 +75,8 @@ namespace AiDocs.Bridge
                     File.Delete(file);
                 }
                 catch (Exception) { }
+                Jobs.Done(file);
+                Jobs.Log(file, (ok ? "applied: " : "failed: ") + message);
                 if (ok) Debug.Log("[AI Docs] Edit: " + message);
                 else Debug.LogWarning("[AI Docs] Edit failed: " + message);
             }

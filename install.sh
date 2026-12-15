@@ -126,6 +126,7 @@ add_config_default UNITY_BRIDGE
 add_config_default UNITY_COMPILE_WAIT
 add_config_default UNITY_START_WAIT
 add_config_default COMMIT_CHECK_BUDGET
+add_config_default JOB_MAX_DAYS
 set_config AGENTS "$AGENTS"
 # Before 0.16.0, guard accept / fields rename / fields drop were kept per machine: move them into .ai/checks.json (committed)
 if [ -f "$DEST/.ai/.state/guard.json" ] || [ -f "$DEST/.ai/.state/fields.json" ]; then

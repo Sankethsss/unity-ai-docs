@@ -852,7 +852,7 @@ section "bridge"
 if ! skip; then
   P=$(new_project bridge); install_kit "$P"
   has  "installer adds the Unity bridge package"   "$(cat "$P.install.log")" "Packages/com.ai-docs.bridge"
-  equals "package ships its .meta files"           "$(find "$P/Packages/com.ai-docs.bridge" -name '*.meta' | wc -l | tr -d ' ')" "8"
+  equals "package ships its .meta files"           "$(find "$P/Packages/com.ai-docs.bridge" -name '*.meta' | wc -l | tr -d ' ')" "9"
   has  "unity console file is git-ignored"         "$(cat "$P/.gitignore")" ".ai/generated/unity-console.md"
   equals "the kit's package needs no log entry"    "$(cli "$P" verify | head -c 3)" "OK:"
   ( cd "$P" && git add -A && git commit -qm kit )
@@ -1541,7 +1541,7 @@ if ! skip; then
   has  "...and the commit"                           "$(cat "$j")" "\"head\": \"$(git -C "$P" rev-parse HEAD)\""
   printf '{"time": 1, "pid": 0}\n' > "$P/.ai/.state/unity-bridge.json"
   ( cd "$P" && git checkout -q -b other )
-  has  "on another branch: listed as waiting"        "$(cli "$P" brief)" "Waiting for another branch"
+  has  "on another branch: listed as waiting"        "$(cli "$P" brief)" "queued on branch main; the project is on other"
   ( cd "$P" && git checkout -q - ); rm -f "$P/.ai/.state/edits/"*.json "$P/.ai/.state/unity-bridge.json"
   # a binary file saved by an older Unity: edit asks before upgrading it
   printf 'm_EditorVersion: 6000.0.68f1\n' > "$P/ProjectSettings/ProjectVersion.txt"
@@ -1575,6 +1575,37 @@ open(sys.argv[1],'wb').write(h)" "$P/Assets/Scenes/Old.unity"
   has  "committed entry shows its commit"             "$out" "Cached ($(git -C "$P" rev-parse --short HEAD))"
   has  "...and is cached"                             "$(cat "$P/.ai/.state/entry-commits.tsv")" "Cached"
   hasnt "uncommitted entry isn't looked up"           "$(cat "$P/.ai/.state/entry-commits.tsv")" "Not yet"
+fi
+
+section "jobs"
+if ! skip; then
+  P=$(new_project jobsq); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  printf '{"time": 1, "pid": 0}\n' > "$P/.ai/.state/unity-bridge.json"   # Unity "was open once" (the summary shows jobs)
+  cli "$P" edit Level1 active "Canvas" false >/dev/null 2>&1
+  j="$(ls "$P/.ai/.state/edits/"*.json | head -n1)"; id="$(basename "$j" .json)"
+  has  "a queued job records its file's content"     "$(cat "$j")" "\"Assets/Scenes/Level1.unity\": \"$(python3 -c "import hashlib,sys;print(hashlib.sha1(open(sys.argv[1],'rb').read()).hexdigest())" "$P/Assets/Scenes/Level1.unity")\""
+  has  "jobs lists it as waiting for Unity"          "$(cli "$P" jobs)" "$id (edit"
+  hasnt "...and the summary doesn't flag it"         "$(cli "$P" brief)" "won't be applied on their own"
+  printf '\n' >> "$P/Assets/Scenes/Level1.unity"
+  has  "file changed after queueing: jobs says so"   "$(cli "$P" jobs)" "\`Assets/Scenes/Level1.unity\` changed since it was queued"
+  has  "...and the session summary"                  "$(cli "$P" brief)" "Queued Unity jobs that won't be applied on their own"
+  cli "$P" jobs retry "$id" >/dev/null
+  has  "jobs retry takes the file as it is now"      "$(cli "$P" jobs)" "waits for the Unity Editor"
+  python3 - "$j" <<'PY'
+import json,sys; j=json.load(open(sys.argv[1])); j["created"]="2020-01-01 10:00:00"; json.dump(j,open(sys.argv[1],"w"))
+PY
+  has  "an old job isn't applied on its own"         "$(cli "$P" jobs)" "older than 7 days (JOB_MAX_DAYS)"
+  printf 'JOB_MAX_DAYS=0\n' >> "$P/.ai/config"
+  hasnt "JOB_MAX_DAYS=0: no age limit"               "$(cli "$P" jobs)" "older than"
+  touch "$j.running"
+  has  "an interrupted job is shown as such"         "$(cli "$P" jobs)" "interrupted while Unity applied it"
+  rm -f "$j.running"; mv "$j" "$j.failed"
+  has  "a job set aside after failures is listed"    "$(cli "$P" jobs)" "set aside after failing repeatedly"
+  cli "$P" jobs retry "$id" >/dev/null
+  [ -f "$j" ] && [ ! -f "$j.failed" ] && ok "jobs retry puts it back in the queue" || bad "jobs retry puts it back in the queue"
+  cli "$P" jobs drop "$id" >/dev/null
+  [ ! -f "$j" ] && ok "jobs drop removes it" || bad "jobs drop removes it"
+  has  "...and the log records it"                   "$(cat "$P/.ai/.state/jobs.log")" "dropped by hand"
 fi
 
 # ---------------------------------------------------------------- summary

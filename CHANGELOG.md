@@ -6,6 +6,27 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.18.0 (2026-12-15)
+
+Production readiness of the jobs the Unity bridge applies: an agent's queued change must never land on the wrong project state, run twice, or rewrite more than it says.
+
+### Added
+- **File-level checks for queued jobs.** Besides the branch and commit, every job (`edit`, `calls apply` and `fields apply` for binary files) records the content hash of each file it changes. If one of them changed before Unity gets to the job (a checkout, stash, revert, or someone saving the scene), the job waits instead of applying to a file the agent never saw. When one job applies, later jobs on the same file are updated to expect its result, so several edits queued in a row still apply in order.
+- **Job lifecycle:**
+  - a job being applied is marked (`<job>.running`); if Unity crashes or quits mid-way, an edit that adds something (`create`, `add-component`, `wire`) isn't run again, so nothing is duplicated, and is reported instead; edits that are safe to repeat, call renames and field moves are run again;
+  - a job that keeps throwing is set aside (`<job>.json.failed`) after 5 attempts instead of retried forever;
+  - jobs older than `JOB_MAX_DAYS` (new setting, 7 days; 0 = no limit) aren't applied on their own;
+  - every step is logged in `.ai/.state/jobs.log`;
+  - **`ai-log.sh jobs`** lists the queue, why each job waits, and the history; `jobs retry <id>` re-queues a job for the files as they are now; `jobs drop <id>` removes it. The session summary lists jobs that won't run on their own.
+- **Saves that rewrote far more than the change are reported.** After applying a job, the bridge compares each file with its copy from before: a binary file whose Unity version changed, or a text file where most lines changed, is named in the edit's result and the changelog entry. The version check before queueing (0.17.0) only catches binary files from an older major version; this catches any upgrade, text files included.
+
+Tested in a Unity 6 batch run: two edits on one scene applied in order; an edit whose scene changed after queueing waited; an interrupted `create` was reported and not repeated, an interrupted `active` was applied; a Unity 5.6 scene edited with `--allow-upgrade` was reported as rewritten; a call rename applied through the same checks.
+
+### Upgrade note
+- Re-run `install.sh` (it adds `JOB_MAX_DAYS` to `.ai/config`). Unity picks up the updated bridge on its next refresh. Jobs queued by older versions have no file hashes and are applied as before.
+
+---
+
 ## 0.17.0 (2026-12-15)
 
 Rough edges found in two reviews of the kit.

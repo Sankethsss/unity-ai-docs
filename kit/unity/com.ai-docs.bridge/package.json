@@ -1,6 +1,6 @@
 {
   "name": "com.ai-docs.bridge",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "displayName": "AI Docs Bridge",
   "description": "Editor-only helper for the Agentic Documentation kit: writes compile errors and Editor errors to .ai/generated/unity-console.md, refreshes scripts in the background, applies queued serialized-field migrations and writes .ai/generated/unity-editor-facts.md. Does nothing in builds.",
   "unity": "2019.4"

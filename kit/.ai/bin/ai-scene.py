@@ -14,7 +14,8 @@ import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
-                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades)
+                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
+                              file_sha1)
 
 
 def _one_line_errors(kind, err, tb):   # never dump a traceback into an agent's context
@@ -1292,7 +1293,7 @@ def calls(args):
             d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
             m = {"version": 1, "kind": "calls", "created": time.strftime("%Y-%m-%d %H:%M"), "summary": f"{cls}.{old} → {new}",
                  "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files,
-                 **repo_stamp(ROOT)}
+                 **job_stamp(ROOT, bin_files)}
             json.dump(m, open(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), "w"), indent=1)
             queued += bin_files
         st.get("renames", {}).pop(f"{cls}.{old}", None)
@@ -1536,7 +1537,7 @@ def edit(args):
     os.makedirs(edits_dir(), exist_ok=True)
     eid = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-{os.getpid() % 1000:03d}"
     q = {"version": 1, "id": eid, "file": f, "op": op, "path": rest[0].strip("/"), "args": rest[1:],
-         "created": time.strftime("%Y-%m-%d %H:%M"), **repo_stamp(ROOT)}
+         "created": time.strftime("%Y-%m-%d %H:%M:%S"), **job_stamp(ROOT, [f])}
     json.dump(q, open(os.path.join(edits_dir(), eid + ".json"), "w"), indent=1)
     desc = f"{op} {' '.join(json.dumps(a) if ' ' in a else a for a in rest)} in `{f}`"
     if not bridge_live():
@@ -1579,6 +1580,116 @@ def edit_status():
     if q and not bridge_live(): print("Unity isn't open: queued edits are applied when it is.")
     return 0
 
+# ---------------------------------------------------------------- the queue of jobs for the Unity bridge
+JOB_DIRS = (("edits", "edit"), ("migrations", "change"))
+
+
+def job_files():
+    """[(path, kind, failed?)] of every queued or set-aside job."""
+    out = []
+    for d, kind in JOB_DIRS:
+        full = os.path.join(ROOT, ".ai", ".state", d)
+        for f in sorted(os.listdir(full)) if os.path.isdir(full) else []:
+            if f.endswith(".result.json"): continue
+            if f.endswith(".json") or f.endswith(".json.failed"):
+                out.append((os.path.join(full, f), kind, f.endswith(".failed")))
+    return out
+
+
+def max_job_days():   # the last JOB_MAX_DAYS= line wins, as for every setting in .ai/config
+    days = 7
+    try:
+        for line in open(os.path.join(ROOT, ".ai", "config")):
+            if line.startswith("JOB_MAX_DAYS="):
+                try: days = int(line.split("=", 1)[1].strip().strip('"\''))
+                except ValueError: pass
+    except OSError:
+        pass
+    return days
+
+
+def job_state(path, failed):
+    """-> (job dict, problem or "") for one job, the way the bridge will see it."""
+    try: j = json.load(open(path))
+    except (OSError, ValueError): return {}, "unreadable"
+    if failed: return j, "set aside after failing repeatedly (see the log)"
+    if os.path.exists(path + ".running"): note = "interrupted while Unity applied it; "
+    else: note = ""
+    cur = repo_stamp(ROOT)
+    if j.get("branch") and cur.get("branch") != j.get("branch"):
+        return j, note + f"queued on branch {j['branch']}; the project is on {cur.get('branch') or 'a detached HEAD'}"
+    if j.get("head") and cur.get("head") and j["head"] != cur["head"]:
+        r = subprocess.run(["git", "-C", ROOT, "merge-base", "--is-ancestor", j["head"], cur["head"]], capture_output=True)
+        if r.returncode == 1: return j, note + "its commit is no longer in this branch's history"
+    try:
+        when = time.mktime(time.strptime(j.get("created", ""), "%Y-%m-%d %H:%M:%S" if j.get("created", "").count(":") == 2 else "%Y-%m-%d %H:%M"))
+        days = max_job_days()
+        if days > 0 and time.time() - when > days * 86400: return j, note + f"older than {days} days (JOB_MAX_DAYS)"
+    except ValueError:
+        pass
+    for f, h in (j.get("hashes") or {}).items():
+        now = file_sha1(ROOT, f)
+        if now != h: return j, note + f"`{f}` " + ("is missing" if now is None else "changed") + " since it was queued"
+    return j, note.rstrip("; ")
+
+
+def job_label(j, path):
+    if "op" in j: return f"{j.get('op')} {' '.join(map(str, [j.get('path', '')] + list(j.get('args', []))))} in `{j.get('file')}`"
+    return f"{j.get('summary', '?')} in " + ", ".join(f"`{f}`" for f in sorted(j.get("hashes") or {}) or j.get("files", []))
+
+
+def job_id(path): return os.path.basename(path).split(".json")[0]
+
+
+def jobs(args):
+    if args[:1] == ["--brief"]:   # for the session summary: only jobs that won't run on their own
+        lines = []
+        for path, kind, failed in job_files():
+            j, why = job_state(path, failed)
+            if why: lines.append(f"  - {job_id(path)}: {job_label(j, path)}: {why}")
+        if lines:
+            print("Queued Unity jobs that won't be applied on their own (`bash .ai/bin/ai-log.sh jobs` for details; `jobs retry <id>` or `jobs drop <id>`):")
+            print("\n".join(lines[:8]))
+        return 0
+    if args[:1] in (["retry"], ["drop"]) and len(args) > 1:
+        found = [x for x in job_files() if job_id(x[0]) == args[1]]
+        if not found: print(f"No queued job `{args[1]}`. `bash .ai/bin/ai-log.sh jobs` lists them."); return 1
+        path, kind, failed = found[0]
+        for side in (".running", ".failures"):
+            try: os.remove(path + side)
+            except OSError: pass
+        if args[0] == "drop":
+            os.remove(path); print(f"Dropped {args[1]}."); log_job(path, "dropped by hand"); return 0
+        j = json.load(open(path))
+        files = list((j.get("hashes") or {}).keys()) or ([j["file"]] if j.get("file") else j.get("files", []))
+        j.update(created=time.strftime("%Y-%m-%d %H:%M:%S"), **job_stamp(ROOT, files))
+        new = path[:-len(".failed")] if failed else path
+        json.dump(j, open(new, "w"), indent=1)
+        if failed: os.remove(path)
+        log_job(new, "retry: queued again for the files as they are now")
+        print(f"Queued {args[1]} again, for the files as they are now: {job_label(j, new)}."); return 0
+    entries = job_files()
+    if not entries: print("No queued jobs for the Unity Editor.")
+    for path, kind, failed in entries:
+        j, why = job_state(path, failed)
+        print(f"- {job_id(path)} ({kind}, queued {j.get('created', '?')}): {job_label(j, path)}: " + (why or "waits for the Unity Editor"))
+    logf = os.path.join(ROOT, ".ai", ".state", "jobs.log")
+    if os.path.exists(logf):
+        lines = open(logf, encoding="utf-8", errors="replace").read().splitlines()[-12:]
+        if lines:
+            print("\nRecent job history (.ai/.state/jobs.log):")
+            for l in lines: print("  " + l.replace("\t", "  "))
+    return 0
+
+
+def log_job(path, what):
+    try:
+        with open(os.path.join(ROOT, ".ai", ".state", "jobs.log"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\t" + job_id(path) + "\t" + what + "\n")
+    except OSError:
+        pass
+
+
 def checks(args):
     """The guard, then "=== fields" and the fields check (ai-fields.py check), in one process: the Stop hook and
     verify need both. A part that fails prints ERROR instead."""
@@ -1617,6 +1728,7 @@ if __name__ == "__main__":
     if cmd == "refs": sys.exit(refs(rest))
     if cmd == "guard": sys.exit(guard(rest))
     if cmd == "checks": sys.exit(checks(rest))
+    if cmd == "jobs": sys.exit(jobs(rest))
     if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast
         scanned(project_files()); index(); sys.exit(0)
     if cmd == "calls": sys.exit(calls(rest))

@@ -78,7 +78,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|jobs|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -351,7 +351,7 @@ guard_checks() {  # adds to PROBLEMS / NOTE: what the change broke (ai-scene.py 
 Your change breaks references that Unity only reports at runtime (or not at all). Fix these:
 $body" ;;
     UNITY) NO_CACHE=1; NOTE="$NOTE
-Waiting for the Unity Editor (open it and it finishes these; commits are blocked until then):
+Waiting for the Unity Editor (open it and it finishes these; commits are blocked until then; \`bash .ai/bin/ai-log.sh jobs\` shows the queue):
 $body" ;;
   esac
   [ -n "$notes" ] && NOTE="$NOTE
@@ -952,17 +952,12 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
   return 1
 }
 
-queued_elsewhere() {  # jobs for the Unity bridge that were queued on another branch: they wait until you switch back
-  local f b cur list=""
-  is_git || return 0
-  cur="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null)"
-  for f in "$AI/.state/migrations/"*.json "$AI/.state/edits/"*.json; do
-    [ -f "$f" ] || continue; case "$f" in *.result.json) continue ;; esac
-    b="$(sed -n 's/.*"branch": *"\([^"]*\)".*/\1/p' "$f" | head -n1)"
-    [ -n "$b" ] && [ "$b" != "$cur" ] && list="$list
-  - ${f#"$AI/.state/"} (queued on $b)"
+queued_elsewhere() {  # queued Unity jobs that won't run on their own: another branch, changed files, too old, failed
+  local f any="" py
+  for f in "$AI/.state/migrations/"*.json* "$AI/.state/edits/"*.json*; do
+    [ -f "$f" ] || continue; case "$f" in *.result.json) continue ;; esac; any=1; break
   done
-  [ -n "$list" ] && printf 'Waiting for another branch (the Unity bridge applies them only there; delete one to drop it):%s\n' "$list"
+  [ -n "$any" ] && py="$(python_cmd)" && "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" jobs --brief 2>/dev/null
   return 0
 }
 
@@ -1486,7 +1481,7 @@ verify)
   verify || exit 1
   ;;
 
-scene|refs|guard|calls|fix-guid|edit)
+scene|refs|guard|calls|fix-guid|edit|jobs)
   cmd="$MODE"; [ "$cmd" = scene ] && cmd=outline
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
