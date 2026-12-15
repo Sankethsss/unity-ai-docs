@@ -6,6 +6,34 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.13.0 (2026-12-15)
+
+### Added
+- **Guard: references a change breaks** (`ai-log.sh guard`; the Stop hook, `verify` and pre-commit run it). Compared with the last commit or what is staged:
+  - `.meta` files: deleted while the asset stays, guid changed, asset moved without its `.meta`. At commit time, a new file or folder whose `.meta` exists but isn't staged is blocked; one Unity hasn't made a `.meta` for yet gets a warning.
+  - Deleted assets that scenes, prefabs, assets or Build Settings still use, listed with the `refs` search. `guard accept <path>` if they should break.
+  - Renamed or removed methods that buttons (UnityEvents) or animation events still call by name, including calls into a changed class that name a method it no longer has. Calls already broken before the change are notes, not blocks. On mlp-movie it found three Title buttons that call `Settings.Close` and `Settings.MoreApps`, which `Settings` hasn't had since before the last commit.
+- **`calls apply` / `calls rename`**: rename the saved calls of a renamed method. Text scenes, prefabs, animations and model import settings are rewritten at once; binary files are queued for the bridge, which renames them once the new code compiles and logs it.
+- **`fix-guid`**: put an asset's old guid back (or restore the `.meta` of a file moved without it); list missing scripts with the script that declares the fields they saved; repoint missing scripts to a script, in text files and in binary ones (the guid in the reference table is replaced in place). On mlp-movie it lists `AgeGate` on 4 prefabs under an old guid with the command to fix it.
+- **`edit`: change scenes and prefabs through the Unity Editor**: `set` a field, `wire` / `unwire` a button or other UnityEvent (with an argument), `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. The bridge applies the edits with Unity's API and saves the file, so binary files work; with Unity open the command waits for the result. Tested on a binary Unity 6 scene and prefab, in batch mode and in a running Editor.
+
+### Changed
+- **Faster asset lookups:** the guid of every `.meta` file is cached in `.ai/.state/meta-guids.tsv` (re-read only when the file changes), shared by the facts generator, `scene`, `refs` and the guard. On mlp-movie a lookup takes 0.4 s instead of 8 s.
+- The bridge's heartbeat counts pending edits; hooks also check that Unity's process is still running (not on Windows), so a finished batch run isn't taken for an open Editor.
+- `AGENTS.md`: rules for renamed methods (`calls apply`), moving files with their `.meta` (`fix-guid`), and changing scenes with `edit`; the Stop hook and git checks list the guard.
+
+### Fixed (found by redoing mlp-movie's title-button refactor with this version, with the Unity Editor open)
+- The bridge now names files Unity creates while it saves a scene. Saving an older scene in Unity 6 moves its lighting settings into a new `<Scene>Settings.lighting` asset; the bridge's changelog entry and the `edit` result list it, so the agent isn't asked about a file it never saw.
+- The guard's notes (calls that were already broken) have their own heading in the Stop hook and `verify`, instead of running on from the "not in the map" list.
+- `refs Class.Method` no longer lists files that only have the class attached ("mentions its guid").
+- A failed `wire` lists the methods the target component has.
+- `install.sh --agents` says when it leaves out tools the project had (their files stay but are no longer updated).
+
+### Upgrade note
+- Re-run `install.sh` without `--agents` (the bridge gets `Edits.cs`; Unity picks it up on its next refresh).
+
+---
+
 ## 0.12.0 (2026-12-14)
 
 ### Added

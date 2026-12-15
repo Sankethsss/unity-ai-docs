@@ -102,6 +102,13 @@ AGENTS="${AGENTS:-claude}"; [ "$AGENTS" = all ] && AGENTS="$ALL_AGENTS"
 for a in ${AGENTS//,/ }; do
   case ",$ALL_AGENTS," in *",$a,"*) ;; *) echo "unknown agent '$a' (choose from: $ALL_AGENTS, all)"; exit 1 ;; esac
 done
+SAVED_AGENTS="$(grep -E '^AGENTS=' "$DEST/.ai/config" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d ' ' || true)"
+if [ -n "$AGENTS_ARG" ] && [ -n "$SAVED_AGENTS" ]; then
+  dropped=""; for a in ${SAVED_AGENTS//,/ }; do case ",$AGENTS," in *",$a,"*) ;; *) dropped="$dropped${dropped:+,}$a" ;; esac; done
+  if [ -n "$dropped" ]; then
+    echo "  note:    --agents leaves out $dropped, which this project had (their files stay but are no longer updated). To keep them: --agents $SAVED_AGENTS,$AGENTS"
+  fi
+fi
 has_agent() { case ",$AGENTS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 echo "  agents:  $AGENTS"
 AG="$(mktemp)"; sed "s/KIT_VERSION/$NEW/" "$KIT/AGENTS.md" > "$AG"   # rules block, stamped with the version

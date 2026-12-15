@@ -2,7 +2,8 @@
 // - .ai/generated/unity-console.md: compile errors and warnings, and errors/exceptions logged in the Editor
 // - .ai/.state/unity-bridge.json: a heartbeat, so the kit's hooks know Unity is open and when it last compiled
 // - refreshes the project when scripts change on disk, even while Unity is in the background
-// - applies the serialized-field migrations queued in .ai/.state/migrations/ (see Migrations.cs)
+// - applies the serialized-field migrations and renamed-method calls queued in .ai/.state/migrations/ (Migrations.cs)
+// - applies the scene and prefab edits queued in .ai/.state/edits/ by `ai-log.sh edit` (Edits.cs)
 // - writes .ai/generated/unity-editor-facts.md (see EditorFacts.cs)
 // Part of the Agentic Documentation kit. Editor only: nothing of it goes into a build.
 using System;
@@ -23,6 +24,28 @@ namespace AiDocs.Bridge
         internal static string AiPath(string rel) { return Path.Combine(Path.Combine(Root, ".ai"), rel); }
         internal static bool Enabled { get { return Directory.Exists(Path.Combine(Root, ".ai")); } }
 
+        // Files next to a scene and in its folder (Scene/LightingData.asset, ...). Saving a scene can create some: Unity 6
+        // moves lighting settings into "<Scene>Settings.lighting" the first time it saves an older scene.
+        internal static List<string> FilesNear(string scenePath)
+        {
+            var list = new List<string>();
+            try
+            {
+                var dir = Path.Combine(Root, Path.GetDirectoryName(scenePath) ?? "");
+                var sub = Path.Combine(dir, Path.GetFileNameWithoutExtension(scenePath));
+                if (Directory.Exists(dir)) list.AddRange(Directory.GetFiles(dir));
+                if (Directory.Exists(sub)) list.AddRange(Directory.GetFiles(sub, "*", SearchOption.AllDirectories));
+            }
+            catch (Exception) { }
+            return list.Where(f => !f.EndsWith(".meta"))
+                       .Select(f => f.Substring(Root.Length + 1).Replace('\\', '/')).ToList();
+        }
+
+        internal static List<string> Created(List<string> before, string scenePath)
+        {
+            return before == null ? new List<string>() : FilesNear(scenePath).Except(before).ToList();
+        }
+
         const string StampKey = "AiDocs.CompiledAt", MessagesKey = "AiDocs.CompileMessages";
         const string RefreshPref = "AiDocs.BackgroundRefresh";
         const int MaxLogs = 30, MaxWarnings = 20;
@@ -30,9 +53,9 @@ namespace AiDocs.Bridge
         static readonly List<CompilerMessage> compileMessages = new List<CompilerMessage>();
         static readonly object logLock = new object();
         static readonly List<string> logs = new List<string>();
-        static volatile bool logsDirty, scriptsChanged, migrationsChanged;
-        static double nextBeat, nextLogWrite, nextMigrationTry;
-        static FileSystemWatcher scriptWatcher, migrationWatcher;
+        static volatile bool logsDirty, scriptsChanged, migrationsChanged, editsChanged;
+        static double nextBeat, nextLogWrite, nextMigrationTry, nextEditTry;
+        static FileSystemWatcher scriptWatcher, migrationWatcher, editWatcher;
         static bool started;
 
         static Bridge()
@@ -179,7 +202,7 @@ namespace AiDocs.Bridge
                        (EditorApplication.isCompiling ? "true" : "false") + ", \"playing\": " +
                        (EditorApplication.isPlayingOrWillChangePlaymode ? "true" : "false") + ", \"errors\": " + ErrorCount() + ", \"compiledAt\": " +
                        (SessionState.GetString(StampKey, "") == "" ? "0" : SessionState.GetString(StampKey, "")) +
-                       ", \"pendingMigrations\": " + Migrations.PendingCount() + "}\n";
+                       ", \"pendingMigrations\": " + Migrations.PendingCount() + ", \"pendingEdits\": " + Edits.PendingCount() + "}\n";
             try
             {
                 var path = AiPath(Path.Combine(".state", "unity-bridge.json"));
@@ -208,6 +231,12 @@ namespace AiDocs.Bridge
                 FileSystemEventHandler m = (s, e) => migrationsChanged = true;
                 migrationWatcher.Created += m; migrationWatcher.Changed += m;
                 migrationWatcher.EnableRaisingEvents = true;
+                var edir = AiPath(Path.Combine(".state", "edits"));
+                Directory.CreateDirectory(edir);
+                editWatcher = new FileSystemWatcher(edir, "*.json");
+                FileSystemEventHandler ed = (s, e) => { if (!e.Name.EndsWith(".result.json")) editsChanged = true; };
+                editWatcher.Created += ed; editWatcher.Changed += ed;
+                editWatcher.EnableRaisingEvents = true;
             }
             catch (Exception) { }
         }
@@ -243,6 +272,12 @@ namespace AiDocs.Bridge
                 nextMigrationTry = now + 30;
                 Migrations.ApplyAll();
             }
+            if ((editsChanged || now >= nextEditTry) && !Busy)
+            {
+                editsChanged = false;
+                nextEditTry = now + 5;
+                Edits.ApplyAll();
+            }
             EditorFacts.Tick(now);
         }
 
@@ -268,6 +303,7 @@ namespace AiDocs.Bridge
             if (!EditorUtility.scriptCompilationFailed) SaveCompile(new CompilerMessage[0]);
             WriteConsole();
             Migrations.ApplyAll(true);
+            Edits.ApplyAll();
             EditorFacts.Write();
             Beat();
         }

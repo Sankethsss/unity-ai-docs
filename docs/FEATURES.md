@@ -19,15 +19,17 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 | 9 | [Missing scripts and broken references](#9-missing-scripts-and-broken-references) | "Missing (Mono Script)" and deleted assets, with object paths | Part of the facts |
 | 10 | [Scene outline](#10-scene-outline-scene) | A scene's or prefab's objects, components, field values, button calls, prefab overrides | Agents run it |
 | 11 | [What uses this](#11-what-uses-this-refs) | Everything that uses a script, method, prefab, scene or asset | Before renaming, moving or deleting |
-| 12 | [Serialized-field renames](#12-serialized-field-renames-without-formerlyserializedas) | Renames without `[FormerlySerializedAs]`; saved values move with the field | When a field is renamed or removed |
-| 13 | [Unity Editor bridge](#13-unity-editor-bridge) | Compile errors, Editor errors and Editor settings for agents; background compile | While Unity is open |
-| 14 | [Map checks](#14-map-checks-lint-stale-coverage) | Broken paths and names, out-of-date sections, unmapped files | On demand, at session start, at commit |
-| 15 | [Git checks](#15-git-checks) | The same rules for every tool and person, at commit time | Every commit |
-| 16 | [Support for many AI tools](#16-support-for-many-ai-tools) | One set of rules for Claude Code, Cursor, Gemini, Codex, Copilot, Windsurf, Aider | Install time |
-| 17 | [Slash commands](#17-slash-commands-map-project-and-docs-check) | `/map-project` and `/docs-check` | When you run them |
-| 18 | [Install, upgrade, uninstall](#18-install-upgrade-uninstall) | One script, safe to re-run, keeps your own files | When you run it |
-| 19 | [Fail-safe design](#19-fail-safe-design) | Hooks can never break or loop a session | Always |
-| 20 | [Tests, CI and benchmark](#20-tests-ci-and-benchmark) | Proof it works, and whether it saves tokens | Kit maintainers |
+| 12 | [Guard](#12-guard-references-a-change-breaks) | `.meta` mistakes, deleted assets in use, renamed methods buttons still call; fixes for each | Stop hook, verify, commit |
+| 13 | [Scene and prefab edits](#13-scene-and-prefab-edits-edit) | Set fields, wire buttons, add components and objects through the Unity Editor, binary files too | Agents run it |
+| 14 | [Serialized-field renames](#14-serialized-field-renames-without-formerlyserializedas) | Renames without `[FormerlySerializedAs]`; saved values move with the field | When a field is renamed or removed |
+| 15 | [Unity Editor bridge](#15-unity-editor-bridge) | Compile errors, Editor errors and Editor settings for agents; background compile | While Unity is open |
+| 16 | [Map checks](#16-map-checks-lint-stale-coverage) | Broken paths and names, out-of-date sections, unmapped files | On demand, at session start, at commit |
+| 17 | [Git checks](#17-git-checks) | The same rules for every tool and person, at commit time | Every commit |
+| 18 | [Support for many AI tools](#18-support-for-many-ai-tools) | One set of rules for Claude Code, Cursor, Gemini, Codex, Copilot, Windsurf, Aider | Install time |
+| 19 | [Slash commands](#19-slash-commands-map-project-and-docs-check) | `/map-project` and `/docs-check` | When you run them |
+| 20 | [Install, upgrade, uninstall](#20-install-upgrade-uninstall) | One script, safe to re-run, keeps your own files | When you run it |
+| 21 | [Fail-safe design](#21-fail-safe-design) | Hooks can never break or loop a session | Always |
+| 22 | [Tests, CI and benchmark](#22-tests-ci-and-benchmark) | Proof it works, and whether it saves tokens | Kit maintainers |
 
 ---
 
@@ -82,6 +84,7 @@ It works out exactly what changed this turn (files edited with Edit/Write, plus 
 | The entry leaves out a changed file, or has `<...>` placeholders | Which files, or to fill them in |
 | A file the map lists was deleted or moved | Which map paths to fix |
 | The change renamed or removed code the map names | Which names, in which map file |
+| The change breaks references (`.meta` files, deleted assets in use, methods buttons still call) | What breaks, where, and the fix (feature 12) |
 | A generated file was edited (`*.csproj`, `*.sln`, `Library/`) | To revert it and change the real source |
 | A file's line endings were converted | To restore them |
 | Unity is open and reports compile errors | The errors (it first waits for the compile) |
@@ -112,7 +115,7 @@ Part of the facts. Per project scene and prefab, with the object path and field:
 - fields that point to a deleted asset (`Prototype Level/FG_Twilight › SpriteRenderer.m_Sprite`);
 - prefab instances whose prefab was deleted, or that override a field with a deleted asset.
 
-When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. Package assets are recognised from `Library/PackageCache`; Unity's built-in resources and the old UI DLL IDs aren't reported.
+When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache`; Unity's built-in resources and the old UI DLL IDs aren't reported.
 
 ## 10. Scene outline: `scene`
 ```bash
@@ -145,7 +148,32 @@ Lists everything that refers to a script, method, prefab, scene or asset, so age
 
 Only files whose bytes contain the asset's guid are parsed, so it's quick even on big projects. The same field on many objects in one file is folded into one line.
 
-## 12. Serialized-field renames without `[FormerlySerializedAs]`
+## 12. Guard: references a change breaks
+```bash
+bash .ai/bin/ai-log.sh guard
+```
+Unity connects assets through the guid in each `.meta` file, and buttons and animation events call methods by name, so many breaking changes compile and only fail when someone plays the game. The guard checks the change against the last commit, and the Stop hook, `verify` and the pre-commit check run it:
+
+| It catches | Fix it with |
+|---|---|
+| A `.meta` deleted while its asset stays, or its guid changed | `fix-guid <asset>` puts the old guid back |
+| A file moved without its `.meta` | `fix-guid <new path>` restores the old `.meta` there (next time: `git mv` both) |
+| A deleted asset that scenes, prefabs or Build Settings still use | Restore it, remove the uses first, or `guard accept <path>` |
+| A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
+| A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
+
+`calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on mlp-movie it found three Title buttons calling `Settings.Close` and `Settings.MoreApps`, which no longer exist.
+
+**Missing scripts:** `fix-guid` with no arguments lists every missing script and the script that declares the fields it saved, with the command to repoint them (`fix-guid <missing guid> <script>`), which works in text and binary files.
+
+## 13. Scene and prefab edits: `edit`
+```bash
+bash .ai/bin/ai-log.sh edit Title wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked
+bash .ai/bin/ai-log.sh edit Title set "Canvas/Start" StartButton.sceneName Carousel1
+```
+Agents can't safely edit binary scenes, and hand-written YAML wiring breaks easily. `edit` queues the change and the Unity Editor makes it with its own API, then saves the scene or prefab: `set` a field (numbers, text, enums, vectors, colours, asset paths, objects in the scene), `wire` / `unwire` button and other UnityEvent calls (with an argument), `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. Object paths are checked before queuing. With Unity open the command waits and prints `Done:` or `Failed:` with the reason; with Unity closed the edit runs when the project is next opened. A scene open in the Editor with unsaved changes is never touched.
+
+## 14. Serialized-field renames without `[FormerlySerializedAs]`
 **Commands:** `fields`, `fields apply`, `fields rename Class.old new`, `fields drop Class.field`.
 
 When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), the kit finds the values saved for it in scenes, prefabs and `.asset` files (text and binary, subclasses, prefab-instance overrides) and decides:
@@ -156,17 +184,18 @@ When a `public` or `[SerializeField]` field disappears from a class (compared wi
 
 No attribute is ever added to the code. The Stop hook, `verify` and the pre-commit check block until the values have moved and are staged. Not covered yet: fields of nested `[Serializable]` classes, and `AnimationCurve`, `Gradient` and `[SerializeReference]` values.
 
-## 13. Unity Editor bridge
+## 15. Unity Editor bridge
 **Package:** `Packages/com.ai-docs.bridge` (Unity 2019.4+, Editor only, nothing goes into builds). Leave it out with `install.sh --no-unity-bridge`.
 
 While Unity is open it:
 - writes **compile errors and warnings**, and errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md`;
 - **refreshes the project when scripts change on disk**, so an agent's changes compile without Unity having focus (Tools › AI Docs › Refresh Scripts In Background);
 - writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, wait for the compile (up to `UNITY_COMPILE_WAIT`, 40 s) and block on errors. With Unity closed or in play mode nothing is waited for;
-- **applies queued field migrations** (feature 12) and logs them in the changelog;
+- **applies queued field migrations** (feature 14) and **renamed-method calls** (feature 12), and logs them in the changelog;
+- **applies queued scene and prefab edits** (feature 13);
 - writes **`.ai/generated/unity-editor-facts.md`**: build target, scripting defines, application id, Build Settings, tags, layers, sorting layers and Addressables groups.
 
-## 14. Map checks: lint, stale, coverage
+## 16. Map checks: lint, stale, coverage
 ```bash
 bash .ai/bin/ai-log.sh lint       # map paths that don't exist; code names that appear nowhere in the project
 bash .ai/bin/ai-log.sh stale      # sections whose files changed since the section was last updated
@@ -176,14 +205,15 @@ bash .ai/bin/ai-log.sh coverage   # scripts, prefabs and scenes the map doesn't 
 - **stale** uses git history, and ignores commits that logged their change.
 - **coverage** counts a file as mapped if the map names its path, its name, a specific folder it's in, or its numbered family. Third-party folders are left out.
 
-## 15. Git checks
+## 17. Git checks
 Installed into each clone (`bash .ai/bin/ai-log.sh git-hooks` for teammates). They apply to every tool and person:
 - **pre-commit:** blocks a commit that deletes or moves a file the map lists, commits a map with broken paths or names, or renames a serialized field whose values haven't moved or aren't staged.
 - **commit-msg:** a commit made by an AI agent (an `AI-Agent:` trailer or a known agent co-author) that changes project files must include its changelog entry. `REQUIRE_LOG_FOR=all` applies it to people too; `off` turns it off.
 - Skip once with `AI_DOCS_SKIP=1 git commit ...`. Existing hooks are kept.
 - **Changelog merge driver** (feature 4), set up by the same `git-hooks` command.
+- The pre-commit check also runs the guard (feature 12): commits that break references are blocked.
 
-## 16. Support for many AI tools
+## 18. Support for many AI tools
 `AGENTS.md` holds the single set of rules, and each tool gets the same block in its own format (between markers, replaced on re-install, the rest of the file is yours):
 
 | Tool | Checks |
@@ -194,12 +224,12 @@ Installed into each clone (`bash .ai/bin/ai-log.sh git-hooks` for teammates). Th
 
 Choose tools with `install.sh --agents claude,cursor,...` or `all`; the choice is saved in `.ai/config`.
 
-## 17. Slash commands: `/map-project` and `/docs-check`
+## 19. Slash commands: `/map-project` and `/docs-check`
 Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Copilot prompts, Windsurf workflows) from one source in `kit/commands/`.
 - **`/map-project`** builds or refreshes the map from the code, the generated facts and the coverage gaps.
 - **`/docs-check`** runs lint, stale, coverage and verify, and fixes what they find.
 
-## 18. Install, upgrade, uninstall
+## 20. Install, upgrade, uninstall
 ```bash
 ./install.sh /path/to/YourUnityProject --agents claude,cursor
 ./uninstall.sh /path/to/YourUnityProject          # add --all to also delete .ai/
@@ -209,14 +239,14 @@ Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Copilot pr
 - Works with a Unity project in a subfolder of a bigger repository, symlinked paths, git worktrees, Windows (Git Bash) and projects without git.
 - **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`.
 
-## 19. Fail-safe design
+## 21. Fail-safe design
 - Every hook has a timeout and can't fail a session; hooks are silent in a project without `.ai/`.
 - A failing facts generator prints one short line, never a traceback.
 - The Stop hook's only block is its deliberate message, at most twice per turn.
 - If the kit's scripts are removed, the git hook lines do nothing instead of blocking commits.
 - The kit's own files (`.ai/`, the bridge package) never need a changelog entry.
 
-## 20. Tests, CI and benchmark
+## 22. Tests, CI and benchmark
 - **`tests/run.sh`:** the full suite (install, every hook case, facts on text and binary scenes, field renames, the bridge, every agent's adapter, Windows and symlinked paths). Run it before every kit change.
 - **CI:** `extras/github-ai-docs.yml` fails a pull request on map lint errors and reports stale sections and coverage.
 - **Benchmark:** `bench/` runs the same tasks in real Claude Code sessions with and without the docs and compares tokens, time and mistakes (`bench/README.md`, `BENCHMARK.md`).

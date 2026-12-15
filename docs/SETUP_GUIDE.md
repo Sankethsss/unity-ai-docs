@@ -360,6 +360,10 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh fields rename <Class.old> <new>` / `fields drop <Class.field>` | Say a removed field was renamed, or that its saved values can go |
 | `bash .ai/bin/ai-log.sh scene <scene or prefab> [--find <text>] [--path <GameObject path>] [--depth <n>]` | The GameObject tree of a scene or prefab (text or binary): components, script field values, button `onClick` calls, asset references, prefab instances and their overrides |
 | `bash .ai/bin/ai-log.sh refs <path, name, Class or Class.Method>` | Everything that uses it: where it's attached, fields and button calls in scenes and prefabs, prefab instances, Build Settings, Addressables, animation events, other assets and code |
+| `bash .ai/bin/ai-log.sh guard` | What the current change breaks: `.meta` files deleted or given a new guid, files moved without their `.meta`, deleted assets still in use, renamed or removed methods still called by buttons or animation events. `guard accept <path or Class.Method>` if they should break |
+| `bash .ai/bin/ai-log.sh calls apply` / `calls rename <Class.Old> <New>` | Rename the saved button and animation-event calls of a renamed method (binary files through the Unity Editor) |
+| `bash .ai/bin/ai-log.sh fix-guid [<asset> \| <missing guid> <script>]` | Without arguments: list missing scripts and the script each one probably is. With an asset: put its old guid back. With a guid and a script: repoint the missing scripts to it |
+| `bash .ai/bin/ai-log.sh edit <scene or prefab> <operation> ...` | Change a scene or prefab through the Unity Editor: `set`, `wire`, `unwire`, `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. `edit status` lists queued edits |
 | `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |
 | `bash .ai/bin/ai-log.sh verify` | Are this working tree's changes logged? Exit 1 with a `log` command to run if not |
 | `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |

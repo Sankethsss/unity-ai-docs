@@ -23,6 +23,12 @@
 #                prefab instances and overrides (ai-scene.py)
 #   refs <asset path | name | Class | Class.Member>
 #                everything that uses it: scenes, prefabs, assets, Build Settings, Addressables, animation events, code
+#   guard [accept <path or Class.Method>]
+#                what the change broke (the Stop hook, verify and pre-commit run it): .meta files deleted or given a
+#                new guid, assets moved without their .meta, deleted assets still in use, renamed or removed methods
+#                that buttons or animation events still call
+#   calls [apply | rename <Class.Old> <New>]   rename the method names saved in scenes, prefabs and animations
+#   fix-guid [<asset> | <missing guid> <script>]  put an asset's old guid back, or repoint missing scripts to a script
 #   merge-changelog <base> <ours> <theirs>
 #                git merge driver (set up by git-hooks): merges both branches' changelog entries, newest first
 # Git hooks (any person or tool):
@@ -71,7 +77,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -268,14 +274,44 @@ python_cmd() {  # prints python3 (or python), or fails
 BRIDGE_STATE="$AI/.state/unity-bridge.json"
 CONSOLE="$AI/generated/unity-console.md"
 bridge_field() { sed -n "s/.*\"$1\": \([0-9a-z]*\).*/\1/p" "$BRIDGE_STATE" 2>/dev/null; }
-bridge_live() {  # is the Unity Editor open with the AI Docs bridge? (heartbeat in the last 15 s)
-  local t; t="$(bridge_field time)"
-  [ -n "$t" ] && [ $(( $(date +%s) - t )) -le 15 ]
+bridge_live() {  # is the Unity Editor open with the AI Docs bridge? (heartbeat in the last 15 s, and its process runs)
+  local t p; t="$(bridge_field time)"; p="$(bridge_field pid)"
+  [ -n "$t" ] && [ $(( $(date +%s) - t )) -le 15 ] || return 1
+  case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac   # Windows pids aren't Git Bash pids
+  [ -z "$p" ] || [ "$p" = 0 ] || kill -0 "$p" 2>/dev/null || ps -p "$p" >/dev/null 2>&1
 }
 console_errors() {  # the compile errors Unity reported, one "- `file:line`: message" per line
   [ -f "$CONSOLE" ] && awk '/^## Compile errors/ { on = 1; next } /^## / { on = 0 } on && /^- `/' "$CONSOLE"
 }
 mtime() { date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+
+guard_checks() {  # adds to PROBLEMS / NOTE: what the change broke (ai-scene.py guard; needs git and python)
+  [ ${#FILES[@]} -eq 0 ] && return 0
+  local py out first body notes start wait
+  py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-scene.py" ] || return 0
+  out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)" || return 0
+  first="$(printf '%s\n' "$out" | head -n1)"
+  if [ "$first" = UNITY ] && bridge_live; then   # Unity renames calls in binary files once the new code compiles
+    wait="$(config UNITY_COMPILE_WAIT 40)"; start="$(date +%s)"
+    while [ "$first" = UNITY ] && [ $(( $(date +%s) - start )) -lt "$wait" ]; do
+      sleep 2; out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard 2>/dev/null)"; first="$(printf '%s\n' "$out" | head -n1)"
+    done
+  fi
+  body="$(printf '%s\n' "$out" | tail -n +2 | sed '/^--- notes$/,$d')"
+  notes="$(printf '%s\n' "$out" | sed -n '/^--- notes$/,$p' | tail -n +2)"
+  case "$first" in
+    ACTION) PROBLEMS="$PROBLEMS
+Your change breaks references that Unity only reports at runtime (or not at all). Fix these:
+$body" ;;
+    UNITY) NOTE="$NOTE
+Waiting for the Unity Editor (open it and it finishes these; commits are blocked until then):
+$body" ;;
+  esac
+  [ -n "$notes" ] && NOTE="$NOTE
+Notes from the reference check (no action needed for this change):
+$notes"
+  return 0
+}
 
 unity_checks() {  # in: FILES[]. adds to PROBLEMS / NOTE: saved values of renamed or removed fields, Unity's compile result
   local f cs=() py out first rest newest=0 m start wait errs
@@ -477,6 +513,17 @@ $out"
 $(printf '%s\n' "$out" | tail -n +2 | grep -v 'can just go\|dropped as you asked\|re-save')" ;;
     esac
   fi
+  # References the commit breaks: .meta files, deleted assets still in use, methods buttons still call
+  if git -C "$ROOT" diff --cached --name-only --relative -- Assets 2>/dev/null | grep -q . && py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-scene.py" ]; then
+    out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard --staged 2>/dev/null)"
+    printf '%s\n' "$out" | grep -q '^--- notes$' && { echo "Note:"; printf '%s\n' "$out" | sed -n '/^--- notes$/,$p' | tail -n +2; } >&2
+    case "$(printf '%s\n' "$out" | head -n1)" in
+      ACTION|UNITY) problems="${problems:+$problems
+
+}This commit breaks references in the project:
+$(printf '%s\n' "$out" | tail -n +2 | sed '/^--- notes$/,$d')" ;;
+    esac
+  fi
   [ -z "$problems" ] && return 0
   printf '%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$problems" >&2
   return 1
@@ -606,6 +653,7 @@ The map still names code that your change removed or renamed. Update these menti
     while IFS= read -r f; do PROBLEMS="$PROBLEMS
   - $f"; done <<< "$names"
   fi
+  guard_checks
   unity_checks
   PROBLEMS="${PROBLEMS#?}"
 }
@@ -1014,11 +1062,11 @@ verify)
   verify || exit 1
   ;;
 
-scene|refs)
+scene|refs|guard|calls|fix-guid|edit)
   cmd="$MODE"; [ "$cmd" = scene ] && cmd=outline
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
-  "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" "$cmd" "$@" || exit $?
+  UNITY_COMPILE_WAIT="$(config UNITY_COMPILE_WAIT 40)" "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" "$cmd" "$@" || exit $?
   ;;
 
 merge-changelog)   # git merge driver: $2 base, $3 ours (result), $4 theirs
@@ -1081,7 +1129,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

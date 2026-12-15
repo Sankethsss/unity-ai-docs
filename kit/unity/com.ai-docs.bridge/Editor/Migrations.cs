@@ -22,6 +22,7 @@ namespace AiDocs.Bridge
     {
         static string Dir { get { return Bridge.AiPath(Path.Combine(".state", "migrations")); } }
         static readonly HashSet<string> warned = new HashSet<string>();
+        static readonly List<string> created = new List<string>();   // files Unity made while the bridge saved a scene
 
         internal static int PendingCount()
         {
@@ -47,12 +48,17 @@ namespace AiDocs.Bridge
                     m = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
                     List<string> changed, notes;
                     string wait;
-                    if (Apply(m, out changed, out notes, out wait))
+                    bool calls = Str(m, "kind") == "calls";
+                    if (calls ? ApplyCalls(m, out changed, out notes, out wait) : Apply(m, out changed, out notes, out wait))
                     {
                         File.Delete(file);
                         warned.Remove(file);
-                        LogEntry(Str(m, "summary"), changed, notes);
-                        Debug.Log("[AI Docs] Applied field migration " + Str(m, "summary") + " to " + changed.Count + " file(s)." +
+                        if (calls) LogEntry("Renamed the saved calls " + Str(m, "summary"), changed, notes,
+                                            "saved button / animation-event calls renamed to the new method name by the AI Docs Bridge", created);
+                        else LogEntry("Moved saved values of renamed field " + Str(m, "summary"), changed, notes,
+                                      "saved values moved to the renamed field by the AI Docs Bridge, so they aren't lost", created);
+                        created.Clear();
+                        Debug.Log("[AI Docs] " + (calls ? "Renamed saved calls " : "Applied field migration ") + Str(m, "summary") + " to " + changed.Count + " file(s)." +
                                   (notes.Count > 0 ? " Notes: " + string.Join("; ", notes.ToArray()) : ""));
                     }
                     else Warn(file, wait, verbose);
@@ -106,9 +112,11 @@ namespace AiDocs.Bridge
             {
                 var vs = values.Where(v => Str(v, "file") == path).ToList();
                 var os = overrides.Where(o => Str(o, "file") == path).ToList();
+                var before = path.EndsWith(".unity") ? Bridge.FilesNear(path) : null;
                 if (path.EndsWith(".unity")) ApplyScene(path, vs, os, notes);
                 else ApplyAsset(path, vs, os, notes);
                 changed.Add(path);
+                created.AddRange(Bridge.Created(before, path));
             }
             var rest = reserialize.Where(p => File.Exists(Path.Combine(Bridge.Root, p))).ToList();
             if (rest.Count > 0)
@@ -363,9 +371,99 @@ namespace AiDocs.Bridge
             return null;
         }
 
+        // ---------------------------------------------------------------- renamed methods: saved calls
+
+        // A method that buttons (UnityEvents) or animation events call was renamed: their saved method name is updated
+        // in binary scenes, prefabs, assets and animation clips, once the method with the new name has compiled.
+        static bool ApplyCalls(Dictionary<string, object> m, out List<string> changed, out List<string> notes, out string wait)
+        {
+            changed = new List<string>(); notes = new List<string>(); wait = null;
+            string cls = Str(m, "class"), from = Str(m, "from"), to = Str(m, "to");
+            var type = FindType(cls);
+            if (type == null) { wait = "class " + cls + " is not compiled (yet)"; return false; }
+            bool has = false;
+            for (var t = type; t != null && !has; t = t.BaseType)
+                has = t.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).Any(x => x.Name == to);
+            if (!has) { wait = "method " + cls + "." + to + " is not compiled (yet)"; return false; }
+            object fs; m.TryGetValue("files", out fs);
+            var files = ((fs as List<object>) ?? new List<object>()).Select(x => Convert.ToString(x)).ToList();
+            bool anim = Str(m, "anim") == "True" || Str(m, "anim") == "true";
+            foreach (var path in files)
+            {
+                var scene = SceneManager.GetSceneByPath(path);
+                if (path.EndsWith(".unity") && scene.isLoaded && scene.isDirty) { wait = "save or close the open scene " + path; return false; }
+            }
+            Func<Object, bool> isTarget = o => o != null && (o.GetType() == type || o.GetType().IsSubclassOf(type));
+            foreach (var path in files)
+            {
+                int n = 0;
+                var before = path.EndsWith(".unity") ? Bridge.FilesNear(path) : null;
+                if (path.EndsWith(".unity"))
+                {
+                    var scene = SceneManager.GetSceneByPath(path);
+                    bool wasLoaded = scene.isLoaded;
+                    if (!wasLoaded) scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Additive);
+                    try
+                    {
+                        foreach (var root in scene.GetRootGameObjects())
+                            foreach (var c in root.GetComponentsInChildren<Component>(true)) n += RenameCalls(c, from, to, isTarget);
+                        if (n > 0) { EditorSceneManager.MarkSceneDirty(scene); EditorSceneManager.SaveScene(scene); }
+                    }
+                    finally { if (!wasLoaded) EditorSceneManager.CloseScene(scene, true); }
+                }
+                else if (path.EndsWith(".prefab"))
+                {
+                    var root = PrefabUtility.LoadPrefabContents(path);
+                    try
+                    {
+                        foreach (var c in root.GetComponentsInChildren<Component>(true)) n += RenameCalls(c, from, to, isTarget);
+                        if (n > 0) PrefabUtility.SaveAsPrefabAsset(root, path);
+                    }
+                    finally { PrefabUtility.UnloadPrefabContents(root); }
+                }
+                else
+                {
+                    foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
+                    {
+                        var clip = o as AnimationClip;
+                        if (clip != null)
+                        {
+                            if (!anim) continue;
+                            var evs = AnimationUtility.GetAnimationEvents(clip);
+                            int k = 0;
+                            foreach (var ev in evs) if (ev.functionName == from) { ev.functionName = to; k++; }
+                            if (k > 0) { AnimationUtility.SetAnimationEvents(clip, evs); EditorUtility.SetDirty(clip); n += k; }
+                        }
+                        else if (o != null) n += RenameCalls(o, from, to, isTarget);
+                    }
+                    if (n > 0) AssetDatabase.SaveAssets();
+                }
+                if (n > 0) changed.Add(path);
+                created.AddRange(Bridge.Created(before, path));
+            }
+            return true;
+        }
+
+        static int RenameCalls(Object o, string from, string to, Func<Object, bool> isTarget)
+        {
+            if (o == null) return 0;
+            var so = new SerializedObject(o);
+            var it = so.GetIterator();
+            int n = 0;
+            while (it.Next(true))
+            {
+                if (it.name != "m_MethodName" || it.propertyType != SerializedPropertyType.String || it.stringValue != from) continue;
+                var tp = so.FindProperty(it.propertyPath.Substring(0, it.propertyPath.Length - "m_MethodName".Length) + "m_Target");
+                if (tp == null || !isTarget(tp.objectReferenceValue)) continue;
+                it.stringValue = to; n++;
+            }
+            if (n > 0) { so.ApplyModifiedPropertiesWithoutUndo(); EditorUtility.SetDirty(o); }
+            return n;
+        }
+
         // ---------------------------------------------------------------- changelog
 
-        static void LogEntry(string summary, List<string> changed, List<string> notes)
+        static void LogEntry(string title, List<string> changed, List<string> notes, string why, List<string> made)
         {
             var path = Bridge.AiPath("AI_CHANGELOG.md");
             if (!File.Exists(path) || changed.Count == 0) return;
@@ -377,10 +475,11 @@ namespace AiDocs.Bridge
             if (eol < 0) { text += "\n"; eol = text.Length - 1; }
             var nl = text.Contains("\r\n") ? "\r\n" : "\n";
             var sb = new StringBuilder(nl);
-            sb.Append("## ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append(" - Moved saved values of renamed field ")
-              .Append(summary).Append(" (Unity Editor)").Append(nl);
+            sb.Append("## ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm")).Append(" - ").Append(title).Append(" (Unity Editor)").Append(nl);
             foreach (var f in changed)
-                sb.Append("- `").Append(f).Append("` - saved values moved to the renamed field by the AI Docs Bridge, so they aren't lost").Append(nl);
+                sb.Append("- `").Append(f).Append("` - ").Append(why).Append(nl);
+            foreach (var f in made.Distinct())
+                sb.Append("- `").Append(f).Append("` - created by Unity when it saved the scene (e.g. lighting settings moved into an asset)").Append(nl);
             foreach (var n in notes.Take(5)) sb.Append("- Note: ").Append(n).Append(nl);
             File.WriteAllText(path, text.Insert(eol + 1, sb.ToString()));
         }

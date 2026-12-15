@@ -107,6 +107,7 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
 | Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook first waits (up to `UNITY_COMPILE_WAIT`, 40 s) for Unity to compile the change. |
 | A renamed or removed serialized field still has values saved in scenes/prefabs/assets | To run `fields apply` (rename), or `fields rename` / `fields drop` (removal), and not to add `[FormerlySerializedAs]`. |
+| The change breaks references (see "Guard" below): a `.meta` deleted or given a new guid, a file moved without its `.meta`, a deleted asset still in use, a renamed or removed method that buttons or animation events still call | What breaks and where, with the fix (`fix-guid`, `calls apply`, restoring the file) or `guard accept` if it should break. |
 
 When it blocks for any reason, it also lists **new** files that aren't in the map yet, as a suggestion only (edits to existing unmapped files aren't nagged about). After 2 reminders in one turn it lets the agent stop, so it can never loop.
 
@@ -137,6 +138,18 @@ bash .ai/bin/ai-log.sh scene Title --find start   # a scene or prefab's GameObje
 ```
 ```bash
 bash .ai/bin/ai-log.sh refs StartButton           # everything that uses a script, asset, prefab, scene or Class.Method
+```
+```bash
+bash .ai/bin/ai-log.sh guard                      # what the current change breaks (.meta files, deleted assets in use, button calls)
+```
+```bash
+bash .ai/bin/ai-log.sh calls apply                # rename the saved button / animation-event calls of renamed methods
+```
+```bash
+bash .ai/bin/ai-log.sh fix-guid                   # list missing scripts and the script each one probably is; fix-guid <asset> restores a guid
+```
+```bash
+bash .ai/bin/ai-log.sh edit Title wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked   # change a scene through Unity
 ```
 ```bash
 bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
@@ -184,6 +197,29 @@ The map template and `AGENTS.md` tell agents to name the file when referring to 
 
 Files are found by a byte search for the guid (text or binary) first and only those are parsed, so it takes a few seconds on a large project. Repeated lines (the same field on many objects of one file) are folded into one.
 
+### Guard: references a change breaks
+Unity connects assets by the guid in each `.meta` file, and buttons and animation events call methods by name, so many breaking changes compile fine and fail silently later. `ai-scene.py guard` compares the change with the last commit (or what is staged) and reports:
+- **`.meta` files:** a `.meta` deleted while its asset stays, a guid that changed, an asset moved without its `.meta` (the old guid disappears and a new one appears for a file of the same name). `fix-guid <asset>` writes the old guid back, or restores the old `.meta` at the new path. At commit time a new file whose `.meta` exists but isn't staged (or a new folder's) is blocked; a file Unity hasn't made a `.meta` for yet only gets a warning.
+- **Deleted assets that are still used:** the `refs` search for the deleted file's guid: objects it's attached to, prefab instances, fields, Build Settings. `guard accept <path>` if they should break.
+- **Renamed or removed methods that saved data still calls:** UnityEvent calls (buttons) into the class or its subclasses, and animation events when no other class has a method of that name. It also finds calls into a changed class that name a method it doesn't have (e.g. renamed twice since the commit). A rename is detected when one method went and one public method came (or one with the same parameters); `calls rename <Class.Old> <New>` says it otherwise. `calls apply` renames the calls: text files at once, binary scenes, prefabs and animation clips in the Unity Editor once the new code compiles (logged in the changelog). Calls that were already broken before the change are listed as notes and don't block. A method moved into a base class is fine (Unity finds inherited methods).
+
+The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on mlp-movie it takes about 2 s.
+
+**Missing scripts:** `fix-guid` without arguments lists the missing-script guids in project scenes and prefabs, with the script that declares the fields they saved. `fix-guid <missing guid> <script>` repoints them: text files are rewritten, and binary files get the guid replaced in their reference table (same length, so nothing else moves; refused if the bytes appear anywhere else).
+
+### Scene and prefab edits: `edit`
+Agents can't safely edit binary scenes, and wiring a button by hand in YAML is error-prone. `edit` queues the change in `.ai/.state/edits/`, and the bridge makes it with Unity's API and saves the scene or prefab:
+
+| Operation | Example |
+|---|---|
+| `set "<path>" <Component>.<field> <value>` | `set "Canvas/Start" StartButton.sceneName Carousel1` |
+| `wire "<path>" <Component>.<event> "<target path>" <Component>.<Method> [<argument>]` | `wire "Canvas/Start" Button.onClick "Managers/Audio" AudioController.Play click` |
+| `unwire "<path>" <Component>.<event> <Method or index>` | `unwire "Canvas/Start" Button.onClick PlayButtonSFX` |
+| `add-component` / `remove-component "<path>" <Component>` | `add-component "Canvas/Start" ButtonAction` |
+| `create "<parent path or />" <name>`, `delete "<path>"`, `active "<path>" true/false`, `rename "<path>" <name>` | `create "Canvas" Panel` |
+
+Values: numbers, `true`/`false`, text, enum names, `(x, y, z)`, `(r, g, b, a)` or `#RRGGBB`, `none`, an asset path, or an object in the same file (`scene:<path>` or `scene:<path>:<Component>`). Paths are checked against the file before queuing (objects created by queued edits count). With Unity open the command waits for the result (`Done:` or `Failed:` with the reason, e.g. a field that doesn't exist); with Unity closed the edit waits for the next time the project is opened, or a batch run with `-executeMethod AiDocs.Bridge.Bridge.RunOnce`. A scene that is open in the Editor with unsaved changes is not touched (the edit fails and says so). `edit status` lists queued edits and results.
+
 ### Changelog merges
 Two branches that each add a changelog entry would conflict, since both insert below the marker. The installer adds `.gitattributes` lines that send `.ai/AI_CHANGELOG.md` and `.ai/changelog/*.md` to a merge driver (`ai-merge-changelog.py`, set up per clone by `git-hooks`). It keeps the entries both branches added, drops entries either one removed (archiving), and sorts them newest first. Rebases and cherry-picks use it too. A clone without the driver set up, or a project without the kit, falls back to git's normal merge.
 
@@ -227,10 +263,11 @@ Fields inside `[Serializable]` classes nested in other components aren't followe
 - writes **compile errors and warnings** after every compile, and the latest **errors and exceptions logged in the Editor** (with the project file and line), to `.ai/generated/unity-console.md`;
 - **refreshes the project when scripts change on disk**, so it compiles an agent's changes without waiting for Unity to get focus (menu **Tools › AI Docs › Refresh Scripts In Background** turns it off);
 - writes a heartbeat to `.ai/.state/unity-bridge.json`, so hooks know Unity is open, whether it's compiling or playing, and when it last compiled. Unity open: the Stop hook and `verify` wait for the compile and block on errors. Unity closed: nothing is waited for;
-- applies queued **field migrations** (above) and logs them;
+- applies queued **field migrations** and **renamed-method calls** (above) and logs them;
+- applies queued **scene and prefab edits** (`edit`, above) and writes each result for the waiting command;
 - writes **`.ai/generated/unity-editor-facts.md`** when those settings change (only when the content changes, so it doesn't churn in git).
 
-Tested in Unity 6000.0 (batch mode, and a running Editor driven from the shell); compiles against 2022.3. In batch mode it can be run with `-executeMethod AiDocs.Bridge.Bridge.RunOnce`. A project opened with compile errors already in it is reported after the next compile.
+Tested in Unity 6000.0 (batch mode, and a running Editor driven from the shell; binary scenes, prefabs and animation clips); compiles against 2022.3. In batch mode it can be run with `-executeMethod AiDocs.Bridge.Bridge.RunOnce`. A project opened with compile errors already in it is reported after the next compile.
 
 ## Fail-safe
 Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/settings.json`, they stay silent in a project without `.ai/`, and a failing facts generator shows one short line, never a traceback. The only way a hook blocks is the Stop hook's deliberate "please log this" message, at most twice per turn.
@@ -242,7 +279,7 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-333 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+378 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), the guard (`.meta` problems, deleted assets in use, renamed methods still called, `calls apply`, `fix-guid`), queued `edit`s, changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
@@ -252,6 +289,7 @@ bash tests/run.sh check    # only sections whose name contains "check"
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
 - Compile errors are checked only while the Unity Editor is open with the bridge; a project opened with errors already in it shows them after the next compile.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
+- When the bridge saves a scene last saved by an older Unity (for `calls apply`, field migrations or `edit`), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. The bridge names the new file; commit both.
 
 ## Measuring whether it helps (the R&D part)
 `bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has the first, manual run (subagents).

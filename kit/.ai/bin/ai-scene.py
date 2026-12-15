@@ -159,6 +159,11 @@ class Doc:
             return bool(a) and a != "0"
         for m in s.mods(pid):
             if m.get("propertyPath") == "m_IsActive" and self_root(s, pid, m): return str(m.get("value")) != "0"
+        g = s.prefab_of(pid)   # not overridden: the prefab's own root decides
+        pf = Doc.load(index()[g]) if g in index() else None
+        if pf:
+            for r in pf.roots():
+                if r[0] == "go": return pf.active(r)
         return True
 
     def children(s, node):
@@ -590,65 +595,38 @@ def string_sites(x, path, want, out):
         for v in x: string_sites(v, path, want, out)
 
 
-def refs(args):
-    if not args:
-        print("Usage: bash .ai/bin/ai-log.sh refs <asset path | name | Class | Class.Member>"); return 2
-    q = " ".join(args).strip()
-    files = project_files()
-    src, decl, bases = code_index(files)
-    idx = index()
-    by_path = {p: g for g, p in idx.items()}
+ORDER = ["Attached to", "Prefab instances", "Referenced by fields", "UnityEvent calls (Inspector-wired, e.g. buttons)",
+         "Scene name in saved data", "Build Settings", "Addressables", "Resources", "Animation events",
+         "ScriptableObject assets of this class", "Other assets", "Import settings of other assets", "Code",
+         "Code (by name in a string)"]
 
-    member = None
-    target_path, cls = None, None
-    if os.path.exists(os.path.join(ROOT, q)) and not os.path.isdir(os.path.join(ROOT, q)):
-        target_path = rel(os.path.join(ROOT, q))
-    elif re.fullmatch(r"\w+\.\w+", q) and (q.split(".")[0] in decl):
-        cls, member = q.split(".")
-    else:
-        hits = [f for f in files if not f.endswith(".meta") and (os.path.basename(f) == q or stem(f) == q)]
-        pick = None
-        for exts in ((".cs",), (".unity",), (".prefab",)):
-            same = [f for f in hits if f.endswith(exts)]
-            if len(same) == 1: pick = same[0]; break
-            if same: break
-        if pick or len(hits) == 1:
-            target_path = pick or hits[0]
-            also = [f for f in hits if f != target_path]
-            if also: print("Also named `%s` (run refs on its path): %s" % (q, ", ".join(f"`{f}`" for f in also)))
-        elif len(hits) > 1:
-            print(f"`{q}` matches {len(hits)} files; give one of these paths:"); [print(f"- `{f}`") for f in hits[:40]]; return 1
-        elif q in decl: cls = q
-        else:
-            print(f"Nothing named `{q}`: no asset, script or class with that name under Assets/."); return 1
-    if target_path and target_path.endswith(".cs"):
-        c = stem(target_path)
-        cls = c if c in decl or not decl else (next((k for k, f in decl.items() if f == target_path), c))
 
-    guid = by_path.get(target_path) if target_path else None
-    family = []   # (class, script guid or None): the class and its subclasses
-    if cls:
-        for c in [cls] + descendants(cls, bases):
-            f = decl.get(c)
-            family.append((c, by_path.get(f) if f and stem(f) == c else None))
-        if not guid and family[0][1]: guid = family[0][1]
-    guids = {g: c for c, g in family if g}
-    if guid and guid not in guids: guids[guid] = cls or stem(target_path)
+def print_sections(sections, limit=40, heading="##"):
+    shown = 0
+    for sec in ORDER + [s for s in sections if s not in ORDER]:
+        items = sections.get(sec)
+        if not items: continue
+        items = group(list(dict.fromkeys(items)))
+        print(f"\n{heading} {sec} ({sum(n for _, n in items)})" if heading else f"  {sec}:")
+        items = [t for t, _ in items]
+        for it in items[:limit]: print(f"- {it}" if heading else f"    - {it}")
+        if len(items) > limit: print(("- " if heading else "    - ") + f"…and {len(items) - limit} more")
+        shown += len(items)
+    return shown
 
-    # ---- header
-    what = target_path or decl.get(cls, "")
-    head = f"What uses `{q if member else (target_path or cls)}`"
-    if cls and not member: head += f" (class `{cls}`" + (f" in `{decl[cls]}`" if cls in decl and decl[cls] != target_path else "") + ")"
-    if member: head += f" (member of `{cls}` in `{decl.get(cls)}`)"
-    print(head)
-    if cls:
-        anc, desc = ancestry(cls, bases), [c for c, _ in family[1:]]
-        bits = []
-        if anc: bits.append("base classes: " + " → ".join(f"`{a}`" for a in anc))
-        if desc: bits.append("subclasses (included below): " + ", ".join(f"`{d}`" for d in desc))
-        if bits: t = "; ".join(bits); print(t[0].upper() + t[1:] + ".")
-    if guid: print(f"guid `{guid}`")
 
+_bytes = {}
+
+
+def read_bytes(f):   # each file is read once per run (the guard searches several times)
+    if f not in _bytes:
+        try: _bytes[f] = open(os.path.join(ROOT, f), "rb").read()
+        except OSError: _bytes[f] = None
+    return _bytes[f]
+
+
+def find_uses(files, src, decl, guids, family, cls=None, member=None, target_path=None, guid=None):
+    """Everything that refers to the given guids / class family / member / scene -> {section: [lines]}."""
     sections = {}
     def add(sec, line): sections.setdefault(sec, []).append(line)
 
@@ -663,8 +641,8 @@ def refs(args):
         is_meta = f.endswith(".meta")
         if not (ext in SERIALIZED or is_meta or f.endswith(".asset")): continue
         if is_meta and f[:-5] == target_path: continue
-        try: data = open(os.path.join(ROOT, f), "rb").read()
-        except OSError: continue
+        data = read_bytes(f)
+        if data is None: continue
         if is_meta:
             own = re.search(rb"guid: ([0-9a-f]{32})", data[:512])
             if own and own.group(1).decode() in guids: continue   # the .meta of the asset itself or a subclass
@@ -748,7 +726,7 @@ def refs(args):
                 for field, val in ss:
                     add("Scene name in saved data", f"`{f}`: {obj_label(doc, pid)}.{field} = \"{val}\"")
                     found = True
-        if hit_guid and not found:
+        if hit_guid and not found and not member:   # for a method, a file that only has the class attached isn't a use
             text = data.decode("utf-8", "replace") if not doc.binary else ""
             am = None
             for g in guids:
@@ -790,20 +768,71 @@ def refs(args):
         if len(s) >= 3:
             for h in code_hits(src, r'"(?:[^"\n]*/)?%s(?:\.\w+)?"' % re.escape(s)): add("Code (by name in a string)", h)
 
-    order = ["Attached to", "Prefab instances", "Referenced by fields", "UnityEvent calls (Inspector-wired, e.g. buttons)",
-             "Scene name in saved data", "Build Settings", "Addressables", "Resources", "Animation events",
-             "ScriptableObject assets of this class", "Other assets", "Import settings of other assets", "Code",
-             "Code (by name in a string)"]
-    shown = 0
-    for sec in order + [s for s in sections if s not in order]:
-        items = sections.get(sec)
-        if not items: continue
-        items = group(list(dict.fromkeys(items)))
-        print(f"\n## {sec} ({sum(n for _, n in items)})")
-        items = [t for t, _ in items]
-        for it in items[:40]: print(f"- {it}")
-        if len(items) > 40: print(f"- …and {len(items) - 40} more")
-        shown += len(items)
+    return sections
+
+
+def refs(args):
+    if not args:
+        print("Usage: bash .ai/bin/ai-log.sh refs <asset path | name | Class | Class.Member>"); return 2
+    q = " ".join(args).strip()
+    files = project_files()
+    src, decl, bases = code_index(files)
+    idx = index()
+    by_path = {p: g for g, p in idx.items()}
+
+    member = None
+    target_path, cls = None, None
+    if os.path.exists(os.path.join(ROOT, q)) and not os.path.isdir(os.path.join(ROOT, q)):
+        target_path = rel(os.path.join(ROOT, q))
+    elif re.fullmatch(r"\w+\.\w+", q) and (q.split(".")[0] in decl):
+        cls, member = q.split(".")
+    else:
+        hits = [f for f in files if not f.endswith(".meta") and (os.path.basename(f) == q or stem(f) == q)]
+        pick = None
+        for exts in ((".cs",), (".unity",), (".prefab",)):
+            same = [f for f in hits if f.endswith(exts)]
+            if len(same) == 1: pick = same[0]; break
+            if same: break
+        if pick or len(hits) == 1:
+            target_path = pick or hits[0]
+            also = [f for f in hits if f != target_path]
+            if also: print("Also named `%s` (run refs on its path): %s" % (q, ", ".join(f"`{f}`" for f in also)))
+        elif len(hits) > 1:
+            print(f"`{q}` matches {len(hits)} files; give one of these paths:"); [print(f"- `{f}`") for f in hits[:40]]; return 1
+        elif q in decl: cls = q
+        else:
+            print(f"Nothing named `{q}`: no asset, script or class with that name under Assets/."); return 1
+    if target_path and target_path.endswith(".cs"):
+        c = stem(target_path)
+        cls = c if c in decl or not decl else (next((k for k, f in decl.items() if f == target_path), c))
+
+    guid = by_path.get(target_path) if target_path else None
+    family = []   # (class, script guid or None): the class and its subclasses
+    if cls:
+        for c in [cls] + descendants(cls, bases):
+            f = decl.get(c)
+            family.append((c, by_path.get(f) if f and stem(f) == c else None))
+        if not guid and family[0][1]: guid = family[0][1]
+    guids = {g: c for c, g in family if g}
+    if guid and guid not in guids: guids[guid] = cls or stem(target_path)
+
+    # ---- header
+    what = target_path or decl.get(cls, "")
+    head = f"What uses `{q if member else (target_path or cls)}`"
+    if cls and not member: head += f" (class `{cls}`" + (f" in `{decl[cls]}`" if cls in decl and decl[cls] != target_path else "") + ")"
+    if member: head += f" (member of `{cls}` in `{decl.get(cls)}`)"
+    print(head)
+    if cls:
+        anc, desc = ancestry(cls, bases), [c for c, _ in family[1:]]
+        bits = []
+        if anc: bits.append("base classes: " + " → ".join(f"`{a}`" for a in anc))
+        if desc: bits.append("subclasses (included below): " + ", ".join(f"`{d}`" for d in desc))
+        if bits: t = "; ".join(bits); print(t[0].upper() + t[1:] + ".")
+    if guid: print(f"guid `{guid}`")
+
+    sections = find_uses(files, src, decl, guids, family, cls, member, target_path, guid)
+
+    shown = print_sections(sections)
     if not shown:
         print("\nNothing in the project's scenes, prefabs, assets, settings or code refers to it."
               + (" Code can still reach it by a name built at runtime." if target_path else ""))
@@ -837,9 +866,630 @@ def chain(doc, n):
     return out
 
 
+# ================================================================ guard: what a change broke
+# Compared with the last commit (or what is staged, for the pre-commit check):
+#   - .meta files: deleted while their asset stays, guid changed, an asset moved without its .meta, new assets
+#     whose .meta isn't committed with them (every reference to an asset goes through the guid in its .meta);
+#   - assets deleted while scenes, prefabs, assets or settings still use them;
+#   - methods renamed or removed while buttons (UnityEvents) or animation events still call them by name.
+# Output: first line OK, ACTION (must be fixed) or UNITY (waiting for the Unity Editor); then the problems; notes
+# (advice only) after a line "--- notes".
+import json, subprocess, time
+
+KEYWORDS = {"if", "for", "foreach", "while", "switch", "catch", "using", "lock", "return", "new", "nameof", "typeof",
+            "sizeof", "default", "checked", "unchecked", "fixed", "base", "this", "else", "throw", "await", "get", "set"}
+METHOD = re.compile(r"(?:^|[;{}\]\s])(?:(?:public|private|protected|internal|static|virtual|override|sealed|abstract|"
+                    r"async|new|unsafe|extern|partial)\s+)*([\w<>\[\],.?]+)\s+(\w+)\s*(?:<[^<>()]*>)?\s*\(([^()]*)\)\s*"
+                    r"(?:where\b[^{;]*)?(\{|=>)")
+
+
+def git_out(*args, binary=False):
+    try:
+        r = subprocess.run(["git", "-C", ROOT] + list(args), capture_output=True)
+    except OSError:
+        return None
+    if r.returncode: return None
+    return r.stdout if binary else r.stdout.decode("utf-8", "replace")
+
+
+def head_file(path):
+    return git_out("show", f"HEAD:./{path}", binary=True)
+
+
+def target_file(path, staged):
+    if staged: return git_out("show", f":./{path}", binary=True)
+    try: return open(os.path.join(ROOT, path), "rb").read()
+    except OSError: return None
+
+
+def meta_guid_of(data):
+    m = re.search(rb"guid: ([0-9a-f]{32})", data or b"")
+    return m.group(1).decode() if m else None
+
+
+def blank_strings(t):
+    t = strip_comments(t)
+    t = re.sub(r'@"(?:[^"]|"")*"', '""', t)
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', t)
+
+
+def match_brace(t, i):
+    depth = 0
+    for j in range(i, len(t)):
+        if t[j] == "{": depth += 1
+        elif t[j] == "}":
+            depth -= 1
+            if depth == 0: return j + 1
+    return len(t)
+
+
+def methods_of(text):
+    """{class: {method name: ((parameter types), public?)}} (the first overload's)."""
+    t = blank_strings(text)
+    out = {}
+    for m in CLASS_DECL.finditer(t):
+        body = t[m.end() - 1:match_brace(t, m.end() - 1)]
+        ms = out.setdefault(m.group(1), {})
+        for mm in METHOD.finditer(body):
+            ret, name = mm.group(1), mm.group(2)
+            if name in KEYWORDS or ret in KEYWORDS or ret in ("return", "else", "new"): continue
+            params = [re.sub(r"=.*$", "", x).strip().rsplit(" ", 1)[0] for x in mm.group(3).split(",") if x.strip()]
+            params = [re.sub(r"^(this|ref|out|in|params)\s+", "", x) for x in params]
+            public = "public" in mm.group(0)[:mm.start(2) - mm.start(0)].split()
+            ms.setdefault(name, (tuple(params), public))
+    return out
+
+
+def family_of(cls, decl, bases, by_path):
+    fam = []
+    for c in [cls] + descendants(cls, bases):
+        f = decl.get(c)
+        fam.append((c, by_path.get(f) if f and stem(f) == c else None))
+    return fam
+
+
+def guard_state_path(): return os.path.join(ROOT, ".ai", ".state", "guard.json")
+
+
+def guard_state():
+    try: return json.load(open(guard_state_path()))
+    except (OSError, ValueError): return {"accept": [], "renames": {}}
+
+
+def save_guard_state(st):
+    os.makedirs(os.path.dirname(guard_state_path()), exist_ok=True)
+    json.dump(st, open(guard_state_path(), "w"), indent=1)
+
+
+def changes(staged):
+    """-> (status {path: A/M/D}) of files under Assets/ compared with HEAD (or the index with staged)."""
+    st = {}
+    args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + ["HEAD", "--", "Assets"]
+    out = git_out(*args) or ""
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2: st[parts[1]] = parts[0][0]
+    if not staged:
+        for f in (git_out("ls-files", "--others", "--exclude-standard", "--", "Assets") or "").splitlines():
+            st[f] = "A"
+    return st
+
+
+def calls_pending():
+    d = os.path.join(ROOT, ".ai", ".state", "migrations")
+    out = []
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".json"):
+            try:
+                m = json.load(open(os.path.join(d, f)))
+                if m.get("kind") == "calls": out.append(m)
+            except (OSError, ValueError):
+                pass
+    return out
+
+
+def analyse_guard(staged=False):
+    """-> (problems [str], notes [str], waiting [str], renames [(cls, old, new, detected)], meta_fixes [paths])."""
+    problems, notes, waiting, renames = [], [], [], []
+    if git_out("rev-parse", "--verify", "-q", "HEAD") is None: return problems, notes, waiting, renames
+    st = changes(staged)
+    if not st: return problems, notes, waiting, renames
+    gstate = guard_state()
+    accepted = set(gstate.get("accept", []))
+    idx = index()
+    files = project_files()
+    exists = (lambda p: git_out("ls-files", "--error-unmatch", "--", p) is not None and st.get(p) != "D") if staged \
+        else (lambda p: os.path.exists(os.path.join(ROOT, p)))
+    now_guids = set(idx)
+    deleted = [p for p, c in st.items() if c == "D" and not p.endswith(".meta")]
+    added = [p for p, c in st.items() if c == "A" and not p.endswith(".meta")]
+    head_guid = {}
+    for p in deleted + [x[:-5] for x, c in st.items() if x.endswith(".meta") and c in "DM"]:
+        g = meta_guid_of(head_file(p + ".meta"))
+        if g: head_guid[p] = g
+
+    # ---- .meta files
+    moved_from = {}
+    for p in deleted:
+        g = head_guid.get(p)
+        if not g or g in now_guids: continue   # moved together with its .meta (the guid is still there)
+        same = [a for a in added if os.path.basename(a) == os.path.basename(p)]
+        if len(same) == 1: moved_from[same[0]] = p
+    for new, old in sorted(moved_from.items()):
+        if f"{old} (moved)" in accepted or new in accepted: continue
+        cur = meta_guid_of(target_file(new + ".meta", staged))
+        problems.append(f"`{old}` was moved to `{new}` without its .meta file, so it " +
+                        ("has no .meta yet: Unity will give it a new guid" if not cur else f"got a new guid (`{cur}` instead of `{head_guid[old]}`)") +
+                        " and every scene, prefab and asset that used it loses the reference. "
+                        f"Fix: `bash .ai/bin/ai-log.sh fix-guid {new}` (puts the old guid back). Move files with their .meta next time (`git mv` both).")
+    for x, c in sorted(st.items()):
+        if not x.endswith(".meta"): continue
+        asset = x[:-5]
+        if c == "D" and exists(asset) and asset not in moved_from.values() and asset not in accepted:
+            problems.append(f"`{x}` was deleted but `{asset}` is still there. Unity will make a new .meta with a new guid, "
+                            f"and everything that used `{asset}` loses the reference. Restore it: `git checkout HEAD -- \"{x}\"`.")
+        elif c == "M" and asset in head_guid and asset not in accepted:
+            cur = meta_guid_of(target_file(x, staged))
+            if cur and cur != head_guid[asset]:
+                problems.append(f"The guid of `{asset}` changed (`{head_guid[asset]}` → `{cur}`), so every scene, prefab and asset "
+                                f"that used it loses the reference. Fix: `bash .ai/bin/ai-log.sh fix-guid {asset}` (puts the old guid back).")
+    for a in sorted(added):
+        if a in moved_from or not a.startswith("Assets/"): continue
+        if staged:
+            if st.get(a + ".meta") == "A" or git_out("ls-files", "--error-unmatch", "--", a + ".meta") is not None: continue
+            if os.path.exists(os.path.join(ROOT, a + ".meta")):
+                problems.append(f"`{a}` is in this commit without its .meta. Stage it too: `git add \"{a}.meta\"` "
+                                "(otherwise each clone gets a different guid and references break).")
+            else:
+                notes.append(f"`{a}` has no .meta yet. Open the project in Unity so it creates one, and commit it soon: "
+                             "until then each clone makes its own guid.")
+        elif not os.path.exists(os.path.join(ROOT, a + ".meta")) and not a.endswith(".meta"):
+            notes.append(f"`{a}` has no .meta yet; Unity creates it on its next refresh. Commit it with the file.")
+    if staged:   # new folders need their .meta too
+        head_dirs = set()
+        for f in (git_out("ls-tree", "-r", "--name-only", "HEAD", "--", "Assets") or "").splitlines():
+            d = os.path.dirname(f)
+            while d and d not in head_dirs: head_dirs.add(d); d = os.path.dirname(d)
+        for d in sorted({os.path.dirname(a) for a in added}):
+            while d and d != "Assets" and d not in head_dirs:
+                if st.get(d + ".meta") != "A" and git_out("ls-files", "--error-unmatch", "--", d + ".meta") is None:
+                    if os.path.exists(os.path.join(ROOT, d + ".meta")):
+                        problems.append(f"The new folder `{d}` has no .meta in this commit. Stage it: `git add \"{d}.meta\"`.")
+                    else:
+                        notes.append(f"The new folder `{d}` has no .meta yet; Unity creates it. Commit it soon.")
+                head_dirs.add(d); d = os.path.dirname(d)
+
+    src, decl, bases = None, None, None
+    def code():
+        nonlocal src, decl, bases
+        if src is None: src, decl, bases = code_index(files)
+        return src, decl, bases
+
+    # ---- deleted assets that are still used
+    for p in sorted(deleted):
+        g = head_guid.get(p)
+        if not g or g in now_guids or p in moved_from.values() or p in accepted: continue
+        s_, d_, b_ = code()
+        secs = find_uses(files, s_, d_, {g: stem(p)}, [], None, None, p, g)
+        secs.pop("Code", None); secs.pop("Code (by name in a string)", None) if p.endswith(".cs") else None
+        bs = secs.get("Build Settings", [])
+        if bs and bs[0].startswith("not in Build Settings"): secs.pop("Build Settings")
+        if not any(secs.values()): continue
+        lines = []
+        for sec in ORDER + [k for k in secs if k not in ORDER]:
+            for t, n in group(list(dict.fromkeys(secs.get(sec, [])))):
+                lines.append(f"    - {sec}: {t}")
+        problems.append(f"`{p}` was deleted but is still used (Unity will show missing scripts or empty references):\n"
+                        + "\n".join(lines[:15]) + (f"\n    - …and {len(lines) - 15} more" if len(lines) > 15 else "") +
+                        f"\n  Restore it (`git checkout HEAD -- \"{p}\" \"{p}.meta\"`), or remove these uses first. If they should break: "
+                        f"`bash .ai/bin/ai-log.sh guard accept {p}`.")
+
+    # ---- methods renamed or removed while saved data still calls them
+    cs = [p for p, c in st.items() if c == "M" and p.endswith(".cs")]
+    if cs:
+        s_, d_, b_ = code()
+        now_methods = {}
+        for f, t in s_.items():
+            for c, ms in methods_of(t).items(): now_methods.setdefault(c, {}).update(ms)
+        declared_anywhere = {n for ms in now_methods.values() for n in ms}
+        by_path = {pp: gg for gg, pp in idx.items()}
+        for f in sorted(cs):
+            old = methods_of((head_file(f) or b"").decode("utf-8", "replace"))
+            new = methods_of((target_file(f, staged) or b"").decode("utf-8", "replace"))
+            for cls in new:
+                oms = old.get(cls, {})
+                inherited = set()
+                for a in ancestry(cls, b_): inherited |= set(now_methods.get(a, {}))
+                gone = [n for n in oms if n not in new[cls] and n not in inherited]
+                fresh = [n for n in new[cls] if n not in oms and new[cls][n][1]]   # buttons call public methods
+                # also: saved calls into this class that name a method it doesn't have (e.g. renamed twice since the commit)
+                fam0 = family_of(cls, d_, b_, by_path)
+                names0 = {c for c, _ in fam0}
+                secs0 = find_uses(files, s_, d_, {gg: c for c, gg in fam0 if gg}, fam0, cls, None, None, None)
+                unchanged = lambda line: (re.match(r"`([^`]+)`", line) or [None, None])[1] not in st
+                for line in secs0.get("UnityEvent calls (Inspector-wired, e.g. buttons)", []):
+                    cm = re.search(r"→ (\w+)\.(\w+)\(", line)
+                    if not cm or cm.group(1) not in names0 or cm.group(2) in new[cls] or cm.group(2) in inherited \
+                            or cm.group(2) in gone or f"{cls}.{cm.group(2)}" in accepted:
+                        continue
+                    if cm.group(2) not in oms and unchanged(line):   # already broken before this change
+                        notes.append(f"Already broken before this change (no method `{cm.group(1)}.{cm.group(2)}`): {line}")
+                        continue
+                    gone.append(cm.group(2)); oms = dict(oms); oms[cm.group(2)] = None
+                queued = {(m.get("class"), m.get("from")) for m in calls_pending()}
+                for n in gone:
+                    key = f"{cls}.{n}"
+                    if key in accepted or (cls, n) in queued: continue
+                    to = gstate.get("renames", {}).get(key)
+                    detected = False
+                    if not to:
+                        same = [x for x in fresh if oms.get(n) is not None and new[cls][x] == oms[n]]
+                        if len(gone) == 1 and len(fresh) == 1: to, detected = fresh[0], True
+                        elif len(same) == 1: to, detected = same[0], True
+                        elif len(fresh) == 1 and oms.get(n) is None: to, detected = fresh[0], True   # the one new method
+                    fam = family_of(cls, d_, b_, by_path)
+                    secs = find_uses(files, s_, d_, {gg: c for c, gg in fam if gg}, fam, cls, n, None, None)
+                    keep = {k: v for k, v in secs.items() if k.startswith("UnityEvent") or k == "Animation events"}
+                    if n in declared_anywhere: keep.pop("Animation events", None)   # another class still has it
+                    if not any(keep.values()): continue
+                    renames.append((cls, n, to, detected))
+                    lines = [f"    - {t}" for k in keep for t, _ in group(list(dict.fromkeys(keep[k])))]
+                    what = (f"`{key}` looks renamed to `{to}`" if detected else f"`{key}` was renamed to `{to}`") if to \
+                        else f"`{key}` was removed or renamed"
+                    fix = ("Update them: `bash .ai/bin/ai-log.sh calls apply`." if to else
+                           f"If it was renamed: `bash .ai/bin/ai-log.sh calls rename {key} <new name>`, then `calls apply`. "
+                           f"Otherwise remove these calls, or `bash .ai/bin/ai-log.sh guard accept {key}` if they should go.")
+                    problems.append(f"{what}, but these still call it by name (Unity reports a missing method only when they run):\n"
+                                    + "\n".join(lines[:15]) + f"\n  {fix}")
+    for m in calls_pending():
+        waiting.append(f"`{m.get('summary')}` in " + ", ".join(f"`{f}`" for f in m.get("files", [])[:5])
+                       + " waits for the Unity Editor (binary files are updated there once the new code compiles).")
+    return problems, notes, waiting, renames
+
+
+def guard(args):
+    staged = "--staged" in args
+    rest = [a for a in args if a != "--staged"]
+    if rest[:1] == ["accept"]:
+        st = guard_state()
+        for x in rest[1:]:
+            if x not in st.setdefault("accept", []): st["accept"].append(x)
+        save_guard_state(st)
+        print("Accepted: " + ", ".join(f"`{x}`" for x in rest[1:]) + ". The guard won't report them again."); return 0
+    problems, notes, waiting, renames = analyse_guard(staged)
+    print("ACTION" if problems else ("UNITY" if waiting else "OK"))
+    for p in problems: print("- " + p)
+    for w in waiting: print("- " + w)
+    if notes:
+        print("--- notes")
+        for n in notes[:10]: print("- " + n)
+    return 0
+
+
+# ---------------------------------------------------------------- calls: rename the method names saved in assets
+def calls(args):
+    st = guard_state()
+    if args[:1] == ["rename"] and len(args) == 3 and re.fullmatch(r"\w+\.\w+", args[1]) and re.fullmatch(r"\w+", args[2]):
+        st.setdefault("renames", {})[args[1]] = args[2]; save_guard_state(st)
+        print(f"Noted: `{args[1]}` was renamed to `{args[2]}`. Now run `bash .ai/bin/ai-log.sh calls apply`."); return 0
+    if args[:1] not in (["apply"], []):
+        print("Usage: bash .ai/bin/ai-log.sh calls [apply | rename <Class.Old> <New>]"); return 2
+    problems, notes, waiting, renames = analyse_guard(False)
+    todo = [(c, o, n) for c, o, n, d in renames if n]
+    if not args:
+        if not renames: print("No saved button or animation-event calls name a removed method."); return 0
+        for c, o, n, d in renames:
+            print(f"- `{c}.{o}` → " + (f"`{n}`" + (" (detected)" if d else "") if n else "unknown: say it with `calls rename`"))
+        return 0
+    if not todo: print("Nothing to rename: no renamed method is still called from saved data."); return 0
+    files = project_files()
+    src, decl, bases = code_index(files)
+    by_path = {p: g for g, p in index().items()}
+    now_methods = {}
+    for f, t in src.items():
+        for c, ms in methods_of(t).items(): now_methods.setdefault(c, {}).update(ms)
+    declared = {n for ms in now_methods.values() for n in ms}
+    changed, queued = [], []
+    for cls, old, new in todo:
+        fam = family_of(cls, decl, bases, by_path)
+        names = {c for c, _ in fam}
+        anim_ok = old not in declared
+        bin_files = []
+        for f in files:
+            ext = os.path.splitext(f)[1]
+            if not (ext in SERIALIZED or f.endswith(".meta")): continue
+            try: data = open(os.path.join(ROOT, f), "rb").read()
+            except OSError: continue
+            if old.encode() not in data: continue
+            if data[:1] != b"%" and not f.endswith(".meta"):
+                doc = Doc.load(f) if f.startswith("Assets/") else None
+                if doc and any(m == old for pid in doc.order for _, _, _, m, _, _ in events(doc, doc.obj[pid][2])) or \
+                        (anim_ok and doc and any(isinstance(e, dict) and e.get("functionName") == old
+                                                 for pid in doc.order for e in (doc.obj[pid][2].get("m_Events") or [])
+                                                 if isinstance(doc.obj[pid][2].get("m_Events"), list))):
+                    bin_files.append(f)
+                continue
+            text = data.decode("utf-8", "surrogateescape")
+            t2 = rename_calls_text(f, text, old, new, names, anim_ok)
+            if t2 != text:
+                open(os.path.join(ROOT, f), "wb").write(t2.encode("utf-8", "surrogateescape")); changed.append(f)
+        if bin_files:
+            d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
+            m = {"version": 1, "kind": "calls", "created": time.strftime("%Y-%m-%d %H:%M"), "summary": f"{cls}.{old} → {new}",
+                 "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files}
+            json.dump(m, open(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), "w"), indent=1)
+            queued += bin_files
+        st.get("renames", {}).pop(f"{cls}.{old}", None)
+    save_guard_state(st)
+    if changed: print("Updated the saved calls in: " + ", ".join(f"`{f}`" for f in changed))
+    if queued: print("Queued for the Unity Editor (binary files; applied once the new code compiles): " + ", ".join(f"`{f}`" for f in queued))
+    print("Name these files in your changelog entry.")
+    return 0
+
+
+def rename_calls_text(path, text, old, new, names, anim_ok):
+    """Rename m_MethodName (UnityEvent calls whose target is one of the classes), prefab overrides of it, and
+    animation event functionName (when no other class has a method with the old name)."""
+    if path.endswith(".meta") or path.endswith(".anim"):
+        return re.sub(r"(\bfunctionName: )%s$" % re.escape(old), r"\g<1>" + new, text, flags=re.M) if anim_ok else text
+    doc = None
+    out, last = [], 0
+    for dm in re.finditer(r"^--- !u!(\d+) &(-?\d+)[^\n]*\n(.*?)(?=^--- !u!|\Z)", text, re.S | re.M):
+        body = dm.group(3)
+        if old not in body: continue
+        nb = body
+        if "m_PersistentCalls" in body:
+            if doc is None:
+                doc = Doc.load(path)
+            def fix_seg(sm):
+                seg = sm.group(0)
+                tm = re.match(r"\s*- m_Target: \{fileID: (-?\d+)", seg)
+                cls = re.search(r"m_TargetAssemblyTypeName: ([\w.+]+)", seg)
+                cname = cls.group(1).split(".")[-1].split("+")[-1] if cls else None
+                if not cname and tm and doc and int(tm.group(1)) in doc.obj and doc.obj[int(tm.group(1))][0] == 114:
+                    cname = doc.comp_name(int(tm.group(1)))[0]
+                if cname in names:
+                    seg = re.sub(r"(m_MethodName: )%s$" % re.escape(old), r"\g<1>" + new, seg, flags=re.M)
+                return seg
+            nb = re.sub(r"^[ ]*- m_Target: .*?(?=^[ ]*- m_Target: |\Z)", fix_seg, nb, flags=re.S | re.M)
+        if anim_ok:   # prefab-instance overrides of a call's method name
+            nb = re.sub(r"(propertyPath: \S*m_MethodName\n\s+value: )%s$" % re.escape(old), r"\g<1>" + new, nb, flags=re.M)
+        if nb != body:
+            out.append(text[last:dm.start(3)]); out.append(nb); last = dm.end(3)
+    out.append(text[last:])
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- fix-guid: put a guid back / repoint missing scripts
+def fix_guid(args):
+    if len(args) == 1 and not re.fullmatch(r"[0-9a-f]{32}", args[0]):
+        return restore_guid(args[0])
+    if len(args) == 2 and re.fullmatch(r"[0-9a-f]{32}", args[0]):
+        return repoint(args[0], args[1])
+    if args:
+        print("Usage: bash .ai/bin/ai-log.sh fix-guid [<asset path> | <missing guid> <script or asset>]"); return 2
+    return list_missing()
+
+
+def restore_guid(path):
+    path = rel(os.path.join(ROOT, path))
+    if not os.path.exists(os.path.join(ROOT, path)):
+        print(f"`{path}` doesn't exist."); return 1
+    meta = os.path.join(ROOT, path + ".meta")
+    want, source = meta_guid_of(head_file(path + ".meta")), path
+    if not want:   # moved: the deleted file with the same name had the guid
+        st = changes(False)
+        cands = [p for p, c in st.items() if c == "D" and not p.endswith(".meta") and os.path.basename(p) == os.path.basename(path)]
+        if len(cands) == 1:
+            want, source = meta_guid_of(head_file(cands[0] + ".meta")), cands[0]
+    if not want:
+        print(f"No earlier guid for `{path}` in the last commit (not there, and no deleted file of the same name)."); return 1
+    cur = open(meta, "rb").read() if os.path.exists(meta) else None
+    if cur is None:
+        open(meta, "wb").write(head_file(source + ".meta")); print(f"Restored `{path}.meta` from `{source}.meta` (guid `{want}`).")
+    elif meta_guid_of(cur) == want:
+        print(f"`{path}.meta` already has guid `{want}`."); return 0
+    else:
+        open(meta, "wb").write(re.sub(rb"guid: [0-9a-f]{32}", b"guid: " + want.encode(), cur, count=1))
+        print(f"Put guid `{want}` back into `{path}.meta` (it had `{meta_guid_of(cur)}`).")
+    if bridge_live(): print("Unity is open: it picks the change up on its next refresh.")
+    return 0
+
+
+def bridge_live():
+    try:
+        st = json.load(open(os.path.join(ROOT, ".ai", ".state", "unity-bridge.json")))
+        if time.time() - float(st.get("time", 0)) > 15: return False
+        pid = int(st.get("pid", 0))
+        if pid > 0 and os.name != "nt":   # on Windows os.kill would end the process: skip the check there
+            try: os.kill(pid, 0)   # a batch-mode run that has quit leaves a fresh heartbeat behind
+            except ProcessLookupError: return False
+            except (PermissionError, OSError): pass
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def repoint(old, target):
+    p = rel(os.path.join(ROOT, target)) if os.path.exists(os.path.join(ROOT, target)) else None
+    if not p:
+        hits = [f for f in project_files() if f.endswith(".cs") and stem(f) == target]
+        p = hits[0] if len(hits) == 1 else None
+    if not p:
+        print(f"No script or asset `{target}`."); return 1
+    new = meta_guid_of(open(os.path.join(ROOT, p + ".meta"), "rb").read()) if os.path.exists(os.path.join(ROOT, p + ".meta")) else None
+    if not new:
+        print(f"`{p}` has no .meta yet; open Unity once so it gets one."); return 1
+    if old in index():
+        print(f"guid `{old}` still belongs to `{index()[old]}`; only a guid that no asset has can be repointed."); return 1
+    changed, skipped = [], []
+    for f in project_files():
+        if not f.endswith((".unity", ".prefab", ".asset", ".mat", ".controller", ".anim", ".overrideController", ".playable")): continue
+        full = os.path.join(ROOT, f)
+        data = open(full, "rb").read()
+        if data[:1] == b"%":
+            if old.encode() not in data: continue
+            open(full, "wb").write(data.replace(b"guid: " + old.encode(), b"guid: " + new.encode())); changed.append(f)
+        else:
+            sw = swapped(old)
+            n = data.count(sw)
+            if not n: continue
+            res = read_objects(data)
+            ext = res[0] if res else []
+            if ext.count(old) != n:   # the bytes must be exactly the file's reference-table entries
+                skipped.append(f); continue
+            open(full, "wb").write(data.replace(sw, swapped(new))); changed.append(f)
+    print(f"Repointed guid `{old}` to `{p}` (`{new}`) in {len(changed)} file(s):")
+    for f in changed: print(f"- `{f}`")
+    if skipped: print("Not changed (the guid's bytes appear outside the reference table): " + ", ".join(f"`{f}`" for f in skipped))
+    if bridge_live(): print("Unity is open: it reloads these files on its next refresh (if one is the open scene, choose Reload).")
+    print("Name these files in your changelog entry.")
+    return 0
+
+
+def list_missing():
+    idx = index()
+    if not packages_known():
+        print("`Library/PackageCache` is missing, so package scripts can't be told from missing ones. Open the project in Unity once."); return 1
+    files = project_files()
+    src, decl, bases = code_index(files)
+    missing = {}
+    for f in files:
+        if not f.endswith((".unity", ".prefab")) or f.startswith(THIRD_PARTY): continue
+        doc = Doc.load(f)
+        if not doc: continue
+        for pid in doc.order:
+            cid, t, v = doc.obj[pid]
+            if cid != 114 or doc.is_stub(pid): continue
+            g = guid_of(v.get("m_Script") or {}, doc.ext)
+            if not g or g in idx or BUILTIN_GUID.match(g) or g in REMAPPED_GUIDS: continue
+            saved = {k for k in v if k not in SKIP_KEYS and not k.startswith(("m_", "__"))}
+            e = missing.setdefault(g, {"files": set(), "fields": set(), "n": 0})
+            e["files"].add(f); e["fields"] |= saved; e["n"] += 1
+    if not missing:
+        print("No missing scripts with a guid in the project's scenes and prefabs."); return 0
+    for g, e in sorted(missing.items(), key=lambda x: -x[1]["n"]):
+        best, score = None, 0
+        for c, f in decl.items():
+            if stem(f) != c or not f.startswith("Assets/"): continue
+            t = src.get(f, "")
+            n = sum(1 for k in e["fields"] if re.search(r"\b%s\b" % re.escape(k), t))
+            if n > score: best, score = f, n
+        print(f"- missing script `{g}`: {e['n']} component(s) in " + ", ".join(f"`{x}`" for x in sorted(e["files"])[:5])
+              + (f" (saved fields: {', '.join(sorted(e['fields'])[:6])})" if e["fields"] else ""))
+        if best and e["fields"] and score >= 0.75 * len(e["fields"]):
+            print(f"  `{best}` declares {score} of its {len(e['fields'])} saved fields. Repoint: `bash .ai/bin/ai-log.sh fix-guid {g} {best}`")
+    return 0
+
+# ================================================================ edit: change scenes and prefabs through the Unity Editor
+EDIT_USAGE = """Usage: bash .ai/bin/ai-log.sh edit <scene or prefab> <operation> ...
+  set     "<GameObject path>" <Component>.<field> <value>
+  wire    "<GameObject path>" <Component>.<event> "<target GameObject path>" <Component>.<Method> [<argument>]
+  unwire  "<GameObject path>" <Component>.<event> <Method or index>
+  add-component    "<GameObject path>" <Component>
+  remove-component "<GameObject path>" <Component>
+  create  "<parent GameObject path, or />" <name>
+  delete  "<GameObject path>"
+  active  "<GameObject path>" true|false
+  rename  "<GameObject path>" <new name>
+Values: numbers, true/false, text, an enum name, (x, y, z) or (r, g, b, a), #RRGGBB, none, an asset path (Assets/...),
+or an object in the same scene: scene:<GameObject path> or scene:<GameObject path>:<Component>.
+  bash .ai/bin/ai-log.sh edit status        queued edits and the latest results
+Edits are applied by the Unity Editor (text and binary files alike), which saves the scene or prefab."""
+EDIT_OPS = {"set": 3, "wire": 4, "unwire": 3, "add-component": 2, "remove-component": 2, "create": 2, "delete": 1,
+            "active": 2, "rename": 2}
+
+
+def edits_dir(): return os.path.join(ROOT, ".ai", ".state", "edits")
+
+
+def edit(args):
+    if args[:1] == ["status"]: return edit_status()
+    if len(args) < 3 or args[1] not in EDIT_OPS:
+        print(EDIT_USAGE); return 2
+    target, op, rest = args[0], args[1], args[2:]
+    need = EDIT_OPS[op]
+    if len(rest) < need or (op != "wire" and len(rest) > need) or (op == "wire" and len(rest) > 5):
+        print(EDIT_USAGE); return 2
+    files = find_file(target, (".unity", ".prefab"))
+    if len(files) != 1:
+        print(f"No scene or prefab named `{target}`." if not files else f"`{target}` matches several files: " + ", ".join(f"`{f}`" for f in files)); return 1
+    f = files[0]
+    # check the paths against the file now (objects created by queued edits count too)
+    doc = Doc.load(f)
+    paths = set()
+    if doc:
+        def every(n, seen):
+            if n in seen: return
+            seen.add(n); paths.add(doc.path(n))
+            for k in doc.children(n): every(k, seen)
+        seen = set()
+        for r in doc.roots(): every(r, seen)
+    for q in queued_edits():
+        if q.get("file") == f and q.get("op") == "create":
+            paths.add((q["path"].strip("/") + "/" if q["path"].strip("/") else "") + q["args"][0])
+    def check_path(pth):
+        pth = pth.strip("/")
+        if not doc or pth in paths: return True
+        near = sorted(p for p in paths if p.split("/")[-1] == pth.split("/")[-1])[:5]
+        print(f"No GameObject `{pth}` in `{f}`." + (" Did you mean: " + ", ".join(f"`{n}`" for n in near) + "?" if near else
+              f" See them with `bash .ai/bin/ai-log.sh scene {stem(f)}`."))
+        return False
+    if not (op == "create" and rest[0].strip("/") == "") and not check_path(rest[0]): return 1
+    if op == "wire" and not check_path(rest[2]): return 1
+    os.makedirs(edits_dir(), exist_ok=True)
+    eid = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-{os.getpid() % 1000:03d}"
+    q = {"version": 1, "id": eid, "file": f, "op": op, "path": rest[0].strip("/"), "args": rest[1:],
+         "created": time.strftime("%Y-%m-%d %H:%M")}
+    json.dump(q, open(os.path.join(edits_dir(), eid + ".json"), "w"), indent=1)
+    desc = f"{op} {' '.join(json.dumps(a) if ' ' in a else a for a in rest)} in `{f}`"
+    if not bridge_live():
+        print(f"Queued: {desc}. Unity isn't open: the edit is applied when the project is next opened in the Unity Editor "
+              "(or in batch mode with -executeMethod AiDocs.Bridge.Bridge.RunOnce).")
+        return 0
+    wait = int(os.environ.get("UNITY_COMPILE_WAIT", "40"))
+    res = os.path.join(edits_dir(), eid + ".result.json")
+    end = time.time() + wait
+    while time.time() < end and not os.path.exists(res): time.sleep(0.5)
+    if not os.path.exists(res):
+        print(f"Queued: {desc}. Unity hasn't applied it after {wait}s (it waits while compiling, in play mode, or while "
+              "scripts have errors). Check with `bash .ai/bin/ai-log.sh edit status`."); return 0
+    r = json.load(open(res)); os.remove(res)
+    print(("Done: " if r.get("ok") else "Failed: ") + r.get("message", desc))
+    return 0 if r.get("ok") else 1
+
+
+def queued_edits():
+    d = edits_dir()
+    out = []
+    for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if n.endswith(".json") and not n.endswith(".result.json"):
+            try: out.append(json.load(open(os.path.join(d, n))))
+            except (OSError, ValueError): pass
+    return out
+
+
+def edit_status():
+    q = queued_edits()
+    d = edits_dir()
+    results = sorted(n for n in os.listdir(d) if n.endswith(".result.json")) if os.path.isdir(d) else []
+    if not q and not results: print("No queued edits."); return 0
+    for e in q: print(f"- queued: {e['op']} `{e['path']}` {' '.join(e['args'])} in `{e['file']}`")
+    for n in results:
+        try: r = json.load(open(os.path.join(d, n)))
+        except (OSError, ValueError): continue
+        print(("- done: " if r.get("ok") else "- failed: ") + r.get("message", n))
+        os.remove(os.path.join(d, n))
+    if q and not bridge_live(): print("Unity isn't open: queued edits are applied when it is.")
+    return 0
+
 if __name__ == "__main__":
     cmd = sys.argv[2] if len(sys.argv) > 2 else ""
     rest = sys.argv[3:]
     if cmd == "outline": sys.exit(outline(rest))
     if cmd == "refs": sys.exit(refs(rest))
+    if cmd == "guard": sys.exit(guard(rest))
+    if cmd == "calls": sys.exit(calls(rest))
+    if cmd == "fix-guid": sys.exit(fix_guid(rest))
+    if cmd == "edit": sys.exit(edit(rest))
     print(__doc__.strip()); sys.exit(2)

@@ -42,62 +42,18 @@ out_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, ".ai", "gene
 rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
 third = lambda p: p.startswith(THIRD_PARTY) or "/Editor/" in p or p.startswith("Assets/Editor/")
 
-# ---- asset GUIDs from .meta files
-scripts, prefabs, scenes, assets = {}, {}, [], {}   # guid -> path ; list of scene paths ; every asset's guid -> path
+# ---- asset GUIDs from .meta files (cached in .ai/.state/: only changed .meta files are read again)
+assets = asset_index(root)   # every asset's guid -> path: project, embedded packages, Library/PackageCache
+scripts = {g: p for g, p in assets.items() if p.startswith("Assets/") and p.endswith(".cs")}
+prefabs = {g: p for g, p in assets.items() if p.startswith("Assets/") and p.endswith(".prefab")}
+scenes = []
 for d, dirs, files in os.walk(os.path.join(root, "Assets")):
     for f in files:
-        full = os.path.join(d, f)
-        if f.endswith(".unity"):
-            if not rel(full).startswith(THIRD_PARTY):
-                scenes.append(rel(full))
-            continue
-        if not f.endswith(".meta"):
-            continue
-        target = f[:-5]
-        try:
-            m = re.search(r"guid: ([0-9a-f]{32})", open(full, errors="ignore").read(512))
-        except OSError:
-            continue
-        if m:
-            p = rel(os.path.join(d, target))
-            assets[m.group(1)] = p
-            if target.endswith((".cs", ".prefab")):
-                (scripts if target.endswith(".cs") else prefabs)[m.group(1)] = p
+        if f.endswith(".unity") and not rel(os.path.join(d, f)).startswith(THIRD_PARTY):
+            scenes.append(rel(os.path.join(d, f)))
 scenes.sort()
-
-def meta_guids(top, out):
-    for d, dirs, files in os.walk(top):
-        for f in files:
-            if f.endswith(".meta"):
-                try: m = re.search(r"guid: ([0-9a-f]{32})", open(os.path.join(d, f), errors="ignore").read(512))
-                except OSError: continue
-                if m: out[m.group(1)] = rel(os.path.join(d, f[:-5]))
-    return out
-
-# package assets: embedded packages in Packages/, downloaded ones in Library/PackageCache (cached by folder names,
-# which change whenever a package version does)
 cache_dir = os.path.join(root, "Library", "PackageCache")
 packages_known = os.path.isdir(cache_dir) or not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
-if os.path.isdir(cache_dir):
-    sig = "|".join(sorted(os.listdir(cache_dir)))
-    cache_file = os.path.join(root, ".ai", ".state", "package-guids.txt")
-    pkg = {}
-    try:
-        lines = open(cache_file, errors="ignore").read().split("\n")
-        if lines[0] == sig: pkg = dict(l.split(" ", 1) for l in lines[1:] if " " in l)
-    except OSError:
-        pass
-    if not pkg:
-        meta_guids(cache_dir, pkg)
-        if os.path.isdir(os.path.join(root, ".ai")):
-            try:
-                os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-                open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in pkg.items()))
-            except OSError:
-                pass
-    assets.update(pkg)
-for d in (os.listdir(os.path.join(root, "Packages")) if os.path.isdir(os.path.join(root, "Packages")) else []):
-    if os.path.isdir(os.path.join(root, "Packages", d)): meta_guids(os.path.join(root, "Packages", d), assets)
 
 def swapped(g):  # binary serialization stores each hex pair nibble-swapped
     return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))

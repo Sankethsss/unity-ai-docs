@@ -467,39 +467,81 @@ def is_pptr(v):
 
 # ---------------------------------------------------------------- every asset's guid
 def asset_index(root):
-    """{guid: project-relative path} of every asset in Assets/, embedded packages and Library/PackageCache (cached in
-    .ai/.state/package-guids.txt, the same cache the facts generator uses)."""
+    """{guid: project-relative path} of every asset in Assets/, embedded packages and Library/PackageCache.
+
+    Package guids are cached in .ai/.state/package-guids.txt (keyed by the PackageCache folder names), and the guid
+    of each project .meta file in .ai/.state/meta-guids.tsv (keyed by its size and modification time), so a second
+    run only stats the files instead of reading 1000s of them."""
     rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
     out = {}
-    def scan(top):
+    state = os.path.join(root, ".ai", ".state")
+    can_cache = os.path.isdir(os.path.join(root, ".ai"))
+
+    def read_guid(full):
+        try:
+            m = re.search(r"guid: ([0-9a-f]{32})", open(full, errors="ignore").read(512))
+        except OSError:
+            return None
+        return m.group(1) if m else None
+
+    def scan(top, cache=None, seen=None):
         for d, dirs, files in os.walk(top):
             for f in files:
                 if not f.endswith(".meta"): continue
-                try:
-                    m = re.search(r"guid: ([0-9a-f]{32})", open(os.path.join(d, f), errors="ignore").read(512))
-                except OSError:
-                    continue
-                if m: out[m.group(1)] = rel(os.path.join(d, f[:-5]))
+                full = os.path.join(d, f)
+                r = rel(full)
+                if cache is None:
+                    g = read_guid(full)
+                else:
+                    try: st = os.stat(full)
+                    except OSError: continue
+                    key = f"{st.st_size}:{st.st_mtime_ns}"
+                    hit = cache.get(r)
+                    g = hit[1] if hit and hit[0] == key else read_guid(full)
+                    seen[r] = (key, g or "")
+                if g: out[g] = r[:-5]
+
     cache_dir = os.path.join(root, "Library", "PackageCache")
     if os.path.isdir(cache_dir):
         sig = "|".join(sorted(os.listdir(cache_dir)))
-        cache_file = os.path.join(root, ".ai", ".state", "package-guids.txt")
+        cache_file = os.path.join(state, "package-guids.txt")
+        pkg = {}
         try:
             lines = open(cache_file, errors="ignore").read().split("\n")
             if lines[0] == sig:
-                out.update(dict(l.split(" ", 1) for l in lines[1:] if " " in l))
+                pkg = dict(l.split(" ", 1) for l in lines[1:] if " " in l)
         except OSError:
             pass
-        if not out:
-            scan(cache_dir)
-            if os.path.isdir(os.path.join(root, ".ai")):
+        if not pkg:
+            scan(cache_dir); pkg = dict(out)
+            if can_cache:
                 try:
-                    os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-                    open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in out.items()))
+                    os.makedirs(state, exist_ok=True)
+                    open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in pkg.items()))
                 except OSError:
                     pass
+        out.update(pkg)
     pk = os.path.join(root, "Packages")
     for d in (os.listdir(pk) if os.path.isdir(pk) else []):
         if os.path.isdir(os.path.join(pk, d)): scan(os.path.join(pk, d))
-    scan(os.path.join(root, "Assets"))
+
+    meta_file = os.path.join(state, "meta-guids.tsv")
+    cache, seen = {}, {}
+    if can_cache:
+        try:
+            for line in open(meta_file, encoding="utf-8", errors="ignore"):
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) == 3: cache[parts[0]] = (parts[1], parts[2])
+        except OSError:
+            pass
+    scan(os.path.join(root, "Assets"), cache, seen)
+    if can_cache and seen != cache:
+        try:
+            os.makedirs(state, exist_ok=True)
+            tmp = meta_file + f".{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for r, (key, g) in seen.items(): fh.write(f"{r}\t{key}\t{g}\n")
+            os.replace(tmp, meta_file)
+        except OSError:
+            pass
     return out
