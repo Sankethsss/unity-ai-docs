@@ -30,6 +30,7 @@ and a map of where each feature lives, so later agents (and people) can find the
 |---|---|---|---|
 | Claude Code (`claude`) | `CLAUDE.md` → `@AGENTS.md` | Yes: session summary, tracking, Stop hook | `CLAUDE.md`, `.claude/settings.json`, `.claude/commands/` |
 | Gemini CLI (`gemini`) | `GEMINI.md` → `@AGENTS.md` | Yes: `SessionStart`, `BeforeAgent`, `AfterTool`, `AfterAgent` hooks (Gemini asks you to trust project hooks once) | `GEMINI.md`, `.gemini/settings.json`, `.gemini/commands/` |
+| Google Antigravity (`antigravity`) | `AGENTS.md` (loaded on its own) | Yes: `SessionStart`, `PreInvocation`, `PostToolUse`, `Stop` hooks in `.agents/hooks.json`, under a hook definition named `ai-docs` (yours are kept). The Stop hook answers `"decision": "continue"` until the work is logged | `.agents/hooks.json`, `.agents/skills/` (`/map-project`, `/docs-check` as skills; Antigravity's workflows are deprecated) |
 | Cursor (`cursor`) | `.cursor/rules/ai-docs.mdc` (always applied) and `AGENTS.md` | **Experimental**: `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution`, `stop` hooks. Cursor's `stop` follow-up has been unreliable in some versions, so the git check is the backstop. | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json`, `.cursor/commands/` |
 | OpenAI Codex (`codex`) | `AGENTS.md` (native) | No hooks: runs `brief` / `verify` as `AGENTS.md` tells it, plus the git checks | none |
 | GitHub Copilot (`copilot`) | `.github/copilot-instructions.md` (its coding agent also reads `AGENTS.md`) | No hooks: `brief` / `verify` + git checks | `.github/copilot-instructions.md`, `.github/prompts/` |
@@ -42,7 +43,7 @@ and a map of where each feature lives, so later agents (and people) can find the
 **Files that change on their own:** list them in `IGNORE_CHANGES` in `.ai/config` (comma-separated globs, `*` also matches across folders). The Stop hooks, `verify` and the commit check then never ask for a log entry for them. The default list has files Unity, the package manager and the Android resolver rewrite; add project-specific ones such as `Assets/StreamingAssets/build_info`.
 
 **How enforcement works for every tool:**
-- **Hooks** (Claude Code, Gemini CLI, Cursor): the agent is stopped before it finishes and told exactly what to log, as described below. All three use the same checks.
+- **Hooks** (Claude Code, Gemini CLI, Google Antigravity, Cursor): the agent is stopped before it finishes and told exactly what to log, as described below. All of them use the same checks.
 - **`brief` and `verify`** (tools without hooks): `AGENTS.md` tells the agent to run `bash .ai/bin/ai-log.sh brief` at the start of a task and `... verify` before finishing; `verify` exits with an error and a pre-filled entry until the work is logged.
 - **git `commit-msg` check** (everyone): a commit made by an AI agent that changes project files must include its changelog entry. AI commits are recognised by an `AI-Agent:` trailer (which `AGENTS.md` asks every agent to add) or a known agent co-author (Claude, Copilot, Cursor, Codex, Gemini, Devin, aider, ...). Set `REQUIRE_LOG_FOR=all` in `.ai/config` to apply it to people too, or `off`.
 
@@ -279,13 +280,16 @@ bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
-378 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), the guard (`.meta` problems, deleted assets in use, renamed methods still called, `calls apply`, `fix-guid`), queued `edit`s, changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor and Gemini hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
+400 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), the guard (`.meta` problems, deleted assets in use, renamed methods still called, `calls apply`, `fix-guid`), queued `edit`s, changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor, Gemini and Antigravity hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
 - `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
 - The "mentions every file" check matches file names, not what the entry says about them.
 - Tools without hooks (Codex, Copilot, Windsurf, Aider) are checked only when they run `verify` as told, and at commit time; an agent that never commits and skips `verify` isn't stopped.
 - Cursor hooks are experimental (their `stop` follow-up has been unreliable in some Cursor versions); Gemini CLI project hooks need to be trusted once in Gemini.
+- Antigravity hooks are new (tested in one live session with Gemini). Antigravity ignores a hook that fails, so a problem there can't block the agent; `verify` and the git checks still apply.
+
+**Debugging any tool's hooks:** `touch .ai/.state/hook-log` and every hook call is appended to it: the input the tool sent, and what the Stop hook answered (newest 400 lines). Delete the file to turn it off.
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
 - Compile errors are checked only while the Unity Editor is open with the bridge; a project opened with errors already in it shows them after the next compile.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.

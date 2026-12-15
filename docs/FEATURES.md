@@ -74,7 +74,7 @@ The agent is shown, before its first step:
 - whether Unity is open, and current compile errors (with the bridge).
 
 ## 6. Stop hook: the agent can't finish until the docs are right
-**Runs:** at the end of every agent turn (Claude Code, Gemini CLI, Cursor), or `bash .ai/bin/ai-log.sh verify` for other tools.
+**Runs:** at the end of every agent turn (Claude Code, Gemini CLI, Google Antigravity, Cursor), or `bash .ai/bin/ai-log.sh verify` for other tools.
 
 It works out exactly what changed this turn (files edited with Edit/Write, plus everything git sees as changed if the agent used the shell; `.meta` files and `IGNORE_CHANGES` never count) and blocks the agent when:
 
@@ -218,14 +218,14 @@ Installed into each clone (`bash .ai/bin/ai-log.sh git-hooks` for teammates). Th
 
 | Tool | Checks |
 |---|---|
-| Claude Code, Gemini CLI | Hooks: session summary, change tracking, Stop hook |
+| Claude Code, Gemini CLI, Google Antigravity | Hooks: session summary, change tracking, Stop hook |
 | Cursor | Hooks (experimental) |
 | Codex, Copilot, Windsurf, Aider, any tool that reads `AGENTS.md` | `brief` and `verify`, as `AGENTS.md` tells them, plus the git checks |
 
 Choose tools with `install.sh --agents claude,cursor,...` or `all`; the choice is saved in `.ai/config`.
 
 ## 19. Slash commands: `/map-project` and `/docs-check`
-Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Copilot prompts, Windsurf workflows) from one source in `kit/commands/`.
+Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Antigravity skills, Copilot prompts, Windsurf workflows) from one source in `kit/commands/`.
 - **`/map-project`** builds or refreshes the map from the code, the generated facts and the coverage gaps.
 - **`/docs-check`** runs lint, stale, coverage and verify, and fixes what they find.
 

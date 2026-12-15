@@ -75,6 +75,7 @@ The installer sets up each tool you name. `AGENTS.md` is always installed and ho
 |---|---|---|
 | `claude` | Claude Code | Yes (hooks) |
 | `gemini` | Gemini CLI | Yes (hooks; Gemini asks you to trust them once) |
+| `antigravity` | Google Antigravity | Yes (hooks in `.agents/hooks.json`) |
 | `cursor` | Cursor | Experimental hooks (Cursor's "keep working" message has been unreliable in some versions) |
 | `codex` | OpenAI Codex | No hooks: the agent runs `brief` / `verify` as `AGENTS.md` tells it, plus git checks |
 | `copilot` | GitHub Copilot | No hooks: `brief` / `verify` + git checks |
@@ -203,6 +204,7 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 | `.ai/generated/unity-console.md` | Written by the Unity Editor: compile errors and Editor errors. Per machine, added to `.gitignore`. | No |
 | `CLAUDE.md`, `.claude/settings.json` | Claude Code: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
 | `GEMINI.md`, `.gemini/settings.json` | Gemini CLI: loads `AGENTS.md`; hook settings (merged with yours). | Yes |
+| `.agents/hooks.json`, `.agents/skills/` | Google Antigravity: hooks (an `ai-docs` entry next to yours) and the two commands as skills. Antigravity reads `AGENTS.md` on its own. | Yes |
 | `.cursor/rules/ai-docs.mdc`, `.cursor/hooks.json` | Cursor: always-applied rule; hooks (merged with yours). | Yes |
 | `.github/copilot-instructions.md` | Copilot: the rules (our block added to your file if you have one). | Yes |
 | `.windsurf/rules/ai-docs.md` | Windsurf: always-on rule. | Yes |
@@ -213,7 +215,7 @@ To check the map on every pull request, copy `extras/github-ai-docs.yml` from th
 
 ## 6. How it works day to day
 
-### Agents with hooks (Claude Code, Gemini CLI, Cursor)
+### Agents with hooks (Claude Code, Gemini CLI, Google Antigravity, Cursor)
 
 1. **Session start.** The agent is shown a short summary: the "check before trusting" rule, the mapped features, map coverage, the latest changelog titles (with the commit that added each), map paths that no longer exist, and map sections that may be out of date because files they list changed since. The Unity facts are regenerated first if scenes, prefabs or scripts changed.
 2. **While working.** Each file the agent edits is recorded, and so is any shell command it runs.
@@ -341,7 +343,7 @@ Names the map mentions on purpose that don't exist in the code (an example name,
 
 ## 8. Command reference
 
-**In your AI tool** (Claude Code, Cursor, Gemini CLI, Copilot, Windsurf):
+**In your AI tool** (Claude Code, Cursor, Gemini CLI, Antigravity, Copilot, Windsurf):
 
 | Command | What it does |
 |---|---|

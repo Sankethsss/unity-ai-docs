@@ -974,9 +974,10 @@ section "agents"
 if ! skip; then
   P=$(new_project agents)
   mkdir -p "$P/.cursor"; echo '{"version":1,"hooks":{"stop":[{"command":"echo team-stop"}]}}' > "$P/.cursor/hooks.json"
+  mkdir -p "$P/.agents"; echo '{"team-lint":{"PostToolUse":[{"matcher":"edit_file","hooks":[{"command":"./lint.sh"}]}]}}' > "$P/.agents/hooks.json"
   "$ROOT/install.sh" "$P" --agents all > "$P.install.log" 2>&1; rc=$?
   equals "install --agents all succeeds"               "$rc" "0"
-  has  "remembers the agents in .ai/config"            "$(cat "$P/.ai/config")" "AGENTS=claude,codex,cursor,copilot,gemini,windsurf,aider"
+  has  "remembers the agents in .ai/config"            "$(cat "$P/.ai/config")" "AGENTS=claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider"
   has  "Cursor rule is always applied"                 "$(cat "$P/.cursor/rules/ai-docs.mdc")" "alwaysApply: true"
   has  "Cursor rule carries the rules block"           "$(cat "$P/.cursor/rules/ai-docs.mdc")" "ai-docs:start"
   equals "Cursor hooks: 4 events + the team's stop"    "$(jq -c '[.version, (.hooks|keys), (.hooks.stop|length)]' "$P/.cursor/hooks.json")" '[1,["afterFileEdit","afterShellExecution","beforeSubmitPrompt","stop"],2]'
@@ -984,12 +985,15 @@ if ! skip; then
   equals "GEMINI.md imports AGENTS.md"                 "$(cat "$P/GEMINI.md")" "@AGENTS.md"
   equals "Gemini hooks: 4 events, ms timeouts"         "$(jq -c '[(.hooks|keys), .hooks.AfterTool[0].matcher, .hooks.SessionStart[0].hooks[0].timeout]' "$P/.gemini/settings.json")" '[["AfterAgent","AfterTool","BeforeAgent","SessionStart"],"write_file|replace|run_shell_command",60000]'
   has  "Windsurf rule is always on"                    "$(cat "$P/.windsurf/rules/ai-docs.md")" "trigger: always_on"
+  equals "Antigravity hooks: 4 events under ai-docs"   "$(jq -c '[(.["ai-docs"]|keys), .["ai-docs"].PostToolUse[0].matcher, .["ai-docs"].Stop[0].timeout]' "$P/.agents/hooks.json")" '[["PostToolUse","PreInvocation","SessionStart","Stop"],"write_file|edit_file|replace|create_file|run_command",120]'
+  has  "Antigravity skill has its frontmatter"         "$(cat "$P/.agents/skills/map-project/SKILL.md")" "name: map-project"
   has  "aider reads AGENTS.md"                         "$(cat "$P/.aider.conf.yml")" "AGENTS.md"
   [ -f "$P/.git/hooks/commit-msg" ] && ok "installs the commit-msg check" || bad "installs the commit-msg check"
   "$ROOT/install.sh" "$P" > "$P.install.log" 2>&1
-  has  "re-install without --agents keeps the list"    "$(cat "$P.install.log")" "agents:  claude,codex,cursor,copilot,gemini,windsurf,aider"
+  has  "re-install without --agents keeps the list"    "$(cat "$P.install.log")" "agents:  claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider"
   equals "re-install doesn't duplicate Cursor hooks"   "$(jq '[.hooks[][]] | length' "$P/.cursor/hooks.json")" "5"
   equals "re-install doesn't duplicate Gemini hooks"   "$(jq '[.hooks[][]] | length' "$P/.gemini/settings.json")" "4"
+  equals "re-install keeps others' Antigravity hooks"  "$(jq -c 'keys' "$P/.agents/hooks.json")" '["ai-docs","team-lint"]'
   equals "re-install keeps one rules block per file"   "$(grep -c 'ai-docs:start' "$P/.cursor/rules/ai-docs.mdc")" "1"
   out="$("$ROOT/install.sh" "$P" --agents claude,vim 2>&1)"; rc=$?
   equals "unknown agent names are rejected"            "$rc" "1"
@@ -1023,6 +1027,42 @@ if ! skip; then
 - \`Assets/Scripts/Util.cs\` - helper for the save system"
   out="$(gin AfterAgent ',"stop_hook_active":true' | env -u CLAUDE_PROJECT_DIR GEMINI_PROJECT_DIR="$P" sh -c "$(gc AfterAgent)")"
   equals "Gemini stop passes once logged"               "$out" "{}"
+  reset_tree "$P"
+
+  # Antigravity, through the exact commands in .agents/hooks.json (no env var; root from workspacePaths)
+  ac() { jq -r ".[\"ai-docs\"].$1[0] | (.hooks[0].command // .command)" "$P/.agents/hooks.json"; }
+  ain() { printf '{"conversationId":"a1","workspacePaths":["%s"],"cwd":"%s","modelName":"Gemini Test","lastUserInput":"%s","hookEventName":"%s"%s}' "$P" "$P" "${3:-do it}" "$1" "${2:-}"; }
+  out="$(cd "$P" && ain SessionStart | env -u CLAUDE_PROJECT_DIR sh -c "$(ac SessionStart)")"
+  has  "Antigravity session: injected system message"  "$(printf '%s' "$out" | jq -r '.injectSteps[0].systemMessage.systemMessage')" "## Project docs (.ai/)"
+  out="$(cd "$P" && ain PreInvocation ',"invocationNum":1' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac PreInvocation)")"
+  equals "Antigravity start prints only JSON"           "$out" "{}"
+  echo "// a" >> "$P/Assets/Scripts/Util.cs"
+  out="$(cd "$P" && ain PostToolUse ',"toolCall":{"id":"t1","name":"edit_file","args":{"Path":"'"$P"'/Assets/Scripts/Util.cs"}},"stepIdx":3' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac PostToolUse)")"
+  equals "Antigravity tool hook prints only JSON"       "$out" "{}"
+  ( cd "$P" && ain PreInvocation ',"invocationNum":2' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac PreInvocation)" ) >/dev/null
+  out="$(cd "$P" && ain Stop ',"executionNum":1,"terminationReason":"NO_TOOL_CALL","continuationActive":false' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)")"
+  equals "Antigravity stop keeps it going (continue)"   "$(printf '%s' "$out" | jq -r .decision)" "continue"
+  has  "...a second invocation kept the tracked edit"   "$(printf '%s' "$out" | jq -r .reason)" "Assets/Scripts/Util.cs"
+  out="$(cd "$P" && ain Stop ',"terminationReason":"USER_CANCELED"' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)")"
+  equals "Antigravity: a cancel by the user isn't blocked" "$out" "{}"
+  cli "$P" log "util" --why "save system" "Assets/Scripts/Util.cs - helper for the save system" >/dev/null
+  out="$(cd "$P" && ain Stop ',"continuationActive":true' | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)")"
+  equals "Antigravity stop passes once logged"          "$out" "{}"
+  has  "...and the log names Antigravity and its model" "$(cat "$P/.ai/AI_CHANGELOG.md")" "Antigravity (Gemini Test)"
+  touch "$P/.ai/.state/hook-log"
+  ( cd "$P" && ain PreInvocation ',"invocationNum":0' "do it" | env -u CLAUDE_PROJECT_DIR sh -c "$(ac PreInvocation)" ) >/dev/null
+  echo "// b" >> "$P/Assets/Scripts/Util.cs"
+  ( cd "$P" && ain PostToolUse ',"toolCall":{"id":"t2","name":"edit_file","args":{"Path":"'"$P"'/Assets/Scripts/Util.cs"}}' "do it" | env -u CLAUDE_PROJECT_DIR sh -c "$(ac PostToolUse)" ) >/dev/null
+  out="$(cd "$P" && ain Stop ',"continuationActive":false' "do it" | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)")"
+  equals "same message again: a new request is checked" "$(printf '%s' "$out" | jq -r .decision)" "continue"
+  has  "hook log records the hook input"               "$(cat "$P/.ai/.state/hook-log")" "antigravity-stop {"
+  has  "...and what the Stop hook answered"            "$(cat "$P/.ai/.state/hook-log")" "antigravity-stop -> asks the agent to continue (1/2)"
+  cli "$P" log "util b" --why "x" "Assets/Scripts/Util.cs - second helper" >/dev/null
+  ( cd "$P" && ain Stop ',"continuationActive":true' "do it" | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)" ) >/dev/null
+  has  "...including when it passes"                   "$(cat "$P/.ai/.state/hook-log")" "antigravity-stop -> passes"
+  rm -f "$P/.ai/.state/hook-log"
+  out="$(cd "$P/Assets" && ain Stop | env -u CLAUDE_PROJECT_DIR sh -c "$(ac Stop)")"
+  equals "Antigravity hook works from a subfolder"      "$out" "{}"
   reset_tree "$P"
 
   # Tools without hooks: brief + verify
@@ -1119,6 +1159,7 @@ if ! skip; then
   "$ROOT/uninstall.sh" "$P" > "$TMP/uc.log" 2>&1
   [ ! -e "$P/.gemini/commands/map-project.toml" ] && ok "uninstall removes generated commands" || bad "uninstall removes generated commands"
   equals "uninstall keeps the user's command"          "$(cat "$P/.claude/commands/docs-check.md")" "my own"
+  [ ! -e "$P/.agents" ] && ok "uninstall removes the Antigravity hooks and skills" || bad "uninstall removes the Antigravity hooks and skills" "$(ls -R "$P/.agents" 2>&1)"
 
   # scene links
   P=$(new_project links)

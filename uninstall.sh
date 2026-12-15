@@ -33,6 +33,17 @@ unhook_json() {  # $1 = file: remove our hook entries (those mentioning ai-log.s
 }
 unhook_json "$DEST/.cursor/hooks.json"
 unhook_json "$DEST/.gemini/settings.json"
+AH="$DEST/.agents/hooks.json"   # Antigravity: our hook definition is the "ai-docs" key
+if [ -f "$AH" ] && command -v jq >/dev/null && jq -e 'has("ai-docs")' "$AH" >/dev/null 2>&1; then
+  jq 'del(.["ai-docs"])' "$AH" > "$AH.tmp" && mv "$AH.tmp" "$AH"
+  if [ "$(jq -c . "$AH")" = "{}" ]; then rm "$AH"; echo "  removed  .agents/hooks.json (nothing else in it)"
+  else echo "  removed  our hooks from .agents/hooks.json"; fi
+fi
+for c in map-project docs-check; do
+  s="$DEST/.agents/skills/$c/SKILL.md"
+  [ -f "$s" ] && grep -q "ai-docs: generated" "$s" && rm "$s" && rmdir "$DEST/.agents/skills/$c" 2>/dev/null && echo "  removed  .agents/skills/$c"
+done
+rmdir "$DEST/.agents/skills" "$DEST/.agents" 2>/dev/null
 
 unblock() {  # $1 = file: remove our rules block; delete the file if only our block (and front matter) was in it
   local f="$DEST/$1"

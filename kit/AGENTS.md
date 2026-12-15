@@ -48,7 +48,7 @@ A Stop hook checks this before you can finish. If something is missing, it tells
 Git checks also apply to every tool and person: commits that delete or move files the map still lists, or that commit a map with broken paths or names, are blocked; commits made by an AI agent that change project files must include the changelog entry; commits that rename or remove serialized fields must include the moved values; and commits that break references (as above) or leave a new file's existing `.meta` unstaged are blocked. Skip once with `AI_DOCS_SKIP=1 git commit ...`.
 
 ## If your tool doesn't run these checks for you
-Claude Code, Gemini CLI and Cursor run the checks automatically through hooks. In any other tool (Codex, Copilot, Windsurf, Aider, ...), do it yourself:
+Claude Code, Gemini CLI, Google Antigravity and Cursor run the checks automatically through hooks. In any other tool (Codex, Copilot, Windsurf, Aider, ...), do it yourself:
 1. **At the start of a task**, run `bash .ai/bin/ai-log.sh brief` and read the output (recent changes, possibly out-of-date map sections).
 2. **Before you finish**, run `bash .ai/bin/ai-log.sh verify` and fix everything it reports until it prints `OK`.
 3. **When you commit**, end the commit message with a trailer naming yourself, e.g. `AI-Agent: Codex (gpt-5)`, and include the `.ai/` changes in the same commit.

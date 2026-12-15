@@ -9,6 +9,7 @@
 # Same steps for other agents' hooks (input/output in each tool's format):
 #   cursor-prompt | cursor-edit | cursor-shell | cursor-stop      (.cursor/hooks.json, experimental)
 #   gemini-session | gemini-start | gemini-tool | gemini-stop    (.gemini/settings.json)
+#   antigravity-session | antigravity-start | antigravity-tool | antigravity-stop   (.agents/hooks.json)
 # For agents without hooks (Codex, Copilot, Windsurf, Aider, ...), AGENTS.md tells them to run:
 #   brief        the session summary (what the SessionStart hook would show)
 #   verify       check uncommitted changes against the changelog/map rules; exit 1 if something's missing
@@ -56,11 +57,11 @@ MAX_BLOCKS=2                                   # reminders before letting the ag
 
 MODE="${1:-}"
 INPUT=""
-case "$MODE" in session|start|track|check|cursor-*|gemini-*) INPUT="$(cat)" ;; esac
+case "$MODE" in session|start|track|check|cursor-*|gemini-*|antigravity-*) INPUT="$(cat)" ;; esac
 # Project root: Claude Code and Gemini CLI set an env var; Cursor passes workspace_roots; otherwise the cwd.
 ROOT="${CLAUDE_PROJECT_DIR:-${GEMINI_PROJECT_DIR:-}}"
 if [ -z "$ROOT" ]; then
-  ROOT="$(printf '%s' "$INPUT" | grep -o '"workspace_roots"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"' | head -n1 \
+  ROOT="$(printf '%s' "$INPUT" | grep -oE '"(workspace_roots|workspacePaths)"[[:space:]]*:[[:space:]]*\[[[:space:]]*"[^"]*"' | head -n1 \
           | sed 's/.*"\([^"]*\)"$/\1/; s#\\\\#/#g')"
   ROOT="${ROOT:-$(pwd)}"; case "$ROOT" in */.cursor) ROOT="${ROOT%/.cursor}" ;; esac
 fi
@@ -102,10 +103,17 @@ case "$MODE" in
   cursor-stop)   FMT=cursor ACTION=check ;;
   gemini-session) FMT=gemini ACTION=session ;; gemini-start) FMT=gemini ACTION=start ;;
   gemini-tool)   FMT=gemini ACTION=track ;;  gemini-stop) FMT=gemini ACTION=check ;;
+  antigravity-session) FMT=antigravity ACTION=session ;; antigravity-start) FMT=antigravity ACTION=start ;;
+  antigravity-tool)    FMT=antigravity ACTION=track ;;   antigravity-stop)  FMT=antigravity ACTION=check ;;
   *) FMT=claude ACTION="$MODE" ;;
 esac
 case "$ACTION" in session|start|track|check)
-  if [ ! -d "$AI" ]; then [ "$FMT" = gemini ] && echo '{}'; exit 0; fi   # docs removed or never installed
+  # Debugging a tool's hooks: touch .ai/.state/hook-log and each hook's input is appended to it (newest 400 lines kept)
+  if [ -f "$AI/.state/hook-log" ]; then
+    { printf '%s %s ' "$(date '+%H:%M:%S')" "$MODE"; printf '%s' "$INPUT" | tr -d '\n' | cut -c1-2000; echo; } >> "$AI/.state/hook-log" 2>/dev/null
+    tail -n 400 "$AI/.state/hook-log" > "$AI/.state/hook-log.tmp" 2>/dev/null && mv "$AI/.state/hook-log.tmp" "$AI/.state/hook-log"
+  fi
+  if [ ! -d "$AI" ]; then case "$FMT" in gemini|antigravity) echo '{}' ;; esac; exit 0; fi   # docs removed or never installed
   trap 'exit 0' TERM INT HUP ;;
 esac
 
@@ -688,7 +696,7 @@ verify() {  # for agents without hooks: check this working tree's uncommitted ch
 }
 
 is_ai_commit() {  # $1 = commit message file
-  grep -qiE '^(AI-Agent:|Co-authored-by:.*(claude|anthropic|copilot|cursor|codex|openai|gemini|google-labs|devin|aider|windsurf|codeium|cline|jules|amp|junie))' "$1" 2>/dev/null && return 0
+  grep -qiE '^(AI-Agent:|Co-authored-by:.*(claude|anthropic|copilot|cursor|codex|openai|gemini|antigravity|google-labs|devin|aider|windsurf|codeium|cline|jules|amp|junie))' "$1" 2>/dev/null && return 0
   printf '%s' "$(git var GIT_AUTHOR_IDENT 2>/dev/null)" | grep -qiE '\((aider)\)|^(Claude|Copilot|Cursor|Codex|Gemini|Devin)'
 }
 
@@ -781,7 +789,7 @@ detect_agent() {  # the agent whose hooks ran most recently (within 12 h), e.g. 
   done
   [ -n "$best" ] || { printf 'AI agent'; return; }
   fmt="$(cat "$best/agent")"; model="$(cat "$best/model" 2>/dev/null)"
-  case "$fmt" in cursor) printf 'Cursor' ;; gemini) printf 'Gemini CLI' ;; *) printf 'Claude Code' ;; esac
+  case "$fmt" in cursor) printf 'Cursor' ;; gemini) printf 'Gemini CLI' ;; antigravity) printf 'Antigravity' ;; *) printf 'Claude Code' ;; esac
   [ -n "$model" ] && printf ' (%s)' "$model"
 }
 
@@ -869,8 +877,14 @@ log_entry() {
   echo "Logged in .ai/AI_CHANGELOG.md: ## $when - $title"
 }
 
+stop_passed() {  # the Stop hook lets the agent finish: say so in the hook log; a new Antigravity request snapshots again
+  rm -f "$STATE/blocks" "$STATE/turnkey"
+  [ -f "$AI/.state/hook-log" ] && echo "$(date '+%H:%M:%S') $MODE -> passes (nothing to fix)" >> "$AI/.state/hook-log"
+  emit_quiet
+}
+
 emit_quiet() {  # a hook with nothing to say, in the agent's format
-  case "$FMT" in gemini) echo '{}' ;; cursor) [ "$MODE" = cursor-prompt ] && echo '{"continue":true}' || echo '{}' ;; esac
+  case "$FMT" in gemini|antigravity) echo '{}' ;; cursor) [ "$MODE" = cursor-prompt ] && echo '{"continue":true}' || echo '{}' ;; esac
 }
 
 split_map() {
@@ -927,7 +941,7 @@ split_map() {
 
 # ---------------------------------------------------------------- state
 
-SID="$(json_field session_id)"; [ -n "$SID" ] || SID="$(json_field conversation_id)"; SID="${SID:-default}"
+SID="$(json_field session_id)"; [ -n "$SID" ] || SID="$(json_field conversation_id)"; [ -n "$SID" ] || SID="$(json_field conversationId)"; SID="${SID:-default}"
 STATE="$AI/.state/$SID"
 
 case "$ACTION" in
@@ -935,13 +949,15 @@ case "$ACTION" in
 # Session start: the summary is added to the agent's context.
 session)
   mkdir -p "$STATE"
-  model="$(json_field model)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
+  model="$(json_field model)"; [ -n "$model" ] || model="$(json_field modelName)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
   printf '%s' "$FMT" > "$STATE/agent"
   find "$AI/.state" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
   archive >/dev/null
   text="$(session_text)"
   if [ "$FMT" = gemini ]; then
     printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$(json_escape "$text")"
+  elif [ "$FMT" = antigravity ]; then
+    printf '{"injectSteps":[{"systemMessage":{"systemMessage":"%s"}}]}\n' "$(json_escape "$text")"
   else
     printf '%s\n' "$text"
   fi
@@ -951,6 +967,12 @@ session)
 # Prompt submitted: snapshot the project for this turn.
 start)
   mkdir -p "$STATE"
+  if [ "$FMT" = antigravity ]; then   # PreInvocation can run more than once per request: snapshot only for a new one
+    key="$(printf '%s' "$(json_field lastUserInput)" | cksum | cut -d' ' -f1)"
+    [ -f "$STATE/start" ] && [ "$(cat "$STATE/turnkey" 2>/dev/null)" = "$key" ] && { emit_quiet; exit 0; }
+    printf '%s' "$key" > "$STATE/turnkey"
+    model="$(json_field modelName)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
+  fi
   rm -f "$STATE/touched" "$STATE/bash_used" "$STATE/blocks" "$STATE/generated"
   touch "$STATE/start"; printf '%s' "$FMT" > "$STATE/agent"
   if [ -f "$CHANGELOG" ]; then cp "$CHANGELOG" "$STATE/changelog.base"; else : > "$STATE/changelog.base"; fi
@@ -971,10 +993,15 @@ start)
 track)
   [ -f "$STATE/start" ] || { emit_quiet; exit 0; }
   tool="$(json_field tool_name)"
+  if [ "$FMT" = antigravity ]; then   # {"toolCall": {"name": ..., "args": {"Path": ...}}}
+    tool="$(printf '%s' "$INPUT" | tr -d '\n' | sed -n 's/.*"toolCall"[[:space:]]*:[[:space:]]*{//p' \
+            | grep -o '"name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n1 | sed 's/^[^:]*:[[:space:]]*"//; s/"$//')"
+  fi
   case "$MODE:$tool" in
-    cursor-shell:*|*:Bash|*:run_shell_command) touch "$STATE/bash_used"; emit_quiet; exit 0 ;;
+    cursor-shell:*|*:Bash|*:run_shell_command|antigravity-tool:*command*) touch "$STATE/bash_used"; emit_quiet; exit 0 ;;
   esac
   p="$(json_field file_path)"; [ -n "$p" ] || p="$(json_field notebook_path)"
+  for k in Path TargetFile AbsolutePath FilePath path; do [ -n "$p" ] || p="$(json_field "$k")"; done
   [ -n "$p" ] || { emit_quiet; exit 0; }
   rel="$(to_rel "$p")"
   in_watch "$rel" && printf '%s\n' "$rel" >> "$STATE/touched"
@@ -985,6 +1012,7 @@ track)
 # The agent wants to stop: ask it to keep working until the docs are right (at most MAX_BLOCKS times).
 check)
   [ -f "$STATE/start" ] || { emit_quiet; exit 0; }
+  [ "$(json_field terminationReason)" = USER_CANCELED ] && { emit_quiet; exit 0; }   # the user stopped it (Antigravity)
   changed="$STATE/changed"; : > "$changed"
   [ -f "$STATE/touched" ] && cat "$STATE/touched" >> "$changed"
 
@@ -1018,27 +1046,29 @@ check)
     while IFS= read -r f; do GEN+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
       | grep -Fvxf "$STATE/gen.base" | cut -c4- | sed 's/.* -> //' | from_repo_root)
   fi
-  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && { rm -f "$STATE/blocks"; emit_quiet; exit 0; }
+  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && { stop_passed; exit 0; }
 
   # What did the agent add to the changelog this turn?
   NEWTEXT=""
   [ -f "$CHANGELOG" ] && NEWTEXT="$(diff "$STATE/changelog.base" "$CHANGELOG" | sed -n 's/^> //p')"
   model="$(cat "$STATE/model" 2>/dev/null)"
-  case "$FMT" in cursor) AGENT_NAME="Cursor" ;; gemini) AGENT_NAME="Gemini CLI" ;; *) AGENT_NAME="Claude Code" ;; esac
+  case "$FMT" in cursor) AGENT_NAME="Cursor" ;; gemini) AGENT_NAME="Gemini CLI" ;; antigravity) AGENT_NAME="Antigravity" ;; *) AGENT_NAME="Claude Code" ;; esac
   AGENT_NAME="$AGENT_NAME${model:+ ($model)}"
   evaluate
 
-  [ -z "$PROBLEMS" ] && { rm -f "$STATE/blocks"; emit_quiet; exit 0; }
+  [ -z "$PROBLEMS" ] && { stop_passed; exit 0; }
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
   if [ "$count" -ge "$MAX_BLOCKS" ]; then
     echo "ai-log: documentation still incomplete after $MAX_BLOCKS reminders; letting the agent stop." >&2
-    rm -f "$STATE/blocks"; emit_quiet; exit 0
+    stop_passed; exit 0
   fi
   echo $((count + 1)) > "$STATE/blocks"
   msg="$(json_escape "$PROBLEMS$NOTE")"
+  [ -f "$AI/.state/hook-log" ] && echo "$(date '+%H:%M:%S') $MODE -> asks the agent to continue ($((count + 1))/$MAX_BLOCKS): $(printf '%s' "$PROBLEMS" | tr '\n' ' ' | cut -c1-300)" >> "$AI/.state/hook-log"
   case "$FMT" in
     cursor) printf '{"followup_message":"%s"}\n' "$msg" ;;
     gemini) printf '{"decision":"deny","reason":"%s"}\n' "$msg" ;;
+    antigravity) printf '{"decision":"continue","reason":"%s"}\n' "$msg" ;;
     *)      printf '{"decision":"block","reason":"%s"}\n' "$msg" ;;
   esac
   exit 0
@@ -1129,7 +1159,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

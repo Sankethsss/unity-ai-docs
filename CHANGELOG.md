@@ -6,6 +6,28 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.14.0 (2026-12-15)
+
+### Added
+- **Google Antigravity support** (`install.sh --agents ...,antigravity`). Antigravity already reads `AGENTS.md`; the installer adds hooks in `.agents/hooks.json` under a hook definition named `ai-docs` (other definitions are kept), from Antigravity's hook documentation:
+  - `SessionStart`: the session summary, as an injected system message;
+  - `PreInvocation`: the snapshot for the request (only once per user request, even if it runs more than once);
+  - `PostToolUse` (`write_file`, `edit_file`, `replace`, `create_file`, `run_command`): change tracking, with the file from `toolCall.args.Path`;
+  - `Stop`: the same checks as the other Stop hooks; it answers `"decision": "continue"` with the reason until the work is logged (twice at most), and never blocks when the user cancelled.
+
+  The project is found from `workspacePaths` (Antigravity sets no project variable), and the hook commands fall back to the git top level if they don't start in the project folder. `/map-project` and `/docs-check` are installed as skills in `.agents/skills/`. AI commits with an Antigravity co-author are recognised by the commit check.
+- Found by reviewing a change Antigravity made in mlp-movie: it followed `AGENTS.md` and ran the kit's commands by hand, but nothing checked it before it finished.
+- **Tested in a live Antigravity session** (Gemini, "refactor the ads script" in mlp-movie): the request was snapshotted once although `PreInvocation` ran before each of its 7 steps; the three edited scripts were tracked (`edit_file`, including multi-edits); the first Stop came before any log entry, the hook made it continue, and the agent logged the change and finished with `verify` passing. Antigravity's file tools are `edit_file` and `write_file`, its shell tool `run_command`.
+- **Hook log for debugging:** `touch .ai/.state/hook-log` and each hook call is appended to it (the tool's input, and what the Stop hook answered); newest 400 lines.
+
+### Fixed (from the live test)
+- A new Antigravity request with the same text as the last one (e.g. "continue") is snapshotted again: the snapshot key is forgotten once the Stop hook passes.
+
+### Upgrade note
+- Re-run `install.sh` with `--agents` including `antigravity` (e.g. `--agents claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider`), then restart Antigravity in the project.
+
+---
+
 ## 0.13.0 (2026-12-15)
 
 ### Added

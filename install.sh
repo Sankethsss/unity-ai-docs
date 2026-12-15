@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Installs the Agentic Documentation kit into a Unity project.
-# Usage: ./install.sh /path/to/UnityProject [--agents claude,codex,cursor,copilot,gemini,windsurf,aider | all] [--no-unity-bridge]
+# Usage: ./install.sh /path/to/UnityProject [--agents claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider | all] [--no-unity-bridge]
 #   --agents  which AI tools to set up (default: the list in the project's .ai/config, else "claude").
 #             AGENTS.md is always installed; Codex, Copilot's coding agent, Cursor, Windsurf and others read it.
 #   --no-unity-bridge  don't add Packages/com.ai-docs.bridge (remembered as UNITY_BRIDGE=no in .ai/config)
@@ -20,7 +20,7 @@ done
 [ -n "$DEST" ] && [ -d "$DEST" ] || { echo "usage: $0 /path/to/UnityProject [--agents claude,cursor,...|all]"; exit 1; }
 DEST="$(cd "$DEST" && pwd)"
 [ -d "$DEST/Assets" ] || echo "warning: $DEST has no Assets/ folder - is this a Unity project?"
-ALL_AGENTS="claude,codex,cursor,copilot,gemini,windsurf,aider"
+ALL_AGENTS="claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider"
 
 copy_if_missing() {  # $1 = path relative to kit
   if [ -e "$DEST/$1" ]; then echo "  kept     $1 (already exists)"
@@ -70,6 +70,7 @@ put_command() {  # $1 = command name, $2 = format (claude|md|md-nofront|toml), $
     md)         printf -- '---\ndescription: %s\n---\n<!-- %s -->\n%s\n' "$desc" "$mark" "$body" > "$f" ;;
     md-nofront) printf -- '<!-- %s -->\n%s\n' "$mark" "$body" > "$f" ;;
     toml)       printf -- "# %s\ndescription = \"%s\"\nprompt = '''\n%s\n\nFocus (optional): {{args}}\n'''\n" "$mark" "$desc" "$body" > "$f" ;;
+    skill)      printf -- '---\nname: %s\ndescription: %s\n---\n<!-- %s -->\n%s\n' "$1" "$desc" "$mark" "$body" > "$f" ;;
   esac
 }
 
@@ -194,6 +195,25 @@ if has_agent gemini; then
         AfterTool:    [{matcher: "write_file|replace|run_shell_command", hooks: [{name: "ai-docs-track", type: "command", command: $c, timeout: 10000}]}],
         AfterAgent:   [{matcher: "*", hooks: [{name: "ai-docs-check",   type: "command", command: $d, timeout: 120000}]}]}}')"
   put_commands toml .gemini/commands .toml
+fi
+
+# --- Google Antigravity: reads AGENTS.md on its own; hooks in .agents/hooks.json (a hook definition named
+#     "ai-docs"), and /map-project, /docs-check as skills in .agents/skills/ (its workflows are deprecated)
+if has_agent antigravity; then
+  H="$DEST/.agents/hooks.json"; mkdir -p "$DEST/.agents"
+  # The hook process may not start in the project folder: fall back to the git top level; print {} if the kit is gone
+  acmd() { printf '%s' "sh -c 'f=.ai/bin/ai-log.sh; [ -f \"\$f\" ] || f=\"\$(git rev-parse --show-toplevel 2>/dev/null)/.ai/bin/ai-log.sh\"; if [ -f \"\$f\" ]; then bash \"\$f\" $1; else echo {}; fi' || echo {}"; }
+  ours="$(jq -n --arg a "$(acmd antigravity-session)" --arg b "$(acmd antigravity-start)" --arg c "$(acmd antigravity-tool)" \
+      --arg d "$(acmd antigravity-stop)" '{
+        SessionStart:  [{type: "command", command: $a, timeout: 60}],
+        PreInvocation: [{type: "command", command: $b, timeout: 20}],
+        PostToolUse:   [{matcher: "write_file|edit_file|replace|create_file|run_command", hooks: [{type: "command", command: $c, timeout: 10}]}],
+        Stop:          [{type: "command", command: $d, timeout: 120}]}')"
+  if [ ! -e "$H" ]; then printf '{}' > "$H"; fi
+  if jq --argjson o "$ours" '. + {"ai-docs": $o}' "$H" > "$H.tmp" 2>/dev/null; then mv "$H.tmp" "$H"; echo "  merged hooks into .agents/hooks.json"
+  else rm -f "$H.tmp"; echo "  !! .agents/hooks.json isn't valid JSON, so the hooks couldn't be added. Fix it and re-run."; exit 1; fi
+  for c in map-project docs-check; do put_command "$c" skill ".agents/skills/$c/SKILL.md"; done
+  echo "  updated  .agents/skills/ (map-project, docs-check)"
 fi
 
 # --- Windsurf: always-on workspace rule
