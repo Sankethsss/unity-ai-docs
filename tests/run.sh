@@ -16,6 +16,7 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@local GIT_COMMITTER_NAME=test 
 export GIT_CONFIG_NOSYSTEM=1 HOME="$TMP/home"; mkdir -p "$HOME"
 
 PASS=0; FAIL=0; FAILED=(); SKIP_SECTION=""
+export AI_DOCS_NO_WARM=1   # no background cache builds while tests run (the warm tests unset it)
 section() { if [ -n "$ONLY" ] && [[ "$1" != *"$ONLY"* ]]; then SKIP_SECTION=1; else SKIP_SECTION=""; echo; echo "== $1"; fi; }
 ok()  { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
 bad() { FAIL=$((FAIL + 1)); FAILED+=("$1"); printf '  FAIL  %s\n' "$1"; [ -n "${2:-}" ] && printf '%s\n' "$2" | head -n 12 | sed 's/^/          /'; }
@@ -622,9 +623,9 @@ EOF
   has  "explicit renames move the values"          "$(cat "$P2/Assets/Scenes/Cfg.unity")" "  x: 4"
   has  "...both of them"                           "$(cat "$P2/Assets/Scenes/Cfg.unity")" "  y: 9"
   printf 'using UnityEngine;\nusing UnityEngine.Serialization;\npublic class Cfg : MonoBehaviour { [FormerlySerializedAs("a")] public int x = 1; [FormerlySerializedAs("b")] public int y = 2; }\n' > "$P2/Assets/Scripts/Cfg.cs"
-  ( cd "$P2" && git checkout -q -- Assets/Scenes/Cfg.unity && rm -f .ai/.state/fields.json )
+  ( cd "$P2" && git checkout -q -- Assets/Scenes/Cfg.unity && rm -f .ai/.state/fields.json .ai/checks.json )
   equals "FormerlySerializedAs counts as kept"     "$(cli "$P2" fields check | head -1)" "OK"  # moving fields into a base class keeps their values; moving and renaming is a rename
-  ( cd "$P2" && git checkout -q -- . && rm -f .ai/.state/fields.json )
+  ( cd "$P2" && git checkout -q -- . && rm -f .ai/.state/fields.json .ai/checks.json )
   printf 'using UnityEngine;\npublic abstract class CfgBase : MonoBehaviour { public int a = 1; public int b = 2; }\n' > "$P2/Assets/Scripts/CfgBase.cs"
   printf 'using UnityEngine;\npublic class Cfg : CfgBase { }\n' > "$P2/Assets/Scripts/Cfg.cs"
   equals "fields moved into a base class are kept"   "$(cli "$P2" fields check | head -1)" "OK"
@@ -731,7 +732,7 @@ if ! skip; then
   has  "pre-commit blocks it"                        "$(cd "$P" && git commit -qm del 2>&1)" "This commit breaks references"
   cli "$P" guard accept Assets/Prefabs/Popup.prefab >/dev/null
   equals "accepted deletions aren't reported"        "$(cli "$P" guard | head -n1)" "OK"
-  rm -f "$P/.ai/.state/guard.json"; ( cd "$P" && git reset -q --hard )
+  rm -f "$P/.ai/.state/guard.json" "$P/.ai/checks.json"; ( cd "$P" && git reset -q --hard )
   # deleting something nothing uses is fine
   ( cd "$P" && git rm -q Assets/Scripts/Unused.cs Assets/Scripts/Unused.cs.meta )
   equals "deleting an unused asset is fine"          "$(cli "$P" guard | head -n1)" "OK"
@@ -757,7 +758,7 @@ if ! skip; then
   has  "...says how to name the rename"              "$out" "calls rename Menu.Open <new name>"
   cli "$P" calls rename Menu.Open B >/dev/null; cli "$P" calls apply >/dev/null
   has  "calls rename + apply"                        "$(cli "$P" scene Level1)" "MainMenu.B(\"go\")"
-  ( cd "$P" && git reset -q --hard ); rm -f "$P/.ai/.state/guard.json"
+  ( cd "$P" && git reset -q --hard ); rm -f "$P/.ai/.state/guard.json" "$P/.ai/checks.json"
   # moved into a base class: still found by Unity, not reported
   printf 'using UnityEngine;\npublic class MenuBase : MonoBehaviour { public void Open(string s) {} }\n' > "$P/Assets/Scripts/MenuBase.cs"
   printf 'using UnityEngine;\npublic class Menu : MenuBase { public string title; public GameObject panel; }\n' > "$P/Assets/Scripts/Menu.cs"
@@ -1419,6 +1420,76 @@ if ! skip; then
   check "$P" >/dev/null
   printf 'CACHED' > "$P/.ai/.state/eval-cache/problems"
   has  "second Stop reuses the answer"               "$(hook "$P" check '{"session_id":"t"}' | jq -r '.reason // empty')" "CACHED"
+fi
+
+section "fatigue"
+if ! skip; then
+  P=$(new_project fatigue); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  aimsg() { printf '%s\n\nAI-Agent: Claude Code (test)\n' "$1"; }
+  # a check slower than the budget doesn't hold the commit: it goes through, marked, and the caches are built
+  printf 'COMMIT_CHECK_BUDGET=1\n' >> "$P/.ai/config"
+  printf '\n// slow\n' >> "$P/Assets/Scripts/Caller.cs"; cli "$P" log "Slow" "Assets/Scripts/Caller.cs - test" >/dev/null
+  ( cd "$P" && git add -A )
+  s=$(date +%s); out="$(cd "$P" && AI_DOCS_TEST_SLOW=4 git commit -q -m "$(aimsg slow)" 2>&1)"; rc=$?; e=$(( $(date +%s) - s ))
+  equals "slow check: the commit goes through"       "$rc" "0"
+  [ "$e" -le 3 ] && ok "...without waiting for it (${e}s)" || bad "...without waiting for it (${e}s)"
+  has  "...says it wasn't checked"                   "$out" "took longer than 1s"
+  has  "...and marks the commit"                     "$(git -C "$P" log -1 --format=%B)" "AI-Docs-Skipped: checks timed out"
+  has  "...recorded in the statistics"               "$(cli "$P" stats)" "1 too slow"
+  # AI_DOCS_SKIP is recorded in the commit
+  printf '\n// skip\n' >> "$P/Assets/Scripts/Caller.cs"; ( cd "$P" && git add -A )
+  ( cd "$P" && AI_DOCS_SKIP=1 git commit -q -m "$(aimsg skipped)" ) >/dev/null 2>&1
+  has  "AI_DOCS_SKIP marks the commit"               "$(git -C "$P" log -1 --format=%B)" "AI-Docs-Skipped: yes"
+  # --no-verify can't be seen locally, but an AI commit without a changelog entry can
+  printf '\n// noverify\n' >> "$P/Assets/Scripts/Menu.cs"; ( cd "$P" && git add -A && git commit -q --no-verify -m "$(aimsg noverify)" )
+  out="$(cli "$P" brief)"
+  has  "session summary lists skipped commits"       "$out" "Recent commits that skipped the docs checks"
+  has  "...with the skip trailer"                    "$out" "skipped (checks skipped: yes)"
+  has  "...and the AI commit without an entry"       "$out" "noverify (AI commit without a changelog entry"
+  hasnt "...but not commits that were checked"       "$out" " kit ("
+  has  "stats lists them too"                        "$(cli "$P" stats)" "noverify"
+  # a person's commit without an entry is fine (REQUIRE_LOG_FOR=ai)
+  ( cd "$P" && printf '\n// person\n' >> Assets/Scripts/Caller.cs && git add -A && git commit -q --no-verify -m person )
+  hasnt "a person's commit isn't flagged"            "$(cli "$P" brief)" " person ("
+  # the commit-msg check doesn't wait for Unity (the Stop hook does)
+  printf '{"time": %s, "pid": %s, "compiling": false, "playing": false, "errors": 0, "compiledAt": 1}\n' "$(date +%s)" "$$" > "$P/.ai/.state/unity-bridge.json"
+  printf '\n// wait\n' >> "$P/Assets/Scripts/Caller.cs"; cli "$P" log "No wait" "Assets/Scripts/Caller.cs - test" >/dev/null; ( cd "$P" && git add -A )
+  s=$(date +%s); ( cd "$P" && git commit -q -m "$(aimsg nowait)" ) >/dev/null 2>&1; rc=$?; e=$(( $(date +%s) - s ))
+  equals "commit with Unity open: passes"            "$rc" "0"
+  [ "$e" -le 4 ] && ok "...without waiting for a compile (${e}s)" || bad "...without waiting for a compile (${e}s)"
+  rm -f "$P/.ai/.state/unity-bridge.json"
+  # decisions are shared through .ai/checks.json
+  cli "$P" guard accept Assets/Prefabs/Popup.prefab >/dev/null
+  has  "guard accept is saved in .ai/checks.json"    "$(cat "$P/.ai/checks.json")" "Assets/Prefabs/Popup.prefab"
+  rm -f "$P/.ai/checks.json"
+  # decisions kept per machine before 0.16.0 move into .ai/checks.json on re-install
+  printf '{"accept": ["Old.Thing"], "renames": {}}' > "$P/.ai/.state/guard.json"
+  install_kit "$P"
+  has  "re-install moves old decisions to checks.json" "$(cat "$P/.ai/checks.json" 2>/dev/null)" "Old.Thing"
+  [ ! -f "$P/.ai/.state/guard.json" ] && ok "...and removes the old file" || bad "...and removes the old file"
+  rm -f "$P/.ai/checks.json"
+  # warm builds the caches
+  rm -f "$P/.ai/.state/scan-index.json"; out="$(AI_DOCS_NO_WARM= cli "$P" warm)"
+  [ -f "$P/.ai/.state/scan-index.json" ] && ok "warm builds the caches" || bad "warm builds the caches"
+
+  # CI: the whole branch, as the safety net for skipped checks
+  Q=$(new_project fatigueci); scene_fixture "$Q"; install_kit "$Q"; ( cd "$Q" && git add -A && git commit -qm kit && git branch base )
+  equals "ci: nothing in the branch is OK"            "$(cli "$Q" ci base | tail -n1)" "OK: the docs are up to date for this branch."
+  ( cd "$Q" && printf '\n// ai\n' >> Assets/Scripts/Caller.cs && git add -A && git commit -q --no-verify -m "$(aimsg change)" )
+  out="$(cli "$Q" ci base)"; rc=$?
+  equals "ci fails: AI commit without an entry"      "$rc" "1"
+  has  "...names the file"                           "$out" "  - Assets/Scripts/Caller.cs"
+  has  "...as GitHub annotations in Actions"         "$(GITHUB_ACTIONS=true cli "$Q" ci base)" "::error title=ai-docs::"
+  cli "$Q" log "Caller" "Assets/Scripts/Caller.cs - a later entry in the branch" >/dev/null; ( cd "$Q" && git add -A && git commit -q --no-verify -m "$(aimsg log)" )
+  equals "...an entry later in the branch is enough" "$(cli "$Q" ci base | tail -n1)" "OK: the docs are up to date for this branch."
+  ( cd "$Q" && git rm -q Assets/Prefabs/Popup.prefab Assets/Prefabs/Popup.prefab.meta && git commit -q --no-verify -m "delete popup" )
+  out="$(cli "$Q" ci base)"
+  has  "ci: deleted prefab still used"               "$out" "\`Assets/Prefabs/Popup.prefab\` was deleted but is still used"
+  cli "$Q" guard accept Assets/Prefabs/Popup.prefab >/dev/null; ( cd "$Q" && git add .ai/checks.json && git commit -q --no-verify -m accept )
+  hasnt "...a committed accept is respected in CI"   "$(cli "$Q" ci base)" "was deleted but is still used"
+  sed -i.bak 's/public void Open(string s)/public void Show(string s)/' "$Q/Assets/Scripts/Menu.cs" && rm "$Q/Assets/Scripts/Menu.cs.bak"
+  ( cd "$Q" && git add -A && git commit -q --no-verify -m rename )
+  has  "ci: renamed method buttons still call"       "$(cli "$Q" ci base)" "\`Menu.Open\` looks renamed to \`Show\`"
 fi
 
 # ---------------------------------------------------------------- summary

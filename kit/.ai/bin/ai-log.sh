@@ -78,7 +78,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|ci|stats|warm) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -548,7 +548,8 @@ install_merge_driver() {
 }
 
 pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with AI_DOCS_SKIP=1 git commit ...
-  [ -n "${AI_DOCS_SKIP:-}" ] && return 0
+  rm -f "$AI/.state/commit-skipped" 2>/dev/null
+  [ -n "${AI_DOCS_SKIP:-}" ] && { COMMIT_RESULT=skip; return 0; }
   is_git || return 0
   local gone=() f problems=""
   # Files this commit deletes or renames away, that the map still mentions (as staged)
@@ -571,10 +572,32 @@ Update .ai/PROJECT_MAP.md / .ai/features/ in the same commit."
 }The project map has problems:
 $out"
   fi
+  # Serialized fields and references: one python process, within COMMIT_CHECK_BUDGET seconds. A slower run (empty
+  # caches in a new clone) is stopped and reported, never left to block; the caches are then built in the background.
+  local py out all="" gout="" budget rc
+  if git -C "$ROOT" diff --cached --name-only --relative -- Assets Packages 2>/dev/null | grep -q . && py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-scene.py" ]; then
+    budget="$(config COMMIT_CHECK_BUDGET 3)"
+    run_with_budget "$budget" "$AI/.state/pre-commit.out" "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" checks --staged; rc=$?
+    if [ "$rc" = 124 ]; then
+      COMMIT_RESULT=slow
+      printf 'ai-docs: the reference and field checks took longer than %ss, so this commit was not checked for broken references\n(the caches are being built now; the next commit is fast). The commit is marked "AI-Docs-Skipped: checks timed out".\nTo check it: bash .ai/bin/ai-log.sh guard --base HEAD~1\n' "$budget" >&2
+      mkdir -p "$AI/.state" && printf 'checks timed out' > "$AI/.state/commit-skipped"
+      warm_caches
+    else
+      all="$(cat "$AI/.state/pre-commit.out" 2>/dev/null)"
+      gout="${all%%
+=== fields*}"; case "$gout" in ERROR*) gout="" ;; esac
+      case "$all" in *"
+=== fields
+"*) out="${all#*
+=== fields
+}" ;; *) out="" ;; esac
+      case "$out" in ERROR*) out="" ;; esac
+    fi
+    rm -f "$AI/.state/pre-commit.out"
+  fi
   # Serialized fields renamed or removed in this commit: their saved values must have moved (or be dropped)
-  local py out
-  if git -C "$ROOT" diff --cached --name-only -- '*.cs' 2>/dev/null | grep -q . && py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-fields.py" ]; then
-    out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check --staged 2>&1)"
+  if [ -n "$out" ] && git -C "$ROOT" diff --cached --name-only -- '*.cs' 2>/dev/null | grep -q .; then
     case "$(printf '%s\n' "$out" | head -n1)" in
       ACTION|UNITY) problems="${problems:+$problems
 
@@ -583,8 +606,8 @@ $(printf '%s\n' "$out" | tail -n +2 | grep -v 'can just go\|dropped as you asked
     esac
   fi
   # References the commit breaks: .meta files, deleted assets still in use, methods buttons still call
-  if git -C "$ROOT" diff --cached --name-only --relative -- Assets 2>/dev/null | grep -q . && py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-scene.py" ]; then
-    out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard --staged 2>/dev/null)"
+  if [ -n "$gout" ]; then
+    out="$gout"
     printf '%s\n' "$out" | grep -q '^--- notes$' && { echo "Note:"; printf '%s\n' "$out" | sed -n '/^--- notes$/,$p' | tail -n +2; } >&2
     case "$(printf '%s\n' "$out" | head -n1)" in
       ACTION|UNITY) problems="${problems:+$problems
@@ -594,8 +617,54 @@ $(printf '%s\n' "$out" | tail -n +2 | sed '/^--- notes$/,$d')" ;;
     esac
   fi
   [ -z "$problems" ] && return 0
+  COMMIT_RESULT=block; COMMIT_REASON="$(reason_tags "$problems")"
   printf '%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$problems" >&2
   return 1
+}
+
+run_with_budget() {  # $1 seconds (0 = no limit), $2 output file, then the command. Returns 124 if it was stopped
+  local secs="$1" out="$2" pid n=0; shift 2
+  if ! [ "$secs" -gt 0 ] 2>/dev/null; then "$@" > "$out" 2>/dev/null; return $?; fi
+  "$@" > "$out" 2>/dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$n" -ge $(( secs * 10 )) ]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; return 124; fi
+    sleep 0.1; n=$(( n + 1 ))
+  done
+  wait "$pid"
+}
+
+warm_caches() {  # build the scan caches in the background (a new clone, or after a slow check)
+  [ -n "${AI_DOCS_NO_WARM:-}" ] && return 0   # (tests)
+  local py; py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-scene.py" ] && [ -d "$ROOT/Assets" ] || return 0
+  ( nohup "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" warm >/dev/null 2>&1 & ) 2>/dev/null
+  return 0
+}
+
+reason_tags() {  # short names for what a block message is about, for the statistics
+  local t="" m="$1"
+  case "$m" in *"did not log"*) t="$t,no-log" ;; esac
+  case "$m" in *"does not mention these changed files"*) t="$t,entry-incomplete" ;; esac
+  case "$m" in *"placeholders"*) t="$t,placeholders" ;; esac
+  case "$m" in *"breaks references"*) t="$t,references" ;; esac
+  case "$m" in *"serialized fields"*|*"Serialized fields"*) t="$t,fields" ;; esac
+  case "$m" in *"compile errors"*) t="$t,compile" ;; esac
+  case "$m" in *"map (.ai/) still lists"*|*"PROJECT_MAP.md (or .ai/features/) still lists"*|*"map still names"*|*"project map has problems"*) t="$t,map" ;; esac
+  case "$m" in *"files that Unity generates"*) t="$t,generated" ;; esac
+  case "$m" in *"line endings"*) t="$t,line-endings" ;; esac
+  case "$m" in *".meta"*) case "$t" in *references*) ;; *) t="$t,meta" ;; esac ;; esac
+  t="${t#,}"; printf '%s' "${t:-other}"
+}
+
+record_stat() {  # $1 hook, $2 result (pass/block/skip/slow), $3 seconds, $4 reasons: one line in .ai/.state/stats.tsv
+  [ -d "$AI" ] || return 0
+  mkdir -p "$AI/.state" 2>/dev/null || return 0
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" "${3:-0}" "${4:-}" >> "$AI/.state/stats.tsv" 2>/dev/null
+  # keep the newest 2000 lines
+  if [ "$(wc -l < "$AI/.state/stats.tsv" 2>/dev/null)" -gt 2400 ] 2>/dev/null; then
+    tail -n 2000 "$AI/.state/stats.tsv" > "$AI/.state/stats.tmp" && mv "$AI/.state/stats.tmp" "$AI/.state/stats.tsv"
+  fi
+  return 0
 }
 
 coverage_summary() {  # one line, e.g. "scripts 95/112, prefabs 20/32, scenes 36/37"
@@ -677,7 +746,7 @@ eval_files_key() {  # the files part of eval_key
   local f paths=()
   for f in "${FILES[@]+"${FILES[@]}"}"; do [ -e "$ROOT/$f" ] && paths+=("$ROOT/$f"); done
   while IFS= read -r f; do paths+=("$f"); done < <(map_files)
-  for f in "$CHANGELOG" "$AI/config" "$AI/lint-ignore.txt" "$AI/.state/guard.json" "$AI/.state/fields.json" \
+  for f in "$CHANGELOG" "$AI/config" "$AI/lint-ignore.txt" "$AI/checks.json" "$AI/.state/guard.json" "$AI/.state/fields.json" \
            "$AI/.state/migrations" "$AI/.state/compile-gave-up"; do [ -e "$f" ] && paths+=("$f"); done
   {
     printf '%s\n' "$MODE $STATE $AGENT_NAME" "${FILES[@]+"${FILES[@]}"}" "--" "${GEN[@]+"${GEN[@]}"}" "--" "$NEWTEXT" "--"
@@ -792,9 +861,11 @@ The map still names code that your change removed or renamed. Update these menti
     while IFS= read -r f; do PROBLEMS="$PROBLEMS
   - $f"; done <<< "$names"
   fi
-  [ ${#FILES[@]} -gt 0 ] && run_checks
-  guard_checks
-  unity_checks
+  if [ -z "${IN_COMMIT:-}" ]; then
+    [ ${#FILES[@]} -gt 0 ] && run_checks
+    guard_checks
+    unity_checks
+  fi
   PROBLEMS="${PROBLEMS#?}"
 }
 
@@ -820,6 +891,7 @@ verify() {  # for agents without hooks: check this working tree's uncommitted ch
   AGENT_NAME="<your tool and model>"
   EVAL_CACHE=1 evaluate
   rm -rf "$STATE"
+  if [ -z "$PROBLEMS" ]; then record_stat verify pass "$SECONDS"; else record_stat verify block "$SECONDS" "$(reason_tags "$PROBLEMS")"; fi
   if [ -z "$PROBLEMS" ]; then
     echo "OK: ${#FILES[@]} changed project file(s), all logged; nothing for the map to fix.${NOTE}"; return 0
   fi
@@ -832,8 +904,17 @@ is_ai_commit() {  # $1 = commit message file
   printf '%s' "$(git var GIT_AUTHOR_IDENT 2>/dev/null)" | grep -qiE '\((aider)\)|^(Claude|Copilot|Cursor|Codex|Gemini|Devin)'
 }
 
+add_trailer() {  # $1 message file, $2 "Key: value"
+  git interpret-trailers --in-place --if-exists doNothing --trailer "$2" "$1" 2>/dev/null || printf '\n%s\n' "$2" >> "$1"
+}
+
 commit_msg() {  # git commit-msg: AI-made commits that change project files need a changelog entry in the same commit
-  [ -n "${AI_DOCS_SKIP:-}" ] && return 0
+  # A skipped check is recorded in the commit (AI-Docs-Skipped trailer), so sessions and CI can point it out
+  local skipped=""
+  [ -n "${AI_DOCS_SKIP:-}" ] && skipped="yes"
+  if [ -f "$AI/.state/commit-skipped" ]; then skipped="${skipped:-$(cat "$AI/.state/commit-skipped")}"; rm -f "$AI/.state/commit-skipped"; fi
+  [ -n "$skipped" ] && [ -n "${1:-}" ] && add_trailer "$1" "AI-Docs-Skipped: $skipped"
+  [ -n "${AI_DOCS_SKIP:-}" ] && { COMMIT_RESULT=skip; return 0; }
   is_git || return 0
   local policy; policy="$(config REQUIRE_LOG_FOR ai)"
   case "$policy" in off) return 0 ;; all) ;; *) is_ai_commit "$1" || return 0 ;; esac
@@ -848,9 +929,10 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
   git -C "$ROOT" show ":./.ai/AI_CHANGELOG.md" > "$STATE/changelog.staged" 2>/dev/null || : > "$STATE/changelog.staged"
   NEWTEXT="$(diff "$STATE/changelog.base" "$STATE/changelog.staged" | sed -n 's/^> //p')"
   AGENT_NAME="$(grep -iE '^AI-Agent:' "$1" | head -n1 | sed 's/^[^:]*:[[:space:]]*//')"; AGENT_NAME="${AGENT_NAME:-<your tool and model>}"
-  evaluate
+  IN_COMMIT=1 evaluate   # the pre-commit check already did references and fields; no waiting for Unity here
   rm -rf "$STATE"
   [ -z "$PROBLEMS" ] && return 0
+  COMMIT_RESULT=block; COMMIT_REASON="$(reason_tags "$PROBLEMS")"
   printf 'This AI-made commit changes project files, but the agent docs are not up to date (stage .ai/ too):\n\n%s\n\nTo commit anyway: AI_DOCS_SKIP=1 git commit ...\n' "$PROBLEMS" >&2
   return 1
 }
@@ -900,6 +982,141 @@ session_text() {  # the summary shown at session start (and by "brief")
     echo; echo "Possibly out of date (files these sections list changed after the section was last updated; verify before relying on them):"
     printf '%s\n' "$outdated" | awk -F '\t' '{ printf "  - %s: %d changed file%s\n", $1, $2, ($2 == 1 ? "" : "s") }'
   fi
+  local gaps; gaps="$(docs_gaps --since=14.days --max-count=40)"
+  if [ -n "$gaps" ]; then
+    echo; echo "Recent commits that skipped the docs checks: the map or changelog may lack their changes. Check them when you work in that area:"
+    printf '%s\n' "$gaps" | head -n 5 | sed 's/^/  - /'
+  fi
+}
+
+ci_check() {  # CI on a pull request: what the local hooks would have blocked, for the whole branch (base..HEAD)
+  local base="$1" out errs=() warns=() f files=() newtext missing=() py all gout fout gh=""
+  [ -n "${GITHUB_ACTIONS:-}" ] && gh=1
+  is_git || { echo "ci needs git"; return 1; }
+  if [ -z "$base" ]; then
+    if [ -n "${GITHUB_BASE_REF:-}" ]; then base="origin/$GITHUB_BASE_REF"
+    else base="$(git -C "$ROOT" merge-base HEAD origin/HEAD 2>/dev/null)"; fi
+  fi
+  git -C "$ROOT" rev-parse --verify -q "$base^{commit}" >/dev/null 2>&1 \
+    || { echo "ci: base '$base' not found (fetch the full history: actions/checkout with fetch-depth: 0)"; return 1; }
+  base="$(git -C "$ROOT" merge-base "$base" HEAD 2>/dev/null || echo "$base")"
+  echo "Checking the docs for $(git -C "$ROOT" rev-list --count --no-merges "$base..HEAD") commit(s) since ${base:0:9}."
+  # 1. changelog entries for AI commits (or all, with REQUIRE_LOG_FOR=all), anywhere in the branch
+  local policy; policy="$(config REQUIRE_LOG_FOR ai)"
+  while IFS="$(printf '\037')" read -r _ _ _ who _ _ fl; do
+    { [ "$policy" = all ] || { [ "$policy" != off ] && [ "$who" = ai ]; }; } || continue
+    local IFS_OLD="$IFS"; IFS=','; for f in $fl; do files+=("$f"); done; IFS="$IFS_OLD"
+  done < <(commit_scan "$base..HEAD")
+  newtext="$(git -C "$ROOT" diff "$base" HEAD -- .ai/AI_CHANGELOG.md 2>/dev/null | sed -n 's/^+//p')"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    case "$newtext" in *"${f##*/}"*) ;; *) missing+=("$f") ;; esac
+  done < <(printf '%s\n' "${files[@]+"${files[@]}"}" | sort -u)
+  if [ ${#missing[@]} -gt 0 ]; then
+    errs+=("AI commits changed these files, but no changelog entry in this branch names them:$(printf '\n  - %s' "${missing[@]:0:30}")")
+  fi
+  # 2. files the branch deleted or moved that the map still lists
+  local gone=()
+  # shellcheck disable=SC2086
+  while IFS= read -r f; do [ -n "$f" ] && in_map "$f" && gone+=("$f"); done < <(git -C "$ROOT" diff --name-only --relative --diff-filter=DR --no-renames "$base" HEAD -- $WATCH_DIRS 2>/dev/null)
+  [ ${#gone[@]} -gt 0 ] && errs+=("Files deleted or moved in this branch are still listed in the map:$(printf '\n  - %s' "${gone[@]}")")
+  # 3. references and serialized fields, compared with the base
+  if py="$(python_cmd)" && [ -f "$HOOKS_DIR/ai-scene.py" ]; then
+    all="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" checks --base "$base" 2>/dev/null)"
+    gout="${all%%
+=== fields*}"; fout=""
+    case "$all" in *"
+=== fields
+"*) fout="${all#*
+=== fields
+}" ;; esac
+    case "${gout%%
+*}" in ACTION|UNITY) errs+=("Broken references:
+$(printf '%s\n' "$gout" | tail -n +2 | sed '/^--- notes$/,$d')") ;; esac
+    case "${fout%%
+*}" in ACTION|UNITY) errs+=("Serialized fields renamed or removed while values are still saved under the old name:
+$(printf '%s\n' "$fout" | tail -n +2 | grep -v 'can just go\|dropped as you asked')") ;; esac
+  fi
+  # 4. commits that skipped the local checks (information)
+  out="$(docs_gaps "$base..HEAD" | grep 'checks skipped')"
+  [ -n "$out" ] && warns+=("Commits that skipped the local checks (the checks above cover them):
+$(printf '%s\n' "$out" | sed 's/^/  - /')")
+  for f in "${warns[@]+"${warns[@]}"}"; do
+    if [ -n "$gh" ]; then echo "::warning title=ai-docs::$(printf '%s' "$f" | head -n1)"; fi
+    printf '\nWarning: %s\n' "$f"
+  done
+  if [ ${#errs[@]} -eq 0 ]; then echo "OK: the docs are up to date for this branch."; return 0; fi
+  for f in "${errs[@]}"; do
+    if [ -n "$gh" ]; then echo "::error title=ai-docs::$(printf '%s' "$f" | head -n1)"; fi
+    printf '\n%s\n' "$f"
+  done
+  return 1
+}
+
+show_stats() {  # $1 days: how often the checks ran, blocked, were skipped or slow, and why they blocked
+  local f="$AI/.state/stats.tsv" since
+  since="$(date -v-"${1}"d '+%Y-%m-%d' 2>/dev/null || date -d "-$1 days" '+%Y-%m-%d' 2>/dev/null || echo 0000)"
+  echo "Docs checks on this machine, last $1 days (from .ai/.state/stats.tsv):"
+  if [ -f "$f" ]; then
+    awk -F '\t' -v since="$since" '
+      substr($1, 1, 10) >= since {
+        k = $2; n[k]++; r[k, $3]++; s[k] += $4; if ($4 > mx[k]) mx[k] = $4
+        if ($3 == "block" || $3 == "gave-up") { c = split($5, t, ","); for (i = 1; i <= c; i++) why[t[i]]++ }
+        if (!(k in seen)) { seen[k] = 1; order[++m] = k } }
+      END {
+        if (!m) { print "  (no checks recorded yet)"; exit }
+        for (i = 1; i <= m; i++) { k = order[i]
+          printf "  %-11s %4d runs: %d passed, %d blocked", k, n[k], r[k, "pass"], r[k, "block"]
+          if (r[k, "gave-up"]) printf ", %d let through after 2 reminders", r[k, "gave-up"]
+          if (r[k, "skip"]) printf ", %d skipped", r[k, "skip"]
+          if (r[k, "slow"]) printf ", %d too slow", r[k, "slow"]
+          printf "; %.1f s on average, %d s at most\n", s[k] / n[k], mx[k] }
+        first = 1
+        for (w in why) { if (first) { printf "  Blocked for:"; first = 0 } else printf ","; printf " %s %d", w, why[w] }
+        if (!first) print "" }' "$f"
+  else
+    echo "  (no checks recorded yet)"
+  fi
+  local gaps; gaps="$(docs_gaps --since="$1.days")"
+  if [ -n "$gaps" ]; then echo "Commits that skipped the checks (all clones, from git):"; printf '%s\n' "$gaps" | sed 's/^/  - /'
+  else echo "No commits skipped the checks in that time (from git)."; fi
+}
+
+commit_scan() {  # git log arguments -> "hash date subject who skipped logged files", separated by \037, per commit that
+  # changed project files (who: ai or person; skipped: the AI-Docs-Skipped value; logged: yes if it changed the changelog)
+  is_git || return 0
+  local US; US="$(printf '\037')"
+  git -C "$ROOT" log --no-merges --relative --name-only --date=short \
+      --format="@@%h%x1e%ad%x1e%an%x1e%s%x1e%(trailers:only,unfold,separator=%x1f)" "$@" -- . 2>/dev/null |
+  { local h="" d="" a="" s="" tr="" files="" logged="" f who skip
+    flush() {
+      [ -n "$h" ] && [ -n "$files" ] || return 0
+      who=person
+      if printf '%s' "$tr" | tr "$US" '\n' | grep -qiE '^(AI-Agent:|Co-authored-by:.*(claude|anthropic|copilot|cursor|codex|openai|gemini|antigravity|google-labs|devin|aider|windsurf|codeium|cline|jules|amp|junie))' \
+         || printf '%s' "$a" | grep -qiE '\((aider)\)|^(Claude|Copilot|Cursor|Codex|Gemini|Devin)'; then who=ai; fi
+      skip="$(printf '%s' "$tr" | tr "$US" '\n' | grep -i '^AI-Docs-Skipped:' | head -n1 | sed 's/^[^:]*:[[:space:]]*//')"
+      printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$h" "$d" "$s" "$who" "$skip" "${logged:-no}" "${files#,}"
+    }
+    while IFS= read -r line; do
+      case "$line" in
+        @@*) flush; line="${line#@@}"
+             IFS="$(printf '\036')" read -r h d a s tr <<< "$line"; files=""; logged="" ;;
+        "") ;;
+        .ai/AI_CHANGELOG.md) logged=yes ;;
+        *) in_watch "$line" && files="$files,$line" ;;
+      esac
+    done
+    flush; }
+}
+
+docs_gaps() {  # git log arguments -> "hash date subject (why)" for commits whose docs may be missing
+  local policy; policy="$(config REQUIRE_LOG_FOR ai)"
+  commit_scan "$@" | while IFS="$(printf '\037')" read -r h d s who skip logged files; do
+    if [ -n "$skip" ]; then printf '%s %s %s (checks skipped: %s)\n' "$h" "$d" "$s" "$skip"
+    elif [ "$logged" = no ] && { [ "$policy" = all ] || { [ "$policy" != off ] && [ "$who" = ai ]; }; }; then
+      printf '%s %s %s (AI commit without a changelog entry; committed with --no-verify?)\n' "$h" "$d" "$s"
+    fi
+  done
 }
 
 log_usage() {
@@ -1085,6 +1302,7 @@ session)
   printf '%s' "$FMT" > "$STATE/agent"
   find "$AI/.state" -mindepth 1 -maxdepth 1 -mtime +7 -exec rm -rf {} + 2>/dev/null
   archive >/dev/null
+  [ -f "$AI/.state/scan-index.json" ] || warm_caches   # a new clone: build the caches while the agent reads
   text="$(session_text)"
   if [ "$FMT" = gemini ]; then
     printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}\n' "$(json_escape "$text")"
@@ -1188,12 +1406,14 @@ check)
   AGENT_NAME="$AGENT_NAME${model:+ ($model)}"
   EVAL_CACHE=1 evaluate
 
-  [ -z "$PROBLEMS" ] && { stop_passed; exit 0; }
+  [ -z "$PROBLEMS" ] && { record_stat "stop" pass "$SECONDS"; stop_passed; exit 0; }
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
   if [ "$count" -ge "$MAX_BLOCKS" ]; then
     echo "ai-log: documentation still incomplete after $MAX_BLOCKS reminders; letting the agent stop." >&2
+    record_stat "stop" gave-up "$SECONDS" "$(reason_tags "$PROBLEMS")"
     stop_passed; exit 0
   fi
+  record_stat "stop" block "$SECONDS" "$(reason_tags "$PROBLEMS")"
   echo $((count + 1)) > "$STATE/blocks"
   msg="$(json_escape "$PROBLEMS$NOTE")"
   [ -f "$AI/.state/hook-log" ] && echo "$(date '+%H:%M:%S') $MODE -> asks the agent to continue ($((count + 1))/$MAX_BLOCKS): $(printf '%s' "$PROBLEMS" | tr '\n' ' ' | cut -c1-300)" >> "$AI/.state/hook-log"
@@ -1237,15 +1457,34 @@ merge-changelog)   # git merge driver: $2 base, $3 ours (result), $4 theirs
   ;;
 
 commit-msg)
-  commit_msg "${2:-}" || exit 1
+  COMMIT_RESULT=pass; COMMIT_REASON=""
+  commit_msg "${2:-}"; rc=$?
+  record_stat commit-msg "$COMMIT_RESULT" "$SECONDS" "$COMMIT_REASON"
+  [ "$rc" -eq 0 ] || exit 1
   ;;
 
 git-hooks)
   install_git_hooks
   ;;
 
+warm)
+  py="$(python_cmd)" || exit 0
+  "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" warm && echo "Caches built (.ai/.state/): checks start fast now."
+  ;;
+
+ci)
+  ci_check "${2:-}" || exit 1
+  ;;
+
+stats)
+  show_stats "${2:-30}"
+  ;;
+
 pre-commit)
-  pre_commit || exit 1
+  COMMIT_RESULT=pass; COMMIT_REASON=""
+  pre_commit; rc=$?
+  record_stat pre-commit "$COMMIT_RESULT" "$SECONDS" "$COMMIT_REASON"
+  [ "$rc" -eq 0 ] || exit 1
   ;;
 
 lint)
@@ -1291,7 +1530,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

@@ -673,3 +673,35 @@ def scan_index(root, files):
             pass
     _scans[root] = out
     return out
+
+
+# ---------------------------------------------------------------- decisions shared with the team
+def checks_path(root): return os.path.join(root, ".ai", "checks.json")
+
+
+def load_checks(root, section, old_path=None):
+    """One section of .ai/checks.json (committed, so CI and teammates see the same decisions: fields renamed or
+    dropped, references allowed to break), merged with the older per-machine file in .ai/.state/ if there is one."""
+    out = {}
+    for p in ([old_path] if old_path else []) + [checks_path(root)]:
+        try:
+            j = json.load(open(p, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        part = j if p == old_path else j.get(section, {})
+        for k, v in (part or {}).items():
+            if isinstance(v, list): out[k] = list(dict.fromkeys(out.get(k, []) + v))
+            elif isinstance(v, dict): out[k] = {**out.get(k, {}), **v}
+            else: out[k] = v
+    return out
+
+
+def save_checks(root, section, data):
+    p = checks_path(root)
+    try: j = json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError): j = {}
+    j[section] = data
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    tmp = p + f".{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh: json.dump(j, fh, indent=1, sort_keys=True); fh.write("\n")
+    os.replace(tmp, p)

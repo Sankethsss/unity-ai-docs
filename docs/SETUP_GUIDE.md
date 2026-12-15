@@ -181,7 +181,7 @@ Everything else (rules, tool hooks, docs) arrives through the normal commit.
 
 ### Optional: add the CI check
 
-To check the map on every pull request, copy `extras/github-ai-docs.yml` from the kit to `.github/workflows/ai-docs.yml` in the project. It fails a PR whose map lists missing paths or names, and reports out-of-date sections and coverage.
+To check every pull request, copy `extras/github-ai-docs.yml` from the kit to `.github/workflows/ai-docs.yml` in the project. It runs `bash .ai/bin/ai-log.sh ci origin/<base branch>`, which checks the whole branch the way the local hooks check each commit, so work committed with `--no-verify` is still caught: AI commits without a changelog entry, files the map lists that were deleted or moved, broken references and left-behind field values. It also fails on map paths or names that don't exist, and reports out-of-date sections and coverage.
 
 ---
 
@@ -271,6 +271,8 @@ In an emergency, skip both once:
 ```bash
 AI_DOCS_SKIP=1 git commit -m "..."
 ```
+
+The commit then carries an `AI-Docs-Skipped: yes` trailer. The checks are kept within `COMMIT_CHECK_BUDGET` (3 s): a slower run, usually the first commit in a new clone before the caches exist, lets the commit through marked `AI-Docs-Skipped: checks timed out`. Skipped commits, and AI commits made with `--no-verify`, show up in the session summary, in `bash .ai/bin/ai-log.sh stats`, and in CI. `guard accept`, `fields rename` and `fields drop` decisions are kept in `.ai/checks.json`: commit it.
 
 ### What a changelog entry looks like
 
@@ -375,6 +377,9 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh lint` | Map paths that don't exist, and code names that appear nowhere in the project |
 | `bash .ai/bin/ai-log.sh stale` | Map sections whose files changed since the section was last updated |
 | `bash .ai/bin/ai-log.sh coverage` | Project scripts, prefabs and scenes the map doesn't mention |
+| `bash .ai/bin/ai-log.sh stats [days]` | How often the checks ran, blocked (and why), were skipped or too slow on this machine, and the commits that skipped them |
+| `bash .ai/bin/ai-log.sh ci [<base>]` | The pull-request check: the whole branch since `<base>` (used by `extras/github-ai-docs.yml`) |
+| `bash .ai/bin/ai-log.sh warm` | Build the check caches now (done in the background after install and in a new clone) |
 | `bash .ai/bin/ai-log.sh unity-facts` | Regenerate `.ai/generated/unity-facts.md` now |
 | `bash .ai/bin/ai-log.sh split-map` | Move each feature into `.ai/features/<name>.md`; the map becomes an index |
 | `bash .ai/bin/ai-log.sh archive` | Move changelog entries beyond the newest 20 into monthly files |

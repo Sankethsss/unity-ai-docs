@@ -14,7 +14,7 @@ import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
-                              REMAPPED_GUIDS, OLD_UI)
+                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks)
 
 
 def _one_line_errors(kind, err, tb):   # never dump a traceback into an agent's context
@@ -42,6 +42,7 @@ ARG = {2: "m_ObjectArgument", 3: "m_IntArgument", 4: "m_FloatArgument", 5: "m_St
 rel = lambda p: os.path.relpath(p, ROOT).replace(os.sep, "/")
 stem = lambda p: os.path.splitext(os.path.basename(p))[0]
 _index = None
+BASE = "HEAD"   # what changes are compared with: the last commit, or a branch's base (guard --base <rev>, for CI)
 GONE = {}   # guid -> name of an asset deleted by the change being checked (to name instances of a deleted prefab)
 
 
@@ -951,7 +952,7 @@ def git_file(spec):
 
 
 def head_file(path):
-    return git_file(f"HEAD:./{path}")
+    return git_file(f"{BASE}:./{path}")
 
 
 def target_file(path, staged):
@@ -1009,20 +1010,21 @@ def family_of(cls, decl, bases, by_path):
 def guard_state_path(): return os.path.join(ROOT, ".ai", ".state", "guard.json")
 
 
-def guard_state():
-    try: return json.load(open(guard_state_path()))
-    except (OSError, ValueError): return {"accept": [], "renames": {}}
+def guard_state():   # accepted breaks and renames: .ai/checks.json (committed), and the older .ai/.state/guard.json
+    s = load_checks(ROOT, "guard", guard_state_path())
+    return {"accept": s.get("accept", []), "renames": s.get("renames", {})}
 
 
 def save_guard_state(st):
-    os.makedirs(os.path.dirname(guard_state_path()), exist_ok=True)
-    json.dump(st, open(guard_state_path(), "w"), indent=1)
+    save_checks(ROOT, "guard", {"accept": st.get("accept", []), "renames": st.get("renames", {})})
+    try: os.remove(guard_state_path())   # merged into .ai/checks.json
+    except OSError: pass
 
 
 def changes(staged):
     """-> (status {path: A/M/D}) of files under Assets/ compared with HEAD (or the index with staged)."""
     st = {}
-    args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + ["HEAD", "--", "Assets"]
+    args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + [BASE, "--", "Assets"]
     out = git_out(*args) or ""
     for line in out.splitlines():
         parts = line.split("\t")
@@ -1049,7 +1051,7 @@ def calls_pending():
 def analyse_guard(staged=False):
     """-> (problems [str], notes [str], waiting [str], renames [(cls, old, new, detected)], meta_fixes [paths])."""
     problems, notes, waiting, renames = [], [], [], []
-    if git_out("rev-parse", "--verify", "-q", "HEAD") is None: return problems, notes, waiting, renames
+    if git_out("rev-parse", "--verify", "-q", BASE) is None: return problems, notes, waiting, renames
     st = changes(staged)
     if not st: return problems, notes, waiting, renames
     gstate = guard_state()
@@ -1107,7 +1109,7 @@ def analyse_guard(staged=False):
             notes.append(f"`{a}` has no .meta yet; Unity creates it on its next refresh. Commit it with the file.")
     if staged:   # new folders need their .meta too
         head_dirs = set()
-        for f in (git_out("ls-tree", "-r", "--name-only", "HEAD", "--", "Assets") or "").splitlines():
+        for f in (git_out("ls-tree", "-r", "--name-only", BASE, "--", "Assets") or "").splitlines():
             d = os.path.dirname(f)
             while d and d not in head_dirs: head_dirs.add(d); d = os.path.dirname(d)
         for d in sorted({os.path.dirname(a) for a in added}):
@@ -1210,7 +1212,17 @@ def analyse_guard(staged=False):
     return problems, notes, waiting, renames
 
 
+def take_base(args):   # "--base <rev>" -> BASE; returns the other arguments
+    global BASE
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == "--base" and i + 1 < len(args): BASE = args[i + 1]; i += 2
+        else: out.append(args[i]); i += 1
+    return out
+
+
 def guard(args):
+    args = take_base(args)
     staged = "--staged" in args
     rest = [a for a in args if a != "--staged"]
     if rest[:1] == ["accept"]:
@@ -1550,9 +1562,12 @@ def checks(args):
     """The guard, then "=== fields" and the fields check (ai-fields.py check), in one process: the Stop hook and
     verify need both. A part that fails prints ERROR instead."""
     import importlib.util
+    args = take_base(args)
     staged = ["--staged"] if "--staged" in args else []
+    if os.environ.get("AI_DOCS_TEST_SLOW"):   # (tests: a check slower than the commit budget)
+        import time; time.sleep(float(os.environ["AI_DOCS_TEST_SLOW"]))
     try:
-        guard(staged)
+        guard(staged + (["--base", BASE] if BASE != "HEAD" else []))
     except Exception as e:
         print(f"ERROR\n{type(e).__name__}: {e}")
     sys.stdout.flush()
@@ -1562,7 +1577,7 @@ def checks(args):
         here = os.path.dirname(os.path.abspath(__file__))
         spec = importlib.util.spec_from_file_location("ai_fields", os.path.join(here, "ai-fields.py"))
         mod = importlib.util.module_from_spec(spec)
-        sys.argv = ["ai-fields.py", ROOT, "check"] + staged
+        sys.argv = ["ai-fields.py", ROOT, "check"] + staged + (["--base", BASE] if BASE != "HEAD" else [])
         spec.loader.exec_module(mod)
         mod.main()
     except SystemExit as e:
@@ -1581,6 +1596,8 @@ if __name__ == "__main__":
     if cmd == "refs": sys.exit(refs(rest))
     if cmd == "guard": sys.exit(guard(rest))
     if cmd == "checks": sys.exit(checks(rest))
+    if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast
+        scanned(project_files()); index(); sys.exit(0)
     if cmd == "calls": sys.exit(calls(rest))
     if cmd == "fix-guid": sys.exit(fix_guid(rest))
     if cmd == "edit": sys.exit(edit(rest))

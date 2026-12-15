@@ -124,7 +124,24 @@ add_config_default IGNORE_CHANGES
 add_config_default UNITY_BRIDGE
 add_config_default UNITY_COMPILE_WAIT
 add_config_default UNITY_START_WAIT
+add_config_default COMMIT_CHECK_BUDGET
 set_config AGENTS "$AGENTS"
+# Before 0.16.0, guard accept / fields rename / fields drop were kept per machine: move them into .ai/checks.json (committed)
+if [ -f "$DEST/.ai/.state/guard.json" ] || [ -f "$DEST/.ai/.state/fields.json" ]; then
+  if python3 - "$DEST" "$KIT/.ai/bin" <<'PY' 2>/dev/null; then echo "  moved    guard and fields decisions into .ai/checks.json (commit it)"; fi
+import os, sys
+root, kit = sys.argv[1], sys.argv[2]
+sys.path.insert(0, kit)
+from ai_unity_reader import load_checks, save_checks
+for section, name in (("guard", "guard.json"), ("fields", "fields.json")):
+    old = os.path.join(root, ".ai", ".state", name)
+    if not os.path.exists(old): continue
+    d = load_checks(root, section, old)
+    keep = ("accept", "renames") if section == "guard" else ("renames", "drops")
+    save_checks(root, section, {k: d.get(k, [] if k in ("accept", "drops") else {}) for k in keep})
+    os.remove(old)
+PY
+fi
 mkdir -p "$DEST/.ai/templates" "$DEST/.ai/bin"
 cp "$KIT/.ai/templates/"*.md "$DEST/.ai/templates/";            echo "  updated  .ai/templates/"
 cp "$KIT/.ai/AGENT_REFERENCE.md" "$DEST/.ai/AGENT_REFERENCE.md";   echo "  updated  .ai/AGENT_REFERENCE.md"
@@ -263,6 +280,8 @@ CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" git-hooks | sed 's/^/ 
 # Generate the Unity facts once now (refreshed at session start, or by "brief", when assets change)
 if command -v python3 >/dev/null 2>&1; then
   printf '  '; CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" unity-facts || echo "  !! Unity facts not generated (see the error above); the rest is installed"
+  # build the check caches in the background, so the first commit and Stop check are fast
+  [ -n "${AI_DOCS_NO_WARM:-}" ] || ( cd "$DEST" && nohup python3 "$DEST/.ai/bin/ai-scene.py" "$DEST" warm >/dev/null 2>&1 & ) 2>/dev/null || true
 else echo "  !! python3 not found: .ai/generated/unity-facts.md will be skipped until it is installed."; fi
 
 # Stamp the version only now that every required step succeeded

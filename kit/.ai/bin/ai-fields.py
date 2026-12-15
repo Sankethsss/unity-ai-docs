@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles  # noqa: E402
+from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -43,6 +43,7 @@ def git(*args, binary=False):
 
 
 _git = None
+BASE = "HEAD"   # what changes are compared with (check --base <rev>, for CI)
 
 
 def git_file(spec):   # all files from git through one process
@@ -52,7 +53,7 @@ def git_file(spec):   # all files from git through one process
 
 
 def base_file(path):   # the file at HEAD, or None
-    return git_file(f"HEAD:{path}")
+    return git_file(f"{BASE}:{path}")
 
 
 def target_file(path):   # the file being checked: working copy, or the index with --staged
@@ -63,9 +64,9 @@ def target_file(path):   # the file being checked: working copy, or the index wi
 
 def changed_paths(pattern):
     if STAGED:
-        out = git("diff", "--cached", "--name-only", "-z", "HEAD", "--", pattern) or ""
+        out = git("diff", "--cached", "--name-only", "-z", BASE, "--", pattern) or ""
     else:
-        out = (git("diff", "--name-only", "-z", "HEAD", "--", pattern) or "") + \
+        out = (git("diff", "--name-only", "-z", BASE, "--", pattern) or "") + \
               (git("ls-files", "--others", "--exclude-standard", "-z", "--", pattern) or "")
     return sorted({p for p in out.split("\0") if p})
 
@@ -485,10 +486,10 @@ def analyse():
             if g: out.add(g)
         return out
     # the files that may hold them
-    listing = (git("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", "Assets") or "").split("\0")
+    listing = (git("ls-tree", "-r", "-z", "--name-only", BASE, "--", "Assets") or "").split("\0")
     assets = [p for p in listing if p.endswith(ASSET_EXT) and not p.startswith(THIRD_PARTY)]
     # files that differ from HEAD anywhere (index or working copy): their "before" values come from HEAD
-    modified = {x for x in (git("diff", "--name-only", "-z", "HEAD", "--", "Assets") or "").split("\0") if x}
+    modified = {x for x in (git("diff", "--name-only", "-z", BASE, "--", "Assets") or "").split("\0") if x}
     def base_data(p):
         if p not in modified:
             try: return open(os.path.join(ROOT, p), "rb").read()
@@ -570,17 +571,15 @@ def state_path(): return os.path.join(ROOT, ".ai", ".state", "fields.json")
 def migrations_dir(): return os.path.join(ROOT, ".ai", ".state", "migrations")
 
 
-def load_state():
-    try:
-        s = json.load(open(state_path()))
-        return {"renames": s.get("renames", {}), "drops": s.get("drops", [])}
-    except (OSError, ValueError):
-        return {"renames": {}, "drops": []}
+def load_state():   # renames and drops: .ai/checks.json (committed), and the older .ai/.state/fields.json
+    s = load_checks(ROOT, "fields", state_path())
+    return {"renames": s.get("renames", {}), "drops": s.get("drops", [])}
 
 
 def save_state(s):
-    os.makedirs(os.path.dirname(state_path()), exist_ok=True)
-    json.dump(s, open(state_path(), "w"), indent=1)
+    save_checks(ROOT, "fields", {"renames": s.get("renames", {}), "drops": s.get("drops", [])})
+    try: os.remove(state_path())   # merged into .ai/checks.json
+    except OSError: pass
 
 
 def pending_migrations():
@@ -821,12 +820,14 @@ def same_default(a, b):
 
 
 def main():
-    global ROOT, STAGED
+    global ROOT, STAGED, BASE
     args = sys.argv[1:]
+    if "--base" in args:   # compare with a branch's base instead of the last commit (CI)
+        i = args.index("--base"); BASE = args[i + 1] if i + 1 < len(args) else "HEAD"; del args[i:i + 2]
     if len(args) < 2: sys.exit(__doc__)
     ROOT, cmd = os.path.abspath(args[0]), args[1]
     STAGED = "--staged" in args
-    if git("rev-parse", "--verify", "-q", "HEAD") is None:
+    if git("rev-parse", "--verify", "-q", BASE) is None:
         print("OK\n(no git history: field changes are not checked)"); return
     if cmd in ("rename", "drop"):
         st = load_state()

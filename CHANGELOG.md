@@ -6,6 +6,26 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.16.0 (2026-12-15)
+
+Hook fatigue: if commit checks are slow or nag, people commit with `--no-verify` and the docs go stale without anyone noticing. This version keeps the checks fast, records every skip, and catches skipped work in CI.
+
+### Added
+- **Time budget for the commit check** (`COMMIT_CHECK_BUDGET`, 3 s). The reference and field checks run in one process; a slower run is stopped instead of holding the commit. The commit goes through with an `AI-Docs-Skipped: checks timed out` trailer, and the caches are built in the background. Tested on mlp-movie: a method rename in a fresh clone took 3.7 s and was marked; the next commit took 0.8 s and blocked the rename correctly.
+- **Caches are built early:** in the background after `install.sh`, at the first session in a new clone, and after a slow check (`ai-log.sh warm` does it by hand).
+- **Skips are recorded:** `AI_DOCS_SKIP=1` adds `AI-Docs-Skipped: yes` to the commit. The session summary lists recent commits that skipped the checks, and AI commits without a changelog entry (made with `--no-verify`).
+- **`ai-log.sh ci [<base>]`:** the pull-request check, for the whole branch: AI commits without a changelog entry (an entry later in the branch counts), files the map lists that were deleted or moved, broken references and saved values of renamed fields (`guard` and `fields check` gained `--base <rev>`). GitHub annotations in Actions. `extras/github-ai-docs.yml` runs it.
+- **`ai-log.sh stats [days]`:** per check (Stop hook, verify, pre-commit, commit-msg): runs, passes, blocks, skips, timeouts, average and longest time, and what it blocked for; plus the commits that skipped the checks. Kept in `.ai/.state/stats.tsv` on each machine.
+- **Shared decisions in `.ai/checks.json`:** `guard accept`, `fields rename` and `fields drop` were saved per machine (`.ai/.state/`), so CI and teammates didn't see them. They are now kept in a committed file (the old files are still read).
+
+### Changed
+- The commit-msg check no longer runs the reference and field checks again (pre-commit does) and never waits for Unity to compile.
+
+### Upgrade note
+- Re-run `install.sh`. Commit `.ai/checks.json` when it appears. To use the new CI check, copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml` again.
+
+---
+
 ## 0.15.0 (2026-12-15)
 
 Speed and token use. Measured on mlp-movie (37 scenes, 113 scripts, the Unity Editor open in the background), with identical results before and after.

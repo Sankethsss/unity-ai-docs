@@ -165,6 +165,9 @@ bash .ai/bin/ai-log.sh unity-facts # regenerate .ai/generated/unity-facts.md now
 bash .ai/bin/ai-log.sh coverage    # project scripts, prefabs and scenes the map doesn't mention
 ```
 ```bash
+bash .ai/bin/ai-log.sh stats       # how often the checks blocked, why, how long they took; skipped commits
+```
+```bash
 bash .ai/bin/ai-log.sh archive     # move entries beyond the newest 20 into .ai/changelog/
 ```
 ```bash
@@ -227,7 +230,8 @@ Two branches that each add a changelog entry would conflict, since both insert b
 ### Git checks (everyone, every tool)
 - **git commit-msg** (AI-made commits): see "How enforcement works for every tool" above.
 - **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, that commits a map with broken paths or names, or that renames or removes a serialized field whose saved values haven't moved yet (or aren't staged). Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
-- **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It fails a PR on map lint errors and reports possibly-out-of-date sections and coverage.
+- **Kept fast and honest:** the commit checks stay within `COMMIT_CHECK_BUDGET` (3 s); a slower run lets the commit through marked `AI-Docs-Skipped: checks timed out` instead of making people wait. Skips (`AI_DOCS_SKIP=1`, timeouts) are recorded in the commit, and they and AI commits made with `--no-verify` are listed at session start and by `stats`.
+- **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It runs `ai-log.sh ci` on the whole branch (missing changelog entries for AI commits, map entries for deleted files, broken references, field values left behind) and map lint, and reports possibly-out-of-date sections and coverage.
 
 ### Commit links without editing history
 Changelog entries don't carry a commit line. The commit that added an entry is looked up from git (`git log -S`), and the session summary shows it next to each title, e.g. `Add save system (3f51500)`. Nothing rewrites the changelog after a commit, so the working tree stays clean.

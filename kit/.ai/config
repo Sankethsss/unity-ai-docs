@@ -22,6 +22,10 @@ UNITY_COMPILE_WAIT=40
 # in the background, or with background refresh turned off), stop waiting; later checks don't wait again for them.
 UNITY_START_WAIT=12
 
+# Longest the git pre-commit check may take (seconds). A slower run (empty caches in a new clone) is stopped instead of
+# making the commit wait: the commit goes through marked "AI-Docs-Skipped: checks timed out", and CI checks it. 0 = no limit.
+COMMIT_CHECK_BUDGET=3
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
 # Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
 AGENTS=claude

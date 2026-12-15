@@ -1,6 +1,9 @@
 # Optional CI check for the agent docs. Copy to .github/workflows/ai-docs.yml in the project.
-# Fails the PR if the project map lists paths or code names that no longer exist, and reports
-# map sections whose files changed since they were last updated (as a warning).
+# The safety net for local checks that were skipped (git commit --no-verify, AI_DOCS_SKIP=1, a timed-out check):
+# fails the PR if AI commits in the branch have no changelog entry, if files the map lists were deleted or moved,
+# if the branch breaks references (.meta files, deleted assets still used, renamed methods buttons still call) or
+# leaves saved values of renamed fields behind, or if the map lists paths or code names that no longer exist.
+# Map sections whose files changed since they were last updated are reported as a warning.
 name: ai-docs
 on: [pull_request]
 jobs:
@@ -9,7 +12,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0   # full history, for the "possibly out of date" check
+          fetch-depth: 0   # full history: the branch's commits and the "possibly out of date" check
+      - name: Changelog, map and references for this branch
+        run: bash .ai/bin/ai-log.sh ci "origin/${{ github.base_ref }}"
       - name: Map lint (paths and code names)
         run: bash .ai/bin/ai-log.sh lint
       - name: Possibly out-of-date map sections
