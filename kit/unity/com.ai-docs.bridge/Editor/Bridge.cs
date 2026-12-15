@@ -41,6 +41,65 @@ namespace AiDocs.Bridge
                        .Select(f => f.Substring(Root.Length + 1).Replace('\\', '/')).ToList();
         }
 
+        // ---- queued jobs and branch switches: a job carries the branch and commit it was queued on. After a switch to
+        // another branch (or a reset/rebase that dropped that commit) it waits instead of changing the wrong files.
+        static string gitBranch, gitHead;
+        static double gitAt = -100;
+
+        static string Git(string args, out int code)
+        {
+            code = -1;
+            try
+            {
+                var p = new System.Diagnostics.Process();
+                p.StartInfo = new System.Diagnostics.ProcessStartInfo("git", "-C \"" + Root + "\" " + args)
+                { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+                p.Start();
+                var o = p.StandardOutput.ReadToEnd();
+                if (!p.WaitForExit(5000)) { try { p.Kill(); } catch (Exception) { } return null; }
+                code = p.ExitCode;
+                return o.Trim();
+            }
+            catch (Exception) { return null; }   // no git: jobs are applied as before
+        }
+
+        // null if the job can run now, else why it waits
+        internal static string WrongRepoState(Dictionary<string, object> job)
+        {
+            object b, h;
+            var jb = job.TryGetValue("branch", out b) ? b as string : null;
+            var jh = job.TryGetValue("head", out h) ? h as string : null;
+            if (string.IsNullOrEmpty(jh)) return null;
+            if (EditorApplication.timeSinceStartup - gitAt > 2)
+            {
+                int code;
+                gitAt = EditorApplication.timeSinceStartup;
+                gitHead = Git("rev-parse HEAD", out code); if (code != 0) gitHead = null;
+                gitBranch = Git("symbolic-ref --short -q HEAD", out code) ?? "";
+            }
+            if (string.IsNullOrEmpty(gitHead)) return null;
+            if (!string.IsNullOrEmpty(jb) && jb != gitBranch)
+                return "it was queued on branch " + jb + ", and the project is on " + (gitBranch == "" ? "a detached HEAD" : "branch " + gitBranch) + " now";
+            if (jh != gitHead)
+            {
+                int code; Git("merge-base --is-ancestor " + jh + " " + gitHead, out code);
+                if (code == 1) return "the commit it was queued on (" + jh.Substring(0, Math.Min(9, jh.Length)) + ") is no longer in this branch's history";
+            }
+            return null;
+        }
+
+        // Passive refresh (on script changes on disk) only while an agent is working: hooks touch .ai/.state/agent-active.
+        // Teammates who never run an agent get Unity's normal behaviour (refresh on focus).
+        internal static bool AgentActive()
+        {
+            try
+            {
+                var f = AiPath(Path.Combine(".state", "agent-active"));
+                return File.Exists(f) && (DateTime.UtcNow - File.GetLastWriteTimeUtc(f)).TotalMinutes < 30;
+            }
+            catch (Exception) { return false; }
+        }
+
         internal static List<string> Created(List<string> before, string scenePath)
         {
             var made = before == null ? new List<string>() : FilesNear(scenePath).Except(before).ToList();
@@ -298,7 +357,7 @@ namespace AiDocs.Bridge
             if (scriptsChanged && !Busy && EditorPrefs.GetBool(RefreshPref, true))
             {
                 scriptsChanged = false;
-                AssetDatabase.Refresh();   // picks up scripts an agent changed, without waiting for Unity to get focus
+                if (AgentActive()) AssetDatabase.Refresh();   // picks up scripts an agent changed, without waiting for Unity to get focus
             }
             if (now >= nextRefreshCheck && !Busy) { nextRefreshCheck = now + 1; RefreshIfAsked(); }
             if ((migrationsChanged || now >= nextMigrationTry) && !Busy)

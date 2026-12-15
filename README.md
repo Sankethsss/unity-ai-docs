@@ -62,10 +62,10 @@ and a map of where each feature lives, so later agents (and people) can find the
 ```bash
 ./install.sh /path/to/YourUnityProject --agents all
 ```
-Needs `jq` and `bash`; `python3` for the Unity facts. Safe to re-run, and re-running is how you upgrade:
+Needs `bash` and Python 3 (`python3`, or `python` on Windows); no `jq`. Safe to re-run, and re-running is how you upgrade:
 - It never overwrites an existing map or changelog.
 - It replaces only its own block in `AGENTS.md`, including blocks from earlier versions that had no markers.
-- It swaps its own entries in `.claude/settings.json` for the current ones and keeps any other hooks (needs `jq`).
+- It swaps its own entries in `.claude/settings.json` for the current ones and keeps any other hooks.
 
 The installer says whether it is installing, upgrading (from which version) or re-applying, and stamps the version in `.ai/bin/ai-docs.version` and the `AGENTS.md` rules block. It also installs the git pre-commit check for that clone; other clones run `bash .ai/bin/ai-log.sh git-hooks` once.
 
@@ -135,7 +135,7 @@ bash .ai/bin/ai-log.sh fields drop Mover.label           # a removed field's sav
 bash .ai/bin/ai-log.sh fields rename Mover.speed moveSpeed   # a rename that wasn't detected
 ```
 ```bash
-bash .ai/bin/ai-log.sh scene Title --find start   # a scene or prefab's GameObjects, components, field values, button calls
+bash .ai/bin/ai-log.sh scene MainMenu --find start   # a scene or prefab's GameObjects, components, field values, button calls
 ```
 ```bash
 bash .ai/bin/ai-log.sh refs StartButton           # everything that uses a script, asset, prefab, scene or Class.Method
@@ -150,7 +150,7 @@ bash .ai/bin/ai-log.sh calls apply                # rename the saved button / an
 bash .ai/bin/ai-log.sh fix-guid                   # list missing scripts and the script each one probably is; fix-guid <asset> restores a guid
 ```
 ```bash
-bash .ai/bin/ai-log.sh edit Title wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked   # change a scene through Unity
+bash .ai/bin/ai-log.sh edit MainMenu wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked   # change a scene through Unity
 ```
 ```bash
 bash .ai/bin/ai-log.sh lint        # map paths that don't exist + code names that appear nowhere in the project
@@ -207,7 +207,7 @@ Unity connects assets by the guid in each `.meta` file, and buttons and animatio
 - **Deleted assets that are still used:** the `refs` search for the deleted file's guid: objects it's attached to, prefab instances, fields, Build Settings. `guard accept <path>` if they should break.
 - **Renamed or removed methods that saved data still calls:** UnityEvent calls (buttons) into the class or its subclasses, and animation events when no other class has a method of that name. It also finds calls into a changed class that name a method it doesn't have (e.g. renamed twice since the commit). A rename is detected when one method went and one public method came (or one with the same parameters); `calls rename <Class.Old> <New>` says it otherwise. `calls apply` renames the calls: text files at once, binary scenes, prefabs and animation clips in the Unity Editor once the new code compiles (logged in the changelog). Calls that were already broken before the change are listed as notes and don't block. A method moved into a base class is fine (Unity finds inherited methods).
 
-The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on mlp-movie it takes about 2 s.
+The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on the test project it takes about 2 s.
 
 **Missing scripts:** `fix-guid` without arguments lists the missing-script guids in project scenes and prefabs, with the script that declares the fields they saved. `fix-guid <missing guid> <script>` repoints them: text files are rewritten, and binary files get the guid replaced in their reference table (same length, so nothing else moves; refused if the bytes appear anywhere else).
 
@@ -216,7 +216,7 @@ Agents can't safely edit binary scenes, and wiring a button by hand in YAML is e
 
 | Operation | Example |
 |---|---|
-| `set "<path>" <Component>.<field> <value>` | `set "Canvas/Start" StartButton.sceneName Carousel1` |
+| `set "<path>" <Component>.<field> <value>` | `set "Canvas/Start" StartButton.sceneName Level1` |
 | `wire "<path>" <Component>.<event> "<target path>" <Component>.<Method> [<argument>]` | `wire "Canvas/Start" Button.onClick "Managers/Audio" AudioController.Play click` |
 | `unwire "<path>" <Component>.<event> <Method or index>` | `unwire "Canvas/Start" Button.onClick PlayButtonSFX` |
 | `add-component` / `remove-component "<path>" <Component>` | `add-component "Canvas/Start" ButtonAction` |
@@ -241,18 +241,18 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 
 ### What lint checks
 - **Paths:** every backticked `Assets/...`, `Packages/...`, `ProjectSettings/...` path must exist.
-- **Names:** every backticked code-like name (`AdFlow`, `AdFlow.ShowInterstitialThen`, `UNITY_EDITOR`) must appear somewhere in the project: in the C# code, an asset file name (scene, prefab), a tag or a package name. This catches renamed or deleted classes and methods. External names that appear nowhere (e.g. a Unity API the project doesn't call yet) go in `.ai/lint-ignore.txt`, one per line; listing `Foo` also covers `Foo.Bar`.
+- **Names:** every backticked code-like name (`AdService`, `AdService.ShowThen`, `UNITY_EDITOR`) must appear somewhere in the project: in the C# code, an asset file name (scene, prefab), a tag or a package name. This catches renamed or deleted classes and methods. External names that appear nowhere (e.g. a Unity API the project doesn't call yet) go in `.ai/lint-ignore.txt`, one per line; listing `Foo` also covers `Foo.Bar`.
 
 ### Unity facts generator
 `ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
 
-**Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Carousel1` names `Prototype`, which names `Carousel1` and `Carousel3`.
+**Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Level1` names `Level2`, which names `Level1` and `Level3`.
 
-**Scene fields:** the values of string fields that hold a scene name or are named `*scene*`, read with each file's type tree (text files, and binary files saved by the Unity Editor 5.x to 6; files without type trees are listed as not read). A script with both a `next…` and a `prev…` scene field gets a **page-order table** (every simple field of that component, per scene), the chain followed from the first page, and **mismatches**: A's next is B but B's prev isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. Other scene fields are summarised (e.g. `StoryTimeController.nextSceneName: empty in all 286 components`), and so are prefab instances that override a scene field.
+**Scene fields:** the values of string fields that hold a scene name or are named `*scene*`, read with each file's type tree (text files, and binary files saved by the Unity Editor 5.x to 6; files without type trees are listed as not read). A script with both a `next…` and a `prev…` scene field gets a **page-order table** (every simple field of that component, per scene), the chain followed from the first page, and **mismatches**: A's next is B but B's prev isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. Other scene fields are summarised (e.g. `PageController.nextSceneName: empty in all 286 components`), and so are prefab instances that override a scene field.
 
-**Missing scripts and broken references:** components whose script no longer exists ("Missing (Mono Script)" in the Inspector, including empty script slots) and fields that point to a deleted asset, in project scenes and prefabs, with the object path and field (e.g. `Prototype Level/FG_Twilight › SpriteRenderer.m_Sprite`). When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. Package assets are known from `Library/PackageCache` (their IDs are cached in `.ai/.state/package-guids.txt`); without that folder only empty script slots are checked. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported.
+**Missing scripts and broken references:** components whose script no longer exists ("Missing (Mono Script)" in the Inspector, including empty script slots) and fields that point to a deleted asset, in project scenes and prefabs, with the object path and field (e.g. `Background/Sky › SpriteRenderer.m_Sprite`). When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. Package assets are known from `Library/PackageCache` (their IDs are cached in `.ai/.state/package-guids.txt`); without that folder only empty script slots are checked. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported.
 
-**Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("Title")`), that name scenes in strings or constants (a prefix such as `"Carousel"` shows as the `Carousel*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
+**Scenes named in code:** scripts that load a scene by name (`SceneManager.LoadScene("MainMenu")`), that name scenes in strings or constants (a prefix such as `"Level"` shows as the `Level*` family), or that load a scene from a variable (whose value is then in the scene/prefab data or another script). Commented-out code is ignored.
 
 ### Serialized fields: renames without [FormerlySerializedAs]
 When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), `ai-fields.py` finds the values saved for it in project scenes, prefabs and `.asset` files (text and binary, components of that script and its subclasses, and prefab-instance overrides):
@@ -266,7 +266,8 @@ Fields inside `[Serializable]` classes nested in other components aren't followe
 ### Unity Editor bridge
 `Packages/com.ai-docs.bridge` (Unity 2019.4 or later, Editor only):
 - writes **compile errors and warnings** after every compile, and the latest **errors and exceptions logged in the Editor** (with the project file and line), to `.ai/generated/unity-console.md`;
-- **refreshes the project when scripts change on disk**, so it compiles an agent's changes without waiting for Unity to get focus (menu **Tools › AI Docs › Refresh Scripts In Background** turns it off);
+- **refreshes the project when scripts change on disk while an agent is working** (its hooks ran in the last 30 minutes), or when a hook asks it to; so it compiles an agent's changes without waiting for Unity to get focus, while teammates who don't use an agent keep Unity's normal refresh-on-focus (menu **Tools › AI Docs › Refresh Scripts In Background** turns it off);
+- **applies queued jobs only on the branch they were made on:** `edit`, `calls apply` and `fields apply` jobs carry the branch and commit; after a branch switch they wait (with a Console warning, and a line in the session summary) until you switch back;
 - writes a heartbeat to `.ai/.state/unity-bridge.json`, so hooks know Unity is open, whether it's compiling or playing, and when it last compiled. Unity open: the Stop hook and `verify` wait for the compile and block on errors. Unity closed: nothing is waited for;
 - applies queued **field migrations** and **renamed-method calls** (above) and logs them;
 - applies queued **scene and prefab edits** (`edit`, above) and writes each result for the waiting command;
@@ -279,7 +280,7 @@ Hooks can't break a session: every hook has a timeout and `|| true` in `.claude/
 
 ## Tests
 ```bash
-bash tests/run.sh          # everything (about 30 s); needs git, jq, python3
+bash tests/run.sh          # everything (about 30 s); needs git, python3; the tests also use jq
 ```
 ```bash
 bash tests/run.sh check    # only sections whose name contains "check"
@@ -287,7 +288,7 @@ bash tests/run.sh check    # only sections whose name contains "check"
 400 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), the guard (`.meta` problems, deleted assets in use, renamed methods still called, `calls apply`, `fix-guid`), queued `edit`s, changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor, Gemini and Antigravity hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
 ## Known limits
-- `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdFlow.cs` aren't checked.
+- `lint` and the stale-map check only verify paths written in full (`Assets/...`) inside backticks. Short paths like `Ads/AdService.cs` aren't checked.
 - The "mentions every file" check matches file names, not what the entry says about them.
 - Tools without hooks (Codex, Copilot, Windsurf, Aider) are checked only when they run `verify` as told, and at commit time; an agent that never commits and skips `verify` isn't stopped.
 - Cursor hooks are experimental (their `stop` follow-up has been unreliable in some Cursor versions); Gemini CLI project hooks need to be trusted once in Gemini.
@@ -297,7 +298,7 @@ bash tests/run.sh check    # only sections whose name contains "check"
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
 - Compile errors are checked only while the Unity Editor is open with the bridge; a project opened with errors already in it shows them after the next compile.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
-- When the bridge saves a scene last saved by an older Unity (for `calls apply`, field migrations or `edit`), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. The bridge names the new file; commit both.
+- When the bridge saves a binary scene or prefab last saved by an older Unity (for `calls apply`, field migrations or `edit`), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. `edit` refuses such a file unless you add `--allow-upgrade`; `calls apply` and `fields apply` (which must update it) name the files that will be upgraded. The bridge names any new file; commit both. Text scenes don't record the Unity version, so they aren't checked.
 
 ## Measuring whether it helps (the R&D part)
 `bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has the first, manual run (subagents).

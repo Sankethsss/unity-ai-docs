@@ -28,6 +28,8 @@ namespace AiDocs.Bridge
             catch (Exception) { return 0; }
         }
 
+        static readonly HashSet<string> waiting = new HashSet<string>();
+
         internal static void ApplyAll()
         {
             if (!Bridge.Enabled || !Directory.Exists(Dir) || Bridge.Busy || EditorUtility.scriptCompilationFailed) return;
@@ -39,6 +41,14 @@ namespace AiDocs.Bridge
                 try
                 {
                     var e = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
+                    var why = Bridge.WrongRepoState(e);
+                    if (why != null)
+                    {
+                        if (waiting.Add(file))
+                            Debug.LogWarning("[AI Docs] Edit " + id + " waits: " + why + ". It is applied after you switch back; delete " +
+                                             Path.GetFileName(file) + " in .ai/.state/edits/ to drop it.");
+                        continue;
+                    }
                     ok = Apply(e, out message);
                 }
                 catch (Exception ex) { ok = false; message = ex.GetType().Name + ": " + ex.Message; }

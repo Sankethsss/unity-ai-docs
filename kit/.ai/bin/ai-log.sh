@@ -78,7 +78,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|ci|stats|warm) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -412,8 +412,8 @@ $(printf '%s\n' "$errs" | head -n 10)"
   if [ -z "$out" ]; then out="$("$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check 2>&1)" || return 0; fi
   first="${out%%
 *}"; rest="$(printf '%s\n' "$out" | tail -n +2)"
-  printf '%s\n' "$rest" | grep -q "aren't checked" && NOTE="$NOTE
-$(printf '%s\n' "$rest" | grep "aren't checked")"
+  printf '%s\n' "$rest" | grep -q "aren't checked\|inside an #if block" && NOTE="$NOTE
+$(printf '%s\n' "$rest" | grep "aren't checked\|inside an #if block")"
   case "$first" in
     ACTION) PROBLEMS="$PROBLEMS
 Serialized fields you renamed or removed still have values saved in scenes, prefabs or assets, and Unity would drop them. Don't add [FormerlySerializedAs]; the kit moves the values:
@@ -503,8 +503,16 @@ coverage_rows() {  # "1|0<TAB>path" for each project script, prefab and scene: i
 }
 
 entry_commit() {  # short hash of the commit that added a changelog heading line (empty if not committed yet)
+  # Found once with git log -S (only the changelog's history), then kept in .ai/.state/entry-commits.tsv; an entry
+  # that isn't in the last commit's changelog yet isn't looked up at all (HEAD_LOG: set by the caller)
   is_git || return 0
-  git -C "$ROOT" log --format=%h --reverse -S"$1" -- .ai/AI_CHANGELOG.md 2>/dev/null | head -n1
+  local cache="$AI/.state/entry-commits.tsv" h
+  h="$(awk -F '\t' -v t="$1" '$1 == t { print $2; exit }' "$cache" 2>/dev/null)"
+  [ -n "$h" ] && { printf '%s' "$h"; return 0; }
+  if [ -n "${HEAD_LOG_SET:-}" ]; then case "$HEAD_LOG" in *"$1"*) ;; *) return 0 ;; esac; fi
+  h="$(git -C "$ROOT" log --format=%h -S"$1" -- .ai/AI_CHANGELOG.md 2>/dev/null | tail -n1)"
+  [ -n "$h" ] && { mkdir -p "$AI/.state" 2>/dev/null; printf '%s\t%s\n' "$1" "$h" >> "$cache" 2>/dev/null; printf '%s' "$h"; }
+  return 0
 }
 
 install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line, keeping any existing hook
@@ -533,7 +541,8 @@ install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line,
 
 install_git_hooks() {
   is_git || { echo "Not a git repository: skipped git hooks."; return 0; }
-  install_git_hook pre-commit; install_git_hook commit-msg; install_merge_driver
+  install_git_hook pre-commit; install_git_hook commit-msg; install_git_hook post-merge; install_git_hook post-rewrite
+  install_merge_driver
 }
 
 # Changelog merges: two branches that each add an entry would conflict (both insert below the marker). The
@@ -544,7 +553,13 @@ install_merge_driver() {
   git -C "$ROOT" config merge.ai-changelog.name "Agentic Documentation changelog (keeps both branches' entries)"
   git -C "$ROOT" config merge.ai-changelog.driver \
     'f="$(git rev-parse --show-toplevel)/'"$pre"'.ai/bin/ai-log.sh"; if [ -f "$f" ]; then bash "$f" merge-changelog %O %A %B; else git merge-file %A %O %B; fi'
+  # unity-facts.md is generated: two branches that both regenerated it always differ (the date, the contents list),
+  # so a merge keeps one side, and the post-merge / post-rewrite hook regenerates it from the merged scenes
+  git -C "$ROOT" config merge.ai-facts.name "Agentic Documentation generated facts (regenerated after the merge)"
+  git -C "$ROOT" config merge.ai-facts.driver \
+    'f="$(git rev-parse --show-toplevel)/'"$pre"'.ai/bin/ai-log.sh"; if [ -f "$f" ]; then bash "$f" merge-facts %O %A %B; else exit 1; fi'
   echo "git merge driver for the changelog is set up (both branches' entries are kept)."
+  echo "git merge driver for the generated Unity facts is set up (regenerated after a merge or rebase)."
 }
 
 pre_commit() {  # git pre-commit: runs for humans and any tool. Skip once with AI_DOCS_SKIP=1 git commit ...
@@ -706,7 +721,7 @@ config() {  # value of KEY=value in .ai/config, or $2 as the default
   printf '%s' "${v:-$2}"
 }
 
-split_change() {  # "path - text" -> p, rest. Unity names often contain " - " ("Nav UI - Canvas.prefab"): use the first
+split_change() {  # "path - text" -> p, rest. Unity names often contain " - " ("HUD - Canvas.prefab"): use the first
   # split whose path exists (or existed at HEAD), else the first whose last part has an extension, else the first
   local s="$1" head="" tail cand q first="" ext=""
   tail="$s"
@@ -937,15 +952,31 @@ commit_msg() {  # git commit-msg: AI-made commits that change project files need
   return 1
 }
 
+queued_elsewhere() {  # jobs for the Unity bridge that were queued on another branch: they wait until you switch back
+  local f b cur list=""
+  is_git || return 0
+  cur="$(git -C "$ROOT" symbolic-ref --short -q HEAD 2>/dev/null)"
+  for f in "$AI/.state/migrations/"*.json "$AI/.state/edits/"*.json; do
+    [ -f "$f" ] || continue; case "$f" in *.result.json) continue ;; esac
+    b="$(sed -n 's/.*"branch": *"\([^"]*\)".*/\1/p' "$f" | head -n1)"
+    [ -n "$b" ] && [ "$b" != "$cur" ] && list="$list
+  - ${f#"$AI/.state/"} (queued on $b)"
+  done
+  [ -n "$list" ] && printf 'Waiting for another branch (the Unity bridge applies them only there; delete one to drop it):%s\n' "$list"
+  return 0
+}
+
 unity_status() {  # one or two lines about the Unity Editor bridge, for the session summary
   local n errs
   [ -f "$BRIDGE_STATE" ] || [ -f "$CONSOLE" ] || return 0
   if bridge_live; then echo "Unity Editor is open: it compiles your script changes in the background and writes errors to .ai/generated/unity-console.md (checked before you finish)."
   else echo "Unity Editor is not open: compile errors can't be checked; .ai/generated/unity-console.md shows the last known state."; fi
   errs="$(console_errors)"
-  [ -n "$errs" ] && { n="$(printf '%s\n' "$errs" | grep -c .)"; echo "Unity reports $n compile error(s):"; printf '%s\n' "$errs" | head -n 5 | sed 's/^/  /'; }
+  [ -n "$errs" ] && { n="$(printf '%s\n' "$errs" | sort -u | grep -c .)"; echo "Unity reports $n compile error(s) (all in .ai/generated/unity-console.md):"
+                      printf '%s\n' "$errs" | awk '!seen[$0]++' | head -n 5 | cut -c1-200 | sed 's/^/  /'; }
   n="$(ls "$AI/.state/migrations/" 2>/dev/null | grep -c '\.json$')"
   [ "$n" -gt 0 ] && echo "$n field migration(s) in .ai/.state/migrations/ wait for the Unity Editor to apply them."
+  queued_elsewhere
   return 0
 }
 
@@ -966,6 +997,7 @@ session_text() {  # the summary shown at session start (and by "brief")
     [ -n "$cov" ] && echo "Map coverage: $cov of project files are mentioned. When you add a file, add it to the right feature."
   fi
   if [ -f "$CHANGELOG" ]; then
+    HEAD_LOG="$(git -C "$ROOT" show "HEAD:./.ai/AI_CHANGELOG.md" 2>/dev/null)"; HEAD_LOG_SET=1
     recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
       index($0, marker) { on = 1; next }
       on && /^## / { if (++n > max) exit; print }' "$CHANGELOG" | while IFS= read -r h; do
@@ -1324,7 +1356,7 @@ start)
     model="$(json_field modelName)"; [ -n "$model" ] && printf '%s' "$model" > "$STATE/model"
   fi
   rm -f "$STATE/touched" "$STATE/bash_used" "$STATE/blocks" "$STATE/generated"
-  touch "$STATE/start"; printf '%s' "$FMT" > "$STATE/agent"
+  touch "$STATE/start" "$AI/.state/agent-active"; printf '%s' "$FMT" > "$STATE/agent"
   if [ -f "$CHANGELOG" ]; then cp "$CHANGELOG" "$STATE/changelog.base"; else : > "$STATE/changelog.base"; fi
   if is_git; then
     git -C "$ROOT" rev-parse HEAD > "$STATE/head" 2>/dev/null || : > "$STATE/head"
@@ -1342,6 +1374,7 @@ start)
 # A tool ran: record edited files, or that a shell command ran.
 track)
   [ -f "$STATE/start" ] || { emit_quiet; exit 0; }
+  : > "$AI/.state/agent-active" 2>/dev/null   # lets the Unity bridge refresh scripts in the background while an agent works
   tool="$(json_field tool_name)"
   if [ "$FMT" = antigravity ]; then   # {"toolCall": {"name": ..., "args": {"Path": ...}}}
     tool="$(printf '%s' "$INPUT" | tr -d '\n' | sed -n 's/.*"toolCall"[[:space:]]*:[[:space:]]*{//p' \
@@ -1369,21 +1402,30 @@ check)
   # Files changed through a shell (scripts, git mv/rm, commits). Only looked at if the agent used one,
   # so files the Unity Editor saves on its own don't count against an agent that only used edit tools.
   if [ -f "$STATE/bash_used" ]; then
+    shell="$STATE/shell"; : > "$shell"
     if is_git && [ -f "$STATE/git.base" ]; then
       git_snapshot > "$STATE/git.now"
       { grep -Fvxf "$STATE/git.base" "$STATE/git.now"; grep -Fvxf "$STATE/git.now" "$STATE/git.base"; } \
-        | cut -f1 >> "$changed"
+        | cut -f1 >> "$shell"
       base_head="$(cat "$STATE/head" 2>/dev/null)"
       now_head="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)"
       if [ -n "$base_head" ] && [ "$base_head" != "$now_head" ]; then
         # shellcheck disable=SC2086
-        git -C "$ROOT" diff --name-only --relative --no-renames "$base_head" "$now_head" -- $WATCH_DIRS >> "$changed" 2>/dev/null
+        git -C "$ROOT" diff --name-only --relative --no-renames "$base_head" "$now_head" -- $WATCH_DIRS >> "$shell" 2>/dev/null
       fi
     else
       for d in $WATCH_DIRS; do
         [ -d "$ROOT/$d" ] && find "$ROOT/$d" -type f -newer "$STATE/start" 2>/dev/null | while IFS= read -r f; do to_rel "$f"; echo; done
-      done >> "$changed"
+      done >> "$shell"
     fi
+    # Another agent session working in the same folder at the same time (its own state folder, active in the last
+    # 4 hours): the files it edited with its edit tools are its own, not this session's
+    others="$STATE/others"; : > "$others"
+    for d in "$AI/.state"/*/; do
+      d="${d%/}"; [ "$d" = "$STATE" ] && continue
+      [ -f "$d/touched" ] && [ -n "$(find "$d/touched" -mmin -240 2>/dev/null)" ] && cat "$d/touched" >> "$others"
+    done
+    if [ -s "$others" ]; then grep -Fvxf "$others" "$shell" >> "$changed"; else cat "$shell" >> "$changed"; fi
   fi
 
   FILES=()
@@ -1449,6 +1491,20 @@ scene|refs|guard|calls|fix-guid|edit)
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
   UNITY_COMPILE_WAIT="$(config UNITY_COMPILE_WAIT 40)" "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" "$cmd" "$@" || exit $?
+  ;;
+
+merge-facts)   # git merge driver for .ai/generated/unity-facts.md: keep ours ($3); it's regenerated after the merge
+  mkdir -p "$AI/.state" 2>/dev/null && : > "$AI/.state/facts-merged"
+  exit 0
+  ;;
+
+post-merge|post-rewrite)   # git hooks: regenerate the facts if a merge or rebase combined two versions of them
+  if [ -f "$AI/.state/facts-merged" ]; then
+    rm -f "$AI/.state/facts-merged"
+    unity_facts force >/dev/null 2>&1 \
+      && echo "ai-docs: regenerated .ai/generated/unity-facts.md from the merged scenes; commit it if it changed."
+  fi
+  exit 0
   ;;
 
 merge-changelog)   # git merge driver: $2 base, $3 ours (result), $4 theirs

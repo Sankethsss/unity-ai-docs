@@ -1392,9 +1392,9 @@ section "moviefixes"
 if ! skip; then
   P=$(new_project moviefixes); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
   # log: paths with " - " in their name (common in Unity)
-  printf 'x' > "$P/Assets/UI/Nav UI - Canvas.png"
-  cli "$P" log "Dash names" --why "test" "Assets/UI/Nav UI - Canvas.png - added - for the nav bar" "Assets/UI/btn.png - recoloured" >/dev/null 2>&1
-  has  "log keeps a path with ' - ' whole"           "$(cat "$P/.ai/AI_CHANGELOG.md")" "\`Assets/UI/Nav UI - Canvas.png\` - added - for the nav bar"
+  printf 'x' > "$P/Assets/UI/HUD - Canvas.png"
+  cli "$P" log "Dash names" --why "test" "Assets/UI/HUD - Canvas.png - added - for the nav bar" "Assets/UI/btn.png - recoloured" >/dev/null 2>&1
+  has  "log keeps a path with ' - ' whole"           "$(cat "$P/.ai/AI_CHANGELOG.md")" "\`Assets/UI/HUD - Canvas.png\` - added - for the nav bar"
   ( cd "$P" && git rm -q Assets/Prefabs/Popup.prefab Assets/Prefabs/Popup.prefab.meta 2>/dev/null; mv Assets/Prefabs Assets/Prefabs.x 2>/dev/null; true )
   cli "$P" log "Gone" "Assets/Prefabs/Popup.prefab - removed - unused" >/dev/null 2>&1
   has  "...also for a deleted file (from HEAD)"      "$(cat "$P/.ai/AI_CHANGELOG.md")" "\`Assets/Prefabs/Popup.prefab\` - removed - unused"
@@ -1490,6 +1490,91 @@ if ! skip; then
   sed -i.bak 's/public void Open(string s)/public void Show(string s)/' "$Q/Assets/Scripts/Menu.cs" && rm "$Q/Assets/Scripts/Menu.cs.bak"
   ( cd "$Q" && git add -A && git commit -q --no-verify -m rename )
   has  "ci: renamed method buttons still call"       "$(cli "$Q" ci base)" "\`Menu.Open\` looks renamed to \`Show\`"
+fi
+
+section "factsmerge"
+if ! skip; then
+  P=$(new_project factsmerge); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  has  ".gitattributes names the facts driver"       "$(cat "$P/.gitattributes")" ".ai/generated/unity-facts.md merge=ai-facts"
+  # two branches each add a scene and regenerate the facts
+  ( cd "$P" && git checkout -q -b a && cp Assets/Scenes/Level1.unity Assets/Scenes/Alpha.unity \
+    && cli "$P" unity-facts >/dev/null && git add -A && git commit -q --no-verify -m alpha )
+  ( cd "$P" && git checkout -q main 2>/dev/null || git checkout -q master; git checkout -q -b b && cp Assets/Scenes/Level1.unity Assets/Scenes/Beta.unity \
+    && sleep 1 && cli "$P" unity-facts >/dev/null && git add -A && git commit -q --no-verify -m beta )
+  out="$(cd "$P" && git merge -q --no-edit a 2>&1)"; rc=$?
+  equals "merge of two regenerated facts: no conflict" "$rc" "0"
+  has  "...and the post-merge hook regenerates them"  "$out" "regenerated .ai/generated/unity-facts.md"
+  has  "...with both branches' scenes"                "$(cat "$P/.ai/generated/unity-facts.md")" "Alpha.unity"
+  has  "...both"                                      "$(cat "$P/.ai/generated/unity-facts.md")" "Beta.unity"
+  ( cd "$P" && git add -A && git commit -q --no-verify -m facts )
+  # a rebase too
+  ( cd "$P" && git checkout -q -b c HEAD~1 && cp Assets/Scenes/Level1.unity Assets/Scenes/Gamma.unity && cli "$P" unity-facts >/dev/null \
+    && git add -A && git commit -q --no-verify -m gamma )
+  out="$(cd "$P" && git rebase -q b 2>&1)"; rc=$?
+  equals "rebase over regenerated facts: no conflict" "$rc" "0"
+  has  "...regenerated after the rebase"              "$(cat "$P/.ai/generated/unity-facts.md")" "Gamma.unity"
+  "$ROOT/uninstall.sh" "$P" >/dev/null 2>&1
+  hasnt "uninstall removes the facts driver line"     "$(cat "$P/.gitattributes" 2>/dev/null)" "merge=ai-facts"
+fi
+
+section "roughedges"
+if ! skip; then
+  P=$(new_project roughedges); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  # partial classes: a field moved to another part of the class keeps its saved values
+  printf 'using UnityEngine;\npublic partial class Menu : MonoBehaviour { public string title; public GameObject panel; public void Open(string s) {} }\n' > "$P/Assets/Scripts/Menu.cs"
+  ( cd "$P" && git add -A && git commit -q --no-verify -m partial )
+  printf 'using UnityEngine;\npublic partial class Menu : MonoBehaviour { public GameObject panel; public void Open(string s) {} }\n' > "$P/Assets/Scripts/Menu.cs"
+  equals "control: a removed saved field is reported" "$(cli "$P" fields check | head -n1)" "ACTION"
+  printf 'public partial class Menu { public string title; }\n' > "$P/Assets/Scripts/Menu.Fields.cs"
+  equals "field moved to another partial file: OK"   "$(cli "$P" fields check | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . && rm -f Assets/Scripts/Menu.Fields.cs )
+  # a field moved inside #if is still declared
+  printf 'using UnityEngine;\npublic partial class Menu : MonoBehaviour {\n#if UNITY_ANDROID\n  public string title;\n#endif\n  public GameObject panel; public void Open(string s) {} }\n' > "$P/Assets/Scripts/Menu.cs"
+  out="$(cli "$P" fields check)"
+  equals "field moved inside #if: OK"                "$(printf '%s\n' "$out" | head -n1)" "OK"
+  has  "...with a note about other build targets"     "$out" "\`Menu.title\` is now inside an #if block"
+  ( cd "$P" && git checkout -q -- . )
+  # jobs for the Unity bridge carry the branch; on another branch they're listed as waiting
+  cli "$P" edit Level1 active "Canvas" false >/dev/null 2>&1
+  j="$(ls "$P/.ai/.state/edits/"*.json | head -n1)"
+  has  "queued edit carries the branch"              "$(cat "$j")" "\"branch\": \"$(git -C "$P" symbolic-ref --short HEAD)\""
+  has  "...and the commit"                           "$(cat "$j")" "\"head\": \"$(git -C "$P" rev-parse HEAD)\""
+  printf '{"time": 1, "pid": 0}\n' > "$P/.ai/.state/unity-bridge.json"
+  ( cd "$P" && git checkout -q -b other )
+  has  "on another branch: listed as waiting"        "$(cli "$P" brief)" "Waiting for another branch"
+  ( cd "$P" && git checkout -q - ); rm -f "$P/.ai/.state/edits/"*.json "$P/.ai/.state/unity-bridge.json"
+  # a binary file saved by an older Unity: edit asks before upgrading it
+  printf 'm_EditorVersion: 6000.0.68f1\n' > "$P/ProjectSettings/ProjectVersion.txt"
+  python3 -c "
+import struct,sys
+h=struct.pack('>IIII',0,0,17,0)+b'\0\0\0\0'+b'5.6.0p3\0'+b'\0'*64
+open(sys.argv[1],'wb').write(h)" "$P/Assets/Scenes/Old.unity"
+  out="$(cli "$P" edit Old active "Canvas" false)"; rc=$?
+  has  "old binary scene: edit refuses to upgrade"   "$out" "saved with Unity 5.6.0p3"
+  equals "...unless asked"                           "$rc" "1"
+  ls "$P/.ai/.state/edits/"*.json >/dev/null 2>&1 && bad "...and queues nothing" || ok "...and queues nothing"
+  cli "$P" edit Old active "Canvas" false --allow-upgrade >/dev/null 2>&1
+  ls "$P/.ai/.state/edits/"*.json >/dev/null 2>&1 && ok "--allow-upgrade queues it" || bad "--allow-upgrade queues it"
+  rm -f "$P/.ai/.state/edits/"*.json "$P/Assets/Scenes/Old.unity"
+  # hooks mark agent activity (the bridge refreshes in the background only then)
+  rm -f "$P/.ai/.state/agent-active"; turn "$P"
+  [ -f "$P/.ai/.state/agent-active" ] && ok "a turn marks agent activity" || bad "a turn marks agent activity"
+  # two sessions at once: files the other session edited aren't this one's
+  hook "$P" start '{"session_id":"other"}' >/dev/null
+  printf '// other\n' >> "$P/Assets/Scripts/Caller.cs"
+  hook "$P" track "{\"session_id\":\"other\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$P/Assets/Scripts/Caller.cs\"}}" >/dev/null
+  printf '// mine\n' >> "$P/Assets/Scripts/Menu.cs"; bashed "$P"
+  out="$(check "$P")"
+  has  "this session's shell change is asked for"    "$out" "Assets/Scripts/Menu.cs"
+  hasnt "...but not the other session's edit"         "$out" "Assets/Scripts/Caller.cs"
+  ( cd "$P" && git checkout -q -- . ); rm -rf "$P/.ai/.state/other"
+  # changelog commits are looked up once, and not for uncommitted entries
+  cli "$P" log "Cached" "Assets/Scripts/Menu.cs - test" >/dev/null; ( cd "$P" && git add -A && git commit -q --no-verify -m cached )
+  cli "$P" log "Not yet" "Assets/Scripts/Menu.cs - test" >/dev/null
+  out="$(cli "$P" brief)"
+  has  "committed entry shows its commit"             "$out" "Cached ($(git -C "$P" rev-parse --short HEAD))"
+  has  "...and is cached"                             "$(cat "$P/.ai/.state/entry-commits.tsv")" "Cached"
+  hasnt "uncommitted entry isn't looked up"           "$(cat "$P/.ai/.state/entry-commits.tsv")" "Not yet"
 fi
 
 # ---------------------------------------------------------------- summary

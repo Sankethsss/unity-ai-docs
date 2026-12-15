@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks  # noqa: E402
+from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -179,8 +179,24 @@ def _field(stmt, strs):
 CLASS = re.compile(r"\b(class|struct)\s+(\w+)\s*(?:<[^>{]*>)?\s*(?::\s*([^{]+?))?\s*(?:where\s[^{]*)?\{")
 
 
+DIRECTIVE = re.compile(r"(?m)^[ \t]*#[ \t]*(?:if|elif|else|endif|region|endregion|define|undef|pragma|nullable|warning|error|line)\b.*$")
+
+
+def guarded_fields(text):
+    """Names declared inside #if blocks (the build target decides whether Unity sees them)."""
+    depth, names = 0, set()
+    for line in strip_cs(text)[0].splitlines():
+        s = line.strip()
+        if re.match(r"#\s*if\b", s): depth += 1; continue
+        if re.match(r"#\s*endif\b", s): depth = max(0, depth - 1); continue
+        if s.startswith("#") or not depth: continue
+        names |= set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:=(?!=)|;|,)", s))
+    return names
+
+
 def parse_cs(text):
     """-> ({class: {"base", "fields": [...], "serializable"}}, {enum: {member: int}})"""
+    text = DIRECTIVE.sub("", text)   # #if/#else lines: the fields in every branch are read
     code, strs = strip_cs(text)
     classes, enums = {}, {}
     for m in CLASS.finditer(code):
@@ -188,8 +204,8 @@ def parse_cs(text):
         body = code[start + 1:match_brace(code, start) - 1]
         before = code[max(0, m.start() - 200):m.start()]
         base = (m.group(3) or "").split(",")[0].strip().split("<")[0].split(".")[-1]
-        classes.setdefault(m.group(2), {"base": base, "fields": parse_fields(body, strs),
-                                        "serializable": "Serializable" in before[before.rfind(";") + 1:]})
+        merge_class(classes, m.group(2), {"base": base, "fields": parse_fields(body, strs),
+                                          "serializable": "Serializable" in before[before.rfind(";") + 1:]})
     for m in re.finditer(r"\benum\s+(\w+)\s*(?::\s*\w+)?\s*\{([^}]*)\}", code):
         vals, nxt = {}, 0
         for part in m.group(2).split(","):
@@ -373,6 +389,16 @@ class Saved:
 
 # ================================================================ the check
 
+def merge_class(classes, k, v):   # partial classes: the fields of every part count
+    if k not in classes:
+        classes[k] = dict(v, fields=list(v["fields"])); return
+    c = classes[k]
+    have = {f[0] for f in c["fields"]}
+    c["fields"] += [f for f in v["fields"] if f[0] not in have]
+    if not c.get("base") and v.get("base"): c["base"] = v["base"]
+    c["serializable"] = c.get("serializable") or v.get("serializable")
+
+
 def load_classes(paths, reader):
     classes, enums, where = {}, {}, {}
     for p in paths:
@@ -380,9 +406,34 @@ def load_classes(paths, reader):
         if data is None: continue
         c, e = parse_cs(data.decode("utf-8", "replace"))
         for k, v in c.items():
-            classes.setdefault(k, v); where.setdefault(k, p)
+            merge_class(classes, k, v); where.setdefault(k, p)
         enums.update(e)
     return classes, enums, where
+
+
+PARTIAL = re.compile(r"\bpartial\s+(?:class|struct)\s+(\w+)")
+
+
+def partial_parts(paths, readers):
+    """The other files of the partial classes declared in these files (at HEAD or now), so a field moved from one
+    part of a class to another isn't taken for a removed field."""
+    names = set()
+    for p in paths:
+        for rd in readers:
+            data = rd(p)
+            if data: names |= set(PARTIAL.findall(data.decode("utf-8", "replace")))
+    if not names: return []
+    out = []
+    for top in ("Assets", "Packages"):
+        for d, dirs, files in os.walk(os.path.join(ROOT, top)):
+            for f in files:
+                if not f.endswith(".cs"): continue
+                rp = os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/")
+                if rp in paths: continue
+                try: text = open(os.path.join(d, f), encoding="utf-8", errors="replace").read()
+                except OSError: continue
+                if names & set(PARTIAL.findall(text)): out.append(rp)
+    return out
 
 
 _script_paths = None
@@ -404,9 +455,24 @@ def meta_guid(data):
     return m.group(1).decode() if m else None
 
 
+IF_NOTES = []
+
+
 def analyse():
     cs = [p for p in changed_paths("*.cs") if p.startswith(("Assets/", "Packages/"))]
     if not cs: return [], []
+    cs += partial_parts(cs, (base_file, target_file))
+    # fields now inside #if: other build targets don't have them, and Unity drops their saved values when it saves
+    # a scene or prefab while such a target is active
+    for p in cs:
+        new = (target_file(p) or b"").decode("utf-8", "replace")
+        moved = guarded_fields(new) - guarded_fields((base_file(p) or b"").decode("utf-8", "replace"))
+        if not moved: continue
+        for c, v in parse_cs(new)[0].items():
+            for f in v["fields"]:
+                if f[0] in moved:
+                    IF_NOTES.append(f"`{c}.{f[0]}` is now inside an #if block: on build targets without that symbol Unity drops "
+                                    "its saved values when it saves a scene or prefab. Keep serialized fields outside #if if you can")
     old_cls, old_enums, old_where = load_classes(cs, base_file)
     new_cls, new_enums, _ = load_classes(cs, target_file)
     state = load_state()
@@ -700,7 +766,7 @@ def describe(v):
 
 def check(apply=False):
     results, state = analyse()
-    action, unity, info, done = [], [], [], []
+    action, unity, info, done = [], [], list(dict.fromkeys(IF_NOTES)), []
     for r in results:
         key = f"{r['class']}.{r['field']}"
         if r["reason"] == "nested":
@@ -804,10 +870,14 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
                "values": [{"file": p, "id": str(pid), "path": r["to"], "value": to_json(v)} for p, pid, v, _ in binary],
                "overrides": [{"file": p, "prefab": g, "target": str(tid), "from": ppath, "to": r["to"] + ppath[len(r["field"]):]}
                              for p, g, tid, ppath, val, _ in ov_bin],
-               "reserialize": reserialize}
+               "reserialize": reserialize, **repo_stamp(ROOT)}
         os.makedirs(migrations_dir(), exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + f"-{r['class']}-{r['field']}.json"
         json.dump(mig, open(os.path.join(migrations_dir(), name), "w"), indent=1)
+        olds = sorted({p for p, *_ in binary} | {x[0] for x in ov_bin} | set(reserialize))
+        olds = [f"`{p}` (Unity {v})" for p in olds for v in [upgrades(ROOT, (open(os.path.join(ROOT, p), "rb").read(4096) if os.path.exists(os.path.join(ROOT, p)) else b""))] if v]
+        if olds: out.append("Note: Unity re-saves these in its current version, so their diff is large (old scenes also gain a "
+                            "`<Scene>Settings.lighting` asset); say so in your changelog entry: " + ", ".join(olds))
         out.append(f".ai/.state/migrations/{name} (for Unity: {len(binary) + len(ov_bin)} value(s) in binary files"
                    + (f", {len(reserialize)} file(s) to re-save with the new default" if reserialize else "") + ")")
     return out

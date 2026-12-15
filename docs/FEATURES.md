@@ -6,6 +6,10 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 
 ## At a glance
 
+**Core, on by default:** everything except what's listed as optional. **Needs the Unity Editor open:** scene edits (13) and the bridge (15); the binary-file parts of call renames (12) and field renames (14) wait for it. **Optional setup:** the CI check (22) and the tools beyond Claude Code (18).
+
+**Shared memory** (1–6): the map, the changelog, and keeping them current
+
 | # | Feature | What it gives you | Runs |
 |---|---|---|---|
 | 1 | [Project map](#1-project-map) | Where each feature's scripts, prefabs and scenes are, and how to extend it | Read by agents at the start of a task |
@@ -14,15 +18,30 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 | 4 | [Changelog merges without conflicts](#4-changelog-merges-without-conflicts) | Branches that both add entries merge cleanly, newest first | Every merge or rebase |
 | 5 | [Session summary](#5-session-summary) | Mapped features, recent changes, stale map sections, coverage | Start of every session |
 | 6 | [Stop hook](#6-stop-hook-the-agent-cant-finish-until-the-docs-are-right) | Blocks the agent until its change is logged and the map is right | End of every agent turn |
+
+**Reading Unity projects** (7–11): what scenes, prefabs and scripts really contain, binary files too
+
+| # | Feature | What it gives you | Runs |
+|---|---|---|---|
 | 7 | [Generated Unity facts](#7-generated-unity-facts) | What each scene and prefab really uses, read from the files (binary too) | Session start, when assets changed |
 | 8 | [Scene links and page order](#8-scene-links-and-page-order) | Which scene leads to which, and wiring mistakes | Part of the facts |
 | 9 | [Missing scripts and broken references](#9-missing-scripts-and-broken-references) | "Missing (Mono Script)" and deleted assets, with object paths | Part of the facts |
 | 10 | [Scene outline](#10-scene-outline-scene) | A scene's or prefab's objects, components, field values, button calls, prefab overrides | Agents run it |
 | 11 | [What uses this](#11-what-uses-this-refs) | Everything that uses a script, method, prefab, scene or asset | Before renaming, moving or deleting |
+
+**Safe changes and refactoring** (12–15): renames, moves, deletes and scene edits that don't break the project
+
+| # | Feature | What it gives you | Runs |
+|---|---|---|---|
 | 12 | [Guard](#12-guard-references-a-change-breaks) | `.meta` mistakes, deleted assets in use, renamed methods buttons still call; fixes for each | Stop hook, verify, commit |
 | 13 | [Scene and prefab edits](#13-scene-and-prefab-edits-edit) | Set fields, wire buttons, add components and objects through the Unity Editor, binary files too | Agents run it |
 | 14 | [Serialized-field renames](#14-serialized-field-renames-without-formerlyserializedas) | Renames without `[FormerlySerializedAs]`; saved values move with the field | When a field is renamed or removed |
 | 15 | [Unity Editor bridge](#15-unity-editor-bridge) | Compile errors, Editor errors and Editor settings for agents; background compile | While Unity is open |
+
+**Enforcement and operations** (16–23): checks, tools, install, CI, speed
+
+| # | Feature | What it gives you | Runs |
+|---|---|---|---|
 | 16 | [Map checks](#16-map-checks-lint-stale-coverage) | Broken paths and names, out-of-date sections, unmapped files | On demand, at session start, at commit |
 | 17 | [Git checks](#17-git-checks) | The same rules for every tool and person, at commit time | Every commit |
 | 18 | [Support for many AI tools](#18-support-for-many-ai-tools) | One set of rules for Claude Code, Cursor, Gemini, Codex, Copilot, Windsurf, Aider | Install time |
@@ -33,6 +52,8 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 | 23 | [Speed and token use](#23-speed-and-token-use) | Checks that take seconds, rules that cost few tokens | Always |
 
 ---
+
+# Shared memory
 
 ## 1. Project map
 **Files:** `.ai/PROJECT_MAP.md`, optionally split into `.ai/features/<name>.md`; template in `.ai/templates/map-feature.md`.
@@ -61,6 +82,8 @@ Writes the entry below the marker with the real time (agents made up timestamps 
 
 ## 4. Changelog merges without conflicts
 Two branches that each add an entry would normally conflict, since both insert at the top of the changelog. A git merge driver keeps the entries both branches added, drops entries either one archived, and sorts them newest first; rebases and cherry-picks use it too. The installer adds the `.gitattributes` lines; `bash .ai/bin/ai-log.sh git-hooks` sets up the driver in each clone. Without it, git merges as before.
+
+The generated `.ai/generated/unity-facts.md` has its own driver: both branches' versions always differ (the date, the contents list), so a merge or rebase keeps one side and then regenerates the file from the merged scenes. Commit it if it changed.
 
 ## 5. Session summary
 **Runs:** at the start of every session (hook), or `bash .ai/bin/ai-log.sh brief` for tools without hooks.
@@ -93,6 +116,8 @@ It works out exactly what changed this turn (files edited with Edit/Write, plus 
 
 It also suggests adding **new** files to the map. After 2 reminders in one turn it lets the agent stop, so it can never loop.
 
+# Reading Unity projects
+
 ## 7. Generated Unity facts
 **File:** `.ai/generated/unity-facts.md` (don't edit). **Runs:** at session start when assets changed, or `bash .ai/bin/ai-log.sh unity-facts`.
 
@@ -101,32 +126,32 @@ Read straight from the scene, prefab and Build Settings files, **including binar
 - which scripts and prefabs each scene and prefab uses, and where each script is attached;
 - MonoBehaviours that are attached nowhere;
 - scene families (`Level1` … `Level9`) summarised as what they share and what each adds or lacks;
-- scripts that load scenes by name, by constant or prefix (`Carousel*`), or from a variable.
+- scripts that load scenes by name, by constant or prefix (`Level*`), or from a variable.
 
-It is only rewritten when the content changes, so it doesn't churn in git.
+It is only rewritten when the content changes, so it doesn't churn in git. Two branches that both regenerated it don't conflict: a merge driver keeps one side and git's post-merge / post-rewrite hook regenerates it from the merged scenes (feature 4).
 
 ## 8. Scene links and page order
 Part of the facts. For each scene, the other scenes its saved data names (next/previous fields, button targets, loaders), prefabs that name scenes, and scenes nothing names. String fields that hold scene names are read with Unity's type trees (text, and binary files from Unity 5.x to 6).
 
-A script with both `next…` and `prev…` scene fields gets a **page-order table** (its simple fields per scene), the chain from the first page, and **mismatches**: A's next is B but B's previous isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. On mlp-movie this shows the real chain `Carousel1 → Prototype → Carousel3 … Carousel30 → MusicPage`.
+A script with both `next…` and `prev…` scene fields gets a **page-order table** (its simple fields per scene), the chain from the first page, and **mismatches**: A's next is B but B's previous isn't A, a next that isn't a scene, a page reached but disabled in Build Settings, a page nothing points to. On the test project this shows the real chain `Level1 → Level2 → Level3 … Level30 → Ending`.
 
 ## 9. Missing scripts and broken references
 Part of the facts. Per project scene and prefab, with the object path and field:
 - components whose script no longer exists ("Missing (Mono Script)", including empty script slots);
-- fields that point to a deleted asset (`Prototype Level/FG_Twilight › SpriteRenderer.m_Sprite`);
+- fields that point to a deleted asset (`Background/Sky › SpriteRenderer.m_Sprite`);
 - prefab instances whose prefab was deleted, or that override a field with a deleted asset.
 
 When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache`; Unity's built-in resources and the old UI DLL IDs aren't reported.
 
 ## 10. Scene outline: `scene`
 ```bash
-bash .ai/bin/ai-log.sh scene Title --find start
+bash .ai/bin/ai-log.sh scene MainMenu --find start
 ```
 Prints a scene's or prefab's GameObject tree, **binary files included**, so an agent can see how it's wired without opening Unity:
 - each object's components (Transform, RectTransform and CanvasRenderer left out), inactive objects, disabled components;
 - project scripts' field values, with references written as object paths (`Canvas/Panel`) or asset paths;
 - other components' asset references (sprites, audio clips, animator controllers) and text;
-- **button calls and other UnityEvents** wired in the Inspector: `Button.onClick → ButtonAction.PlayButtonSFX() on Title - Canvas/Start`;
+- **button calls and other UnityEvents** wired in the Inspector: `Button.onClick → ButtonAction.PlayButtonSFX() on MainMenu - Canvas/Start`;
 - **prefab instances** with their prefab, name and overrides, resolved to the object inside the prefab (`Popup › GameObject.m_IsActive = "0"`); position and size overrides are only counted;
 - missing scripts.
 
@@ -149,6 +174,8 @@ Lists everything that refers to a script, method, prefab, scene or asset, so age
 
 Only files whose bytes contain the asset's guid are parsed, so it's quick even on big projects. The same field on many objects in one file is folded into one line.
 
+# Safe changes and refactoring
+
 ## 12. Guard: references a change breaks
 ```bash
 bash .ai/bin/ai-log.sh guard
@@ -163,14 +190,14 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
 | A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
 
-`calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on mlp-movie it found three Title buttons calling `Settings.Close` and `Settings.MoreApps`, which no longer exist.
+`calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
 
 **Missing scripts:** `fix-guid` with no arguments lists every missing script and the script that declares the fields it saved, with the command to repoint them (`fix-guid <missing guid> <script>`), which works in text and binary files.
 
 ## 13. Scene and prefab edits: `edit`
 ```bash
-bash .ai/bin/ai-log.sh edit Title wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked
-bash .ai/bin/ai-log.sh edit Title set "Canvas/Start" StartButton.sceneName Carousel1
+bash .ai/bin/ai-log.sh edit MainMenu wire "Canvas/Start" Button.onClick "Canvas/Start" StartButton.OnClicked
+bash .ai/bin/ai-log.sh edit MainMenu set "Canvas/Start" StartButton.sceneName Level1
 ```
 Agents can't safely edit binary scenes, and hand-written YAML wiring breaks easily. `edit` queues the change and the Unity Editor makes it with its own API, then saves the scene or prefab: `set` a field (numbers, text, enums, vectors, colours, asset paths, objects in the scene), `wire` / `unwire` button and other UnityEvent calls (with an argument), `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. Object paths are checked before queuing. With Unity open the command waits and prints `Done:` or `Failed:` with the reason; with Unity closed the edit runs when the project is next opened. A scene open in the Editor with unsaved changes is never touched.
 
@@ -190,11 +217,14 @@ No attribute is ever added to the code. The Stop hook, `verify` and the pre-comm
 
 While Unity is open it:
 - writes **compile errors and warnings**, and errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md`;
-- **refreshes the project when scripts change on disk**, so an agent's changes compile without Unity having focus (Tools › AI Docs › Refresh Scripts In Background);
+- **refreshes the project when scripts change on disk while an agent works** (and when a hook asks), so an agent's changes compile without Unity having focus, while teammates without an agent keep Unity's refresh-on-focus (Tools › AI Docs › Refresh Scripts In Background);
+- **applies queued jobs only on their own branch:** after a branch switch they wait until you switch back;
 - writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, ask Unity to compile changed scripts and wait for it (up to `UNITY_COMPILE_WAIT`, 40 s; `UNITY_START_WAIT`, 12 s, if Unity doesn't start compiling) and block on errors. With Unity closed or in play mode nothing is waited for;
 - **applies queued field migrations** (feature 14) and **renamed-method calls** (feature 12), and logs them in the changelog;
 - **applies queued scene and prefab edits** (feature 13);
 - writes **`.ai/generated/unity-editor-facts.md`**: build target, scripting defines, application id, Build Settings, tags, layers, sorting layers and Addressables groups.
+
+# Enforcement and operations
 
 ## 16. Map checks: lint, stale, coverage
 ```bash
@@ -202,7 +232,7 @@ bash .ai/bin/ai-log.sh lint       # map paths that don't exist; code names that 
 bash .ai/bin/ai-log.sh stale      # sections whose files changed since the section was last updated
 bash .ai/bin/ai-log.sh coverage   # scripts, prefabs and scenes the map doesn't mention
 ```
-- **lint** checks every backticked `Assets/...` path and every code-like name (`AdFlow.ShowInterstitialThen`) against the code, asset names, tags and packages. Names from outside the project go in `.ai/lint-ignore.txt`.
+- **lint** checks every backticked `Assets/...` path and every code-like name (`AdService.ShowThen`) against the code, asset names, tags and packages. Names from outside the project go in `.ai/lint-ignore.txt`.
 - **stale** uses git history, and ignores commits that logged their change.
 - **coverage** counts a file as mapped if the map names its path, its name, a specific folder it's in, or its numbered family. Third-party folders are left out.
 
@@ -265,4 +295,4 @@ The Stop hook and `verify` run every check at the end of each turn, so they are 
 - **One process:** the guard and the fields check run in one Python process (`ai-scene.py checks`); files are read from git through one `git cat-file --batch`; the hook reads the bridge heartbeat and the map once per run.
 - **Fewer tokens:** the rules block in `AGENTS.md` (loaded in every session) is short; the details are in `.ai/AGENT_REFERENCE.md`, read when needed. `unity-facts.md` starts with a contents list giving each section's lines, so an agent reads only the section it needs.
 
-Measured on mlp-movie (37 scenes, 113 scripts, the Editor open in the background): `verify` went from 54 s to 4.6 s (7 s when it has Unity compile a change first; 0.3 s when nothing changed since the last run); the guard from 7.4 s to 1.9 s; the fields check from 2 s to 1.1 s; `lint` from 2.6 s to 0.4 s; `AGENTS.md` from 8.4 KB to 3.8 KB.
+Measured on the test project (37 scenes, 113 scripts, the Editor open in the background): `verify` went from 54 s to 4.6 s (7 s when it has Unity compile a change first; 0.3 s when nothing changed since the last run); the guard from 7.4 s to 1.9 s; the fields check from 2 s to 1.1 s; `lint` from 2.6 s to 0.4 s; `AGENTS.md` from 8.4 KB to 3.8 KB.

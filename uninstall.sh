@@ -8,6 +8,8 @@ set -uo pipefail
 DEST="${1:-}"; ALL="${2:-}"
 [ -n "$DEST" ] && [ -d "$DEST" ] || { echo "usage: $0 /path/to/UnityProject [--all]"; exit 1; }
 DEST="$(cd "$DEST" && pwd)"
+JSONPY="$(cd "$(dirname "$0")" && pwd)/kit/.ai/bin/ai-json.py"
+PY=""; for c in python3 python; do command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info[0] < 3)' 2>/dev/null && { PY="$c"; break; }; done
 echo "Removing the Agentic Documentation kit from $DEST"
 
 for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-scene.py ai-merge-changelog.py ai-docs.version; do   # current location
@@ -25,20 +27,17 @@ rmdir "$DEST/.claude/hooks" 2>/dev/null
 unhook_json() {  # $1 = file: remove our hook entries (those mentioning ai-log.sh); delete the file if nothing is left
   local S="$1" rel="${1#"$DEST"/}"
   [ -f "$S" ] && grep -q "ai-log.sh" "$S" || return 0
-  command -v jq >/dev/null || { echo "  !! jq not installed: remove the ai-log.sh entries from $rel by hand"; return 0; }
-  jq '(.hooks // {}) |= (with_entries(.value |= map(select(((.hooks // [.]) | map(.command // "") | join(" ")) | contains("ai-log.sh") | not)))
-                       | with_entries(select(.value | length > 0)))
-      | if .hooks == {} then del(.hooks) else . end
-      | if (keys == ["version"]) then {} else . end' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
-  if [ "$(jq -c . "$S")" = "{}" ]; then rm "$S"; echo "  removed  $rel (nothing else in it)"
+  [ -n "$PY" ] || { echo "  !! Python 3 not found: remove the ai-log.sh entries from $rel by hand"; return 0; }
+  local out; out="$("$PY" "$JSONPY" unhook "$S")" || { echo "  !! $rel isn't valid JSON: remove the ai-log.sh entries by hand"; return 0; }
+  if [ "$out" = empty ]; then rm "$S"; echo "  removed  $rel (nothing else in it)"
   else echo "  removed  our hooks from $rel"; fi
 }
 unhook_json "$DEST/.cursor/hooks.json"
 unhook_json "$DEST/.gemini/settings.json"
 AH="$DEST/.agents/hooks.json"   # Antigravity: our hook definition is the "ai-docs" key
-if [ -f "$AH" ] && command -v jq >/dev/null && jq -e 'has("ai-docs")' "$AH" >/dev/null 2>&1; then
-  jq 'del(.["ai-docs"])' "$AH" > "$AH.tmp" && mv "$AH.tmp" "$AH"
-  if [ "$(jq -c . "$AH")" = "{}" ]; then rm "$AH"; echo "  removed  .agents/hooks.json (nothing else in it)"
+if [ -f "$AH" ] && [ -n "$PY" ] && grep -q '"ai-docs"' "$AH"; then
+  out="$("$PY" "$JSONPY" del-key "$AH" ai-docs)"
+  if [ "$out" = empty ]; then rm "$AH"; echo "  removed  .agents/hooks.json (nothing else in it)"
   else echo "  removed  our hooks from .agents/hooks.json"; fi
 fi
 for c in map-project docs-check; do
@@ -81,13 +80,7 @@ fi
 
 S="$DEST/.claude/settings.json"
 if [ -f "$S" ] && grep -q "ai-log.sh" "$S"; then
-  if command -v jq >/dev/null; then
-    jq '(.hooks // {}) |= (with_entries(.value |= map(select(all((.hooks // [])[]; (.command // "") | contains("ai-log.sh") | not))))
-                         | with_entries(select(.value | length > 0)))
-        | if .hooks == {} then del(.hooks) else . end' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
-    if [ "$(jq -c . "$S")" = "{}" ]; then rm "$S"; echo "  removed  .claude/settings.json (nothing else in it)"
-    else echo "  removed  our hooks from .claude/settings.json"; fi
-  else echo "  !! jq not installed: remove the ai-log.sh entries from .claude/settings.json by hand"; fi
+  unhook_json "$S"
 fi
 rmdir "$DEST/.claude" 2>/dev/null
 
@@ -105,7 +98,7 @@ if [ -f "$A" ] && grep -q "ai-docs:start" "$A"; then
 fi
 
 if git -C "$DEST" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  for hk in pre-commit commit-msg; do
+  for hk in pre-commit commit-msg post-merge post-rewrite; do
     H="$(git -C "$DEST" rev-parse --git-path hooks)/$hk"; case "$H" in /*) ;; *) H="$DEST/$H" ;; esac
     if [ -f "$H" ] && grep -q "# ai-docs" "$H"; then
       grep -v "# ai-docs" "$H" > "$H.tmp"; mv "$H.tmp" "$H"; chmod +x "$H"
@@ -117,12 +110,14 @@ fi
 
 GA="$DEST/.gitattributes"
 if [ -f "$GA" ] && grep -q "merge=ai-changelog" "$GA"; then
-  grep -v -e '^# Agentic Documentation: merge changelog entries from both branches$' -e 'merge=ai-changelog$' "$GA" > "$GA.tmp"; mv "$GA.tmp" "$GA"
+  grep -v -e '^# Agentic Documentation: merge changelog entries from both branches$' -e 'merge=ai-changelog$' \
+       -e '^# Agentic Documentation: generated facts are regenerated after a merge instead of conflicting$' -e 'merge=ai-facts$' "$GA" > "$GA.tmp"; mv "$GA.tmp" "$GA"
   [ -s "$GA" ] || rm -f "$GA"
   echo "  removed  changelog merge lines from .gitattributes"
 fi
 if git -C "$DEST" config --get merge.ai-changelog.driver >/dev/null 2>&1; then
   git -C "$DEST" config --remove-section merge.ai-changelog 2>/dev/null && echo "  removed  git changelog merge driver"
+  git -C "$DEST" config --remove-section merge.ai-facts 2>/dev/null && echo "  removed  git facts merge driver"
 fi
 
 GI="$DEST/.gitignore"

@@ -46,6 +46,14 @@ namespace AiDocs.Bridge
                 try
                 {
                     m = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
+                    var why = Bridge.WrongRepoState(m);
+                    if (why != null)
+                    {
+                        if (warned.Add(file))
+                            Debug.LogWarning("[AI Docs] Not applying " + Str(m, "summary") + " yet: " + why + ". It stays queued and is applied after you switch back; delete " +
+                                             Path.GetFileName(file) + " in .ai/.state/migrations/ to drop it.");
+                        continue;
+                    }
                     List<string> changed, notes;
                     string wait;
                     bool calls = Str(m, "kind") == "calls";

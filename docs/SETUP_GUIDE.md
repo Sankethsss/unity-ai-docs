@@ -27,11 +27,10 @@ In a benchmark on a real project, agents with the docs used 56% fewer tokens (ab
 |---|---|---|
 | `bash` | everything (macOS and Linux have it; on Windows use **Git Bash**) | `bash --version` |
 | `git` | change tracking, staleness warnings, the git checks (strongly recommended) | `git --version` |
-| `jq` | the installer (to merge hook settings) | `jq --version` |
-| `python3` | the generated Unity facts and the serialized-field check (everything else works without it) | `python3 --version` |
+| Python 3 (`python3`, or `python` on Windows) | the installer (it edits the tools' JSON settings), the generated Unity facts and the Unity checks | `python3 --version` |
 | Unity 2019.4 or later | the Unity Editor bridge (optional) | Unity Hub |
 
-On macOS, install anything missing with Homebrew, e.g. `brew install jq`.
+On macOS, install anything missing with Homebrew (`brew install python`); on Windows, Git for Windows and Python from python.org (tick "Add python.exe to PATH"). No `jq` needed.
 
 Supported project layouts: a Unity project at the root of its git repository, or in a subfolder of a bigger repository (`repo/Game/Assets/...`, install into `repo/Game`), opened directly or through a symlink. Projects without git work too, with fewer checks.
 
@@ -57,7 +56,7 @@ Agentic Documentation Tool/
 │   ├── unity/            the Unity Editor bridge package (copied to Packages/com.ai-docs.bridge)
 │   └── commands/         source text of the /map-project and /docs-check commands
 ├── extras/               optional CI workflow (GitHub Actions)
-├── bench/                benchmark runner and the mlp-movie benchmark tasks
+├── bench/                benchmark runner and an example benchmark task
 └── tests/run.sh          automated tests for the kit itself
 ```
 
@@ -252,7 +251,9 @@ bash .ai/bin/ai-log.sh fields apply
 
 It finds the values saved for the old name and moves them to the new one. Text scenes and prefabs are rewritten right away. Binary ones are queued, and the Unity Editor applies them as soon as the new code compiles (open Unity if it's closed; commits are blocked until then), then logs it in the changelog. Values equal to the old default are left out, so they take the new default; customized values keep theirs. A removed field that is set somewhere has to be confirmed: `fields drop Class.field` (the values can go) or `fields rename Class.old new` (it was a rename). A removed field that is saved nowhere, or only with its default value, just goes.
 
-**With Unity open**, the bridge refreshes the project when scripts change on disk, so it compiles an agent's changes even while you're in another window, and writes the result to `.ai/generated/unity-console.md`. Turn the background refresh off in **Tools › AI Docs › Refresh Scripts In Background**.
+**With Unity open**, the bridge refreshes the project when scripts change on disk while an agent is working (its hooks ran in the last 30 minutes), so it compiles an agent's changes even while you're in another window, and writes the result to `.ai/generated/unity-console.md`. Teammates who don't run an agent keep Unity's normal behaviour (refresh when Unity gets focus), so a branch switch doesn't trigger a background reload. Turn it off entirely in **Tools › AI Docs › Refresh Scripts In Background**.
+
+Jobs queued for the bridge (`edit`, and `calls apply` / `fields apply` for binary files) carry the branch and commit they were made on. If you switch branches before Unity applies them, they wait (a warning in the Console, and a line in the session summary) and are applied when you switch back; delete the file in `.ai/.state/edits/` or `.ai/.state/migrations/` to drop one.
 
 ### Agents without hooks (Codex, Copilot, Windsurf, Aider, others)
 
@@ -447,7 +448,7 @@ Run the installer and commands from Git Bash. Path handling for Windows is built
 ## 11. For kit maintainers
 
 ```bash
-bash tests/run.sh          # 203 automated checks, about 30 seconds (needs git, jq, python3)
+bash tests/run.sh          # all automated checks, a few minutes (needs git, python3; the tests also use jq)
 ```
 ```bash
 bash tests/run.sh agents   # only sections whose name contains "agents"

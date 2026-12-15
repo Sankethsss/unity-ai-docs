@@ -4,10 +4,10 @@ Measures whether the agent docs make Claude Code cheaper, faster and more accura
 tasks run in real `claude -p` sessions, once with the docs (`.ai/`, `AGENTS.md`, hooks) and once without.
 
 ```bash
-python3 bench/bench.py run    --project /path/to/UnityProject --tasks bench/tasks-mlp-movie --out ~/bench-out --runs 3
+python3 bench/bench.py run    --project /path/to/UnityProject --tasks bench/tasks-example --out ~/bench-out --runs 3
 ```
 ```bash
-python3 bench/bench.py grade  --tasks bench/tasks-mlp-movie --out ~/bench-out
+python3 bench/bench.py grade  --tasks bench/tasks-example --out ~/bench-out
 ```
 ```bash
 python3 bench/bench.py report --out ~/bench-out
@@ -22,7 +22,8 @@ python3 bench/bench.py report --out ~/bench-out
 - Needs the `claude` CLI logged in (`CLAUDE_BIN` picks a specific binary), git, rsync and python3.
 
 ## Writing tasks
-One folder per task in `bench/tasks-<project>/`: `prompt.md` is the developer's request, worded as they would
+`bench/tasks-example/` shows the format. Keep a real project's tasks in `bench/private/` (git-ignored), so its
+names and code details aren't published. One folder per task in `bench/private/tasks-<project>/`: `prompt.md` is the developer's request, worded as they would
 ask it; `rubric.md` is numbered, checkable criteria (1 point each). Put facts the grader needs to judge
 correctness in `facts.md` next to the task folders. Mix sizes: large tasks show the savings, small ones show the
 overhead.

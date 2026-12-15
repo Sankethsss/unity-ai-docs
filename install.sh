@@ -40,16 +40,11 @@ put_block() {  # $1 = file (relative to DEST), $2 = header for a new file. Adds 
 merge_hooks_json() {  # $1 = file (relative to DEST), $2 = our JSON. Swaps our old entries (mentioning ai-log.sh) for ours.
   local f="$DEST/$1"
   mkdir -p "$(dirname "$f")"
-  if [ ! -e "$f" ]; then printf '%s\n' "$2" | jq . > "$f"; echo "  added    $1"; return 0; fi
-  if ! printf '%s' "$2" | jq -s '.[0] as $a | .[1] as $b
-      | ($a.hooks // {})
-      | with_entries(.value |= map(select(((.hooks // [.]) | map(.command // "") | join(" ")) | contains("ai-log.sh") | not)))
-      | with_entries(select(.value | length > 0))
-      | reduce ($b.hooks | keys[]) as $k (.; .[$k] = ((.[$k] // []) + $b.hooks[$k]))
-      | ($a * ($b | del(.hooks))) + {hooks: .}' "$f" - > "$f.tmp"; then
-    rm -f "$f.tmp"; echo "  !! $1 isn't valid JSON, so the hooks couldn't be added. Fix it and re-run."; exit 1
+  local new=""; [ -e "$f" ] || new=1
+  if ! "$PY" "$JSONPY" merge-hooks "$f" "$2"; then
+    echo "  !! $1 isn't valid JSON, so the hooks couldn't be added. Fix it and re-run."; exit 1
   fi
-  mv "$f.tmp" "$f"; echo "  merged hooks into $1"
+  if [ -n "$new" ]; then echo "  added    $1"; else echo "  merged hooks into $1"; fi
 }
 
 add_config_default() {  # $1 = key: copy its comment block and default from the kit's config if the project lacks it
@@ -85,7 +80,13 @@ set_config() {  # $1 = key, $2 = value, in DEST/.ai/config
   else printf '%s=%s\n' "$1" "$2" >> "$c"; fi
 }
 
-command -v jq >/dev/null || { echo "install.sh needs jq (to merge hook settings). Install it and re-run."; exit 1; }
+# Python 3 runs the kit's Unity scripts and edits the tools' JSON settings (no jq needed)
+PY=""
+for c in python3 python; do
+  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info[0] < 3)' 2>/dev/null; then PY="$c"; break; fi
+done
+[ -n "$PY" ] || { echo "install.sh needs Python 3 (as python3 or python). Install it and re-run."; exit 1; }
+JSONPY="$KIT/.ai/bin/ai-json.py"
 
 NEW="$(cat "$KIT/../VERSION")"
 OLD=""   # installed version: .ai/bin/ since 0.7.0, .claude/hooks/ before that
@@ -128,7 +129,7 @@ add_config_default COMMIT_CHECK_BUDGET
 set_config AGENTS "$AGENTS"
 # Before 0.16.0, guard accept / fields rename / fields drop were kept per machine: move them into .ai/checks.json (committed)
 if [ -f "$DEST/.ai/.state/guard.json" ] || [ -f "$DEST/.ai/.state/fields.json" ]; then
-  if python3 - "$DEST" "$KIT/.ai/bin" <<'PY' 2>/dev/null; then echo "  moved    guard and fields decisions into .ai/checks.json (commit it)"; fi
+  if "$PY" - "$DEST" "$KIT/.ai/bin" <<'PY' 2>/dev/null; then echo "  moved    guard and fields decisions into .ai/checks.json (commit it)"; fi
 import os, sys
 root, kit = sys.argv[1], sys.argv[2]
 sys.path.insert(0, kit)
@@ -190,10 +191,8 @@ description: Agentic Documentation rules (project map and AI changelog in .ai/)
 alwaysApply: true
 ---"
   ccmd() { printf '%s' "sh -c 'r=\"\$(pwd)\"; case \"\$r\" in */.cursor) r=\"\${r%/.cursor}\";; esac; bash \"\$r/.ai/bin/ai-log.sh\" $1' || true"; }
-  merge_hooks_json .cursor/hooks.json "$(jq -n --arg p "$(ccmd cursor-prompt)" --arg e "$(ccmd cursor-edit)" \
-      --arg x "$(ccmd cursor-shell)" --arg s "$(ccmd cursor-stop)" \
-      '{version: 1, hooks: {beforeSubmitPrompt: [{command: $p}], afterFileEdit: [{command: $e}],
-                             afterShellExecution: [{command: $x}], stop: [{command: $s}]}}')"
+  merge_hooks_json .cursor/hooks.json "$("$PY" "$JSONPY" hooks cursor "$(ccmd cursor-prompt)" "$(ccmd cursor-edit)" \
+      "$(ccmd cursor-shell)" "$(ccmd cursor-stop)")"
   put_commands md-nofront .cursor/commands .md
 fi
 
@@ -207,12 +206,8 @@ if has_agent gemini; then
   elif grep -q "^@AGENTS.md" "$G"; then echo "  kept     GEMINI.md (already imports AGENTS.md)"
   else printf '\n@AGENTS.md\n' >> "$G"; echo "  appended @AGENTS.md to GEMINI.md"; fi
   gcmd() { printf '%s' "bash \"\$GEMINI_PROJECT_DIR/.ai/bin/ai-log.sh\" $1 || true"; }
-  merge_hooks_json .gemini/settings.json "$(jq -n --arg a "$(gcmd gemini-session)" --arg b "$(gcmd gemini-start)" \
-      --arg c "$(gcmd gemini-tool)" --arg d "$(gcmd gemini-stop)" '{hooks: {
-        SessionStart: [{matcher: "*", hooks: [{name: "ai-docs-session", type: "command", command: $a, timeout: 60000}]}],
-        BeforeAgent:  [{matcher: "*", hooks: [{name: "ai-docs-start",   type: "command", command: $b, timeout: 20000}]}],
-        AfterTool:    [{matcher: "write_file|replace|run_shell_command", hooks: [{name: "ai-docs-track", type: "command", command: $c, timeout: 10000}]}],
-        AfterAgent:   [{matcher: "*", hooks: [{name: "ai-docs-check",   type: "command", command: $d, timeout: 120000}]}]}}')"
+  merge_hooks_json .gemini/settings.json "$("$PY" "$JSONPY" hooks gemini "$(gcmd gemini-session)" "$(gcmd gemini-start)" \
+      "$(gcmd gemini-tool)" "$(gcmd gemini-stop)")"
   put_commands toml .gemini/commands .toml
 fi
 
@@ -222,15 +217,10 @@ if has_agent antigravity; then
   H="$DEST/.agents/hooks.json"; mkdir -p "$DEST/.agents"
   # The hook process may not start in the project folder: fall back to the git top level; print {} if the kit is gone
   acmd() { printf '%s' "sh -c 'f=.ai/bin/ai-log.sh; [ -f \"\$f\" ] || f=\"\$(git rev-parse --show-toplevel 2>/dev/null)/.ai/bin/ai-log.sh\"; if [ -f \"\$f\" ]; then bash \"\$f\" $1; else echo {}; fi' || echo {}"; }
-  ours="$(jq -n --arg a "$(acmd antigravity-session)" --arg b "$(acmd antigravity-start)" --arg c "$(acmd antigravity-tool)" \
-      --arg d "$(acmd antigravity-stop)" '{
-        SessionStart:  [{type: "command", command: $a, timeout: 60}],
-        PreInvocation: [{type: "command", command: $b, timeout: 20}],
-        PostToolUse:   [{matcher: "write_file|edit_file|replace|create_file|run_command", hooks: [{type: "command", command: $c, timeout: 10}]}],
-        Stop:          [{type: "command", command: $d, timeout: 120}]}')"
-  if [ ! -e "$H" ]; then printf '{}' > "$H"; fi
-  if jq --argjson o "$ours" '. + {"ai-docs": $o}' "$H" > "$H.tmp" 2>/dev/null; then mv "$H.tmp" "$H"; echo "  merged hooks into .agents/hooks.json"
-  else rm -f "$H.tmp"; echo "  !! .agents/hooks.json isn't valid JSON, so the hooks couldn't be added. Fix it and re-run."; exit 1; fi
+  ours="$("$PY" "$JSONPY" hooks antigravity "$(acmd antigravity-session)" "$(acmd antigravity-start)" \
+      "$(acmd antigravity-tool)" "$(acmd antigravity-stop)")"
+  if "$PY" "$JSONPY" set-key "$H" ai-docs "$ours"; then echo "  merged hooks into .agents/hooks.json"
+  else echo "  !! .agents/hooks.json isn't valid JSON, so the hooks couldn't be added. Fix it and re-run."; exit 1; fi
   for c in map-project docs-check; do put_command "$c" skill ".agents/skills/$c/SKILL.md"; done
   echo "  updated  .agents/skills/ (map-project, docs-check)"
 fi
@@ -263,6 +253,13 @@ if ! grep -qs "merge=ai-changelog" "$GA"; then
 ' >> "$GA"
   echo "  updated  .gitattributes (changelog merge driver)"
 fi
+if ! grep -qs "merge=ai-facts" "$GA"; then
+  [ -s "$GA" ] && [ -n "$(tail -c1 "$GA")" ] && echo >> "$GA"
+  printf '# Agentic Documentation: generated facts are regenerated after a merge instead of conflicting
+.ai/generated/unity-facts.md merge=ai-facts
+' >> "$GA"
+  echo "  updated  .gitattributes (generated facts merge driver)"
+fi
 
 # Unity Editor bridge: an embedded, Editor-only package (compile errors for agents, background refresh, field migrations)
 [ -n "$NO_BRIDGE" ] && set_config UNITY_BRIDGE no
@@ -278,10 +275,10 @@ fi
 CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" git-hooks | sed 's/^/  /' || echo "  !! git hooks not installed"
 
 # Generate the Unity facts once now (refreshed at session start, or by "brief", when assets change)
-if command -v python3 >/dev/null 2>&1; then
+if [ -n "$PY" ]; then
   printf '  '; CLAUDE_PROJECT_DIR="$DEST" bash "$DEST/.ai/bin/ai-log.sh" unity-facts || echo "  !! Unity facts not generated (see the error above); the rest is installed"
   # build the check caches in the background, so the first commit and Stop check are fast
-  [ -n "${AI_DOCS_NO_WARM:-}" ] || ( cd "$DEST" && nohup python3 "$DEST/.ai/bin/ai-scene.py" "$DEST" warm >/dev/null 2>&1 & ) 2>/dev/null || true
+  [ -n "${AI_DOCS_NO_WARM:-}" ] || ( cd "$DEST" && nohup "$PY" "$DEST/.ai/bin/ai-scene.py" "$DEST" warm >/dev/null 2>&1 & ) 2>/dev/null || true
 else echo "  !! python3 not found: .ai/generated/unity-facts.md will be skipped until it is installed."; fi
 
 # Stamp the version only now that every required step succeeded

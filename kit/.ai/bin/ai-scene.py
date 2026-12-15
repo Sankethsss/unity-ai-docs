@@ -14,7 +14,7 @@ import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
-                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks)
+                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades)
 
 
 def _one_line_errors(kind, err, tb):   # never dump a traceback into an agent's context
@@ -1291,13 +1291,17 @@ def calls(args):
         if bin_files:
             d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
             m = {"version": 1, "kind": "calls", "created": time.strftime("%Y-%m-%d %H:%M"), "summary": f"{cls}.{old} → {new}",
-                 "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files}
+                 "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files,
+                 **repo_stamp(ROOT)}
             json.dump(m, open(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), "w"), indent=1)
             queued += bin_files
         st.get("renames", {}).pop(f"{cls}.{old}", None)
     save_guard_state(st)
     if changed: print("Updated the saved calls in: " + ", ".join(f"`{f}`" for f in changed))
     if queued: print("Queued for the Unity Editor (binary files; applied once the new code compiles): " + ", ".join(f"`{f}`" for f in queued))
+    old = upgrade_warning(queued)
+    if old: print("Note: Unity re-saves these in its current version, so their diff is large (old scenes also gain a "
+                  "`<Scene>Settings.lighting` asset); say so in your changelog entry: " + ", ".join(old))
     print("Name these files in your changelog entry.")
     return 0
 
@@ -1478,8 +1482,20 @@ EDIT_OPS = {"set": 3, "wire": 4, "unwire": 3, "add-component": 2, "remove-compon
 def edits_dir(): return os.path.join(ROOT, ".ai", ".state", "edits")
 
 
+def upgrade_warning(files):
+    """Files Unity will re-save in a newer version (a big diff; old scenes also gain <Scene>Settings.lighting)."""
+    old = []
+    for f in files:
+        try: v = upgrades(ROOT, open(os.path.join(ROOT, f), "rb").read(4096))
+        except OSError: v = None
+        if v: old.append(f"`{f}` (saved with Unity {v})")
+    return old
+
+
 def edit(args):
     if args[:1] == ["status"]: return edit_status()
+    allow_upgrade = "--allow-upgrade" in args
+    args = [a for a in args if a != "--allow-upgrade"]
     if len(args) < 3 or args[1] not in EDIT_OPS:
         print(EDIT_USAGE); return 2
     target, op, rest = args[0], args[1], args[2:]
@@ -1490,6 +1506,11 @@ def edit(args):
     if len(files) != 1:
         print(f"No scene or prefab named `{target}`." if not files else f"`{target}` matches several files: " + ", ".join(f"`{f}`" for f in files)); return 1
     f = files[0]
+    old = upgrade_warning([f])
+    if old and not allow_upgrade:
+        print(f"Not queued: {old[0]} would be re-saved by this project's Unity version, which rewrites the whole file (a large "
+              "diff, and an old scene gains a `<Scene>Settings.lighting` asset). If that's fine, run the same command with "
+              "--allow-upgrade, and name the upgrade in your changelog entry."); return 1
     # check the paths against the file now (objects created by queued edits count too)
     doc = Doc.load(f)
     paths = set()
@@ -1515,7 +1536,7 @@ def edit(args):
     os.makedirs(edits_dir(), exist_ok=True)
     eid = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-{os.getpid() % 1000:03d}"
     q = {"version": 1, "id": eid, "file": f, "op": op, "path": rest[0].strip("/"), "args": rest[1:],
-         "created": time.strftime("%Y-%m-%d %H:%M")}
+         "created": time.strftime("%Y-%m-%d %H:%M"), **repo_stamp(ROOT)}
     json.dump(q, open(os.path.join(edits_dir(), eid + ".json"), "w"), indent=1)
     desc = f"{op} {' '.join(json.dumps(a) if ' ' in a else a for a in rest)} in `{f}`"
     if not bridge_live():

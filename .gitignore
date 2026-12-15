@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 # test runs write here
 /tests/.tmp/
+# client benchmark tasks and results: kept local, never committed
+/bench/private/

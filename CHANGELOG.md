@@ -6,12 +6,39 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.17.0 (2026-12-15)
+
+Rough edges found in two reviews of the kit.
+
+### Changed
+- **No client project names in the published docs.** The README, features guide, setup guide and changelog used names from the test project (scenes, classes, prefabs) as examples; they now use generic ones (`Level1`, `MainMenu`, `PageController`, "the test project"). The benchmark's tasks and its detailed findings stay local in `bench/private/` (git-ignored); `BENCHMARK.md` keeps the numbers without project details, and `bench/tasks-example/` shows the task format.
+- **No `jq` needed.** `install.sh` and `uninstall.sh` edit the tools' JSON settings with a small Python helper (`kit/.ai/bin/ai-json.py`); Python 3 is already needed for the Unity scripts, and `python` works where `python3` doesn't exist (Windows).
+- **Features guide grouped:** the "At a glance" table is split into Shared memory, Reading Unity projects, Safe changes and refactoring, and Enforcement and operations, with a line on what is core, what needs the Unity Editor, and what is optional.
+
+### Added
+- **No merge conflicts on `.ai/generated/unity-facts.md`.** Two branches that both regenerated it always conflicted (the date line and the contents list differ even when they touched different scenes). A merge driver (`merge=ai-facts` in `.gitattributes`) keeps one side, and new post-merge and post-rewrite git hooks regenerate the file from the merged scenes after a merge or rebase.
+
+- **Queued jobs follow their branch.** Jobs for the Unity bridge (`edit`, and `calls apply` / `fields apply` for binary files) carry the branch and commit they were queued on. After a branch switch, or a reset that dropped that commit, the bridge leaves them queued with a Console warning instead of changing the other branch's files, and applies them when you switch back; the session summary lists them. Tested in a Unity batch run: the job for the other branch waited, the one for the current branch was applied.
+- **No background refresh for teammates without an agent.** The bridge refreshed on every script change on disk, so anyone who had the package (artists and designers too) could get a domain reload while switching branches with Unity in the background. It now does so only while an agent is working (its hooks ran in the last 30 minutes) or when a hook asks for a compile.
+- **Scene upgrades are no surprise.** A binary scene or prefab saved by an older Unity is rewritten entirely when the bridge saves it (on the test project, two scenes are Unity 5.6 files). `edit` refuses such a file unless you add `--allow-upgrade`; `calls apply` and `fields apply`, which must update it, name the files that will be upgraded.
+- **Two agent sessions at once:** each session already kept its own turn state, but a session that ran shell commands counted every changed file, including the other session's edits. Files another session (active in the last 4 hours) edited are left out.
+
+### Fixed
+- **Serialized fields in `partial` classes:** the fields check read only the first part of a partial class, so a field moved to another part (another file) looked removed and blocked. All parts are read now.
+- **Fields inside `#if` blocks:** a field moved inside `#if UNITY_ANDROID` (or any directive) looked removed. Fields are read in every branch now, and a field that moved inside an `#if` gets a note: on build targets without that symbol Unity drops its saved values when it saves a scene.
+- **Changelog commit lookup at session start:** each recent entry ran `git log -S` over the changelog's whole history. Found commits are cached (`.ai/.state/entry-commits.tsv`), and entries that aren't in the last commit yet aren't looked up. Compile errors in the summary are de-duplicated and cut to 200 characters per line.
+
+### Upgrade note
+- Re-run `install.sh`; it adds the `.gitattributes` line, and `git-hooks` (run by the installer) sets up the driver and the two new hooks in this clone. Teammates run `bash .ai/bin/ai-log.sh git-hooks` once. Unity picks up the updated bridge on its next refresh.
+
+---
+
 ## 0.16.0 (2026-12-15)
 
 Hook fatigue: if commit checks are slow or nag, people commit with `--no-verify` and the docs go stale without anyone noticing. This version keeps the checks fast, records every skip, and catches skipped work in CI.
 
 ### Added
-- **Time budget for the commit check** (`COMMIT_CHECK_BUDGET`, 3 s). The reference and field checks run in one process; a slower run is stopped instead of holding the commit. The commit goes through with an `AI-Docs-Skipped: checks timed out` trailer, and the caches are built in the background. Tested on mlp-movie: a method rename in a fresh clone took 3.7 s and was marked; the next commit took 0.8 s and blocked the rename correctly.
+- **Time budget for the commit check** (`COMMIT_CHECK_BUDGET`, 3 s). The reference and field checks run in one process; a slower run is stopped instead of holding the commit. The commit goes through with an `AI-Docs-Skipped: checks timed out` trailer, and the caches are built in the background. Tested on the test project: a method rename in a fresh clone took 3.7 s and was marked; the next commit took 0.8 s and blocked the rename correctly.
 - **Caches are built early:** in the background after `install.sh`, at the first session in a new clone, and after a slow check (`ai-log.sh warm` does it by hand).
 - **Skips are recorded:** `AI_DOCS_SKIP=1` adds `AI-Docs-Skipped: yes` to the commit. The session summary lists recent commits that skipped the checks, and AI commits without a changelog entry (made with `--no-verify`).
 - **`ai-log.sh ci [<base>]`:** the pull-request check, for the whole branch: AI commits without a changelog entry (an entry later in the branch counts), files the map lists that were deleted or moved, broken references and saved values of renamed fields (`guard` and `fields check` gained `--base <rev>`). GitHub annotations in Actions. `extras/github-ai-docs.yml` runs it.
@@ -28,7 +55,7 @@ Hook fatigue: if commit checks are slow or nag, people commit with `--no-verify`
 
 ## 0.15.0 (2026-12-15)
 
-Speed and token use. Measured on mlp-movie (37 scenes, 113 scripts, the Unity Editor open in the background), with identical results before and after.
+Speed and token use. Measured on the test project (37 scenes, 113 scripts, the Unity Editor open in the background), with identical results before and after.
 
 ### Faster
 - **Unity compile wait: 40 s → about 3 s.** `verify` took 54 s, of which 40 s were spent waiting for a compile that never came: Unity hadn't noticed Antigravity's script edits, so every Stop waited the full `UNITY_COMPILE_WAIT`. Now the hook writes `.ai/.state/refresh-request`, and the bridge refreshes and compiles at once (also when a refresh finds nothing new to compile). Tested in the live Editor: picked up and compiled in 2 s. If Unity doesn't start compiling within `UNITY_START_WAIT` (new setting, 12 s), the hook stops waiting, says so, and doesn't wait again for the same scripts.
@@ -44,10 +71,10 @@ Speed and token use. Measured on mlp-movie (37 scenes, 113 scripts, the Unity Ed
 - **`AGENTS.md` rules block: 8.4 KB → 3.8 KB** (loaded in every session, and copied to the Cursor, Copilot and Windsurf rules). The details (every option, the full list of what the Stop hook and git checks block) moved to `.ai/AGENT_REFERENCE.md`, which agents open when they need it.
 - **`unity-facts.md` starts with a contents list** giving each section's line range, so an agent can read just the section it needs.
 
-### Fixed (from testing 0.15.0 in mlp-movie)
+### Fixed (from testing 0.15.0 in the test project)
 Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI and Antigravity, a live method rename and scene edit through the open Unity Editor, and commit checks in a separate worktree.
-- **`log` cut paths that contain " - "**, which Unity names often do (`Nav UI - Canvas.prefab` was logged as `Nav UI`). It now uses the split whose path exists (or existed in the last commit), else the one whose name has an extension.
-- **Files Unity creates after the bridge closes a scene weren't reported.** When the bridge opens a scene next to the open one (renaming calls, moving field values, `edit`), Unity can regenerate the open scene's lighting a few seconds later (`Assets/Scenes/Title/LightingData.asset`, `ReflectionProbe-0.exr`). The bridge now looks again 10 s later and logs such files in a changelog entry of their own.
+- **`log` cut paths that contain " - "**, which Unity names often do (`HUD - Canvas.prefab` was logged as `HUD`). It now uses the split whose path exists (or existed in the last commit), else the one whose name has an extension.
+- **Files Unity creates after the bridge closes a scene weren't reported.** When the bridge opens a scene next to the open one (renaming calls, moving field values, `edit`), Unity can regenerate the open scene's lighting a few seconds later (`Assets/Scenes/MainMenu/LightingData.asset`, `ReflectionProbe-0.exr`). The bridge now looks again 10 s later and logs such files in a changelog entry of their own.
 - **The result cache missed the second Stop** when the first one had Unity compile: the answer is now saved under the state after the checks (Unity's compile time and console).
 - **`refs Class.Method` counted a word inside a string as a code use** (e.g. `"Close"` in a dialog in a plugin). Such lines are now under "Code (by name in a string)" only.
 - **Instances of a deleted prefab were called "prefab instance"** in the guard's report; they now carry the prefab's name.
@@ -68,8 +95,8 @@ Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI an
   - `Stop`: the same checks as the other Stop hooks; it answers `"decision": "continue"` with the reason until the work is logged (twice at most), and never blocks when the user cancelled.
 
   The project is found from `workspacePaths` (Antigravity sets no project variable), and the hook commands fall back to the git top level if they don't start in the project folder. `/map-project` and `/docs-check` are installed as skills in `.agents/skills/`. AI commits with an Antigravity co-author are recognised by the commit check.
-- Found by reviewing a change Antigravity made in mlp-movie: it followed `AGENTS.md` and ran the kit's commands by hand, but nothing checked it before it finished.
-- **Tested in a live Antigravity session** (Gemini, "refactor the ads script" in mlp-movie): the request was snapshotted once although `PreInvocation` ran before each of its 7 steps; the three edited scripts were tracked (`edit_file`, including multi-edits); the first Stop came before any log entry, the hook made it continue, and the agent logged the change and finished with `verify` passing. Antigravity's file tools are `edit_file` and `write_file`, its shell tool `run_command`.
+- Found by reviewing a change Antigravity made in the test project: it followed `AGENTS.md` and ran the kit's commands by hand, but nothing checked it before it finished.
+- **Tested in a live Antigravity session** (Gemini, "refactor the ads script" in the test project): the request was snapshotted once although `PreInvocation` ran before each of its 7 steps; the three edited scripts were tracked (`edit_file`, including multi-edits); the first Stop came before any log entry, the hook made it continue, and the agent logged the change and finished with `verify` passing. Antigravity's file tools are `edit_file` and `write_file`, its shell tool `run_command`.
 - **Hook log for debugging:** `touch .ai/.state/hook-log` and each hook call is appended to it (the tool's input, and what the Stop hook answered); newest 400 lines.
 
 ### Fixed (from the live test)
@@ -86,17 +113,17 @@ Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI an
 - **Guard: references a change breaks** (`ai-log.sh guard`; the Stop hook, `verify` and pre-commit run it). Compared with the last commit or what is staged:
   - `.meta` files: deleted while the asset stays, guid changed, asset moved without its `.meta`. At commit time, a new file or folder whose `.meta` exists but isn't staged is blocked; one Unity hasn't made a `.meta` for yet gets a warning.
   - Deleted assets that scenes, prefabs, assets or Build Settings still use, listed with the `refs` search. `guard accept <path>` if they should break.
-  - Renamed or removed methods that buttons (UnityEvents) or animation events still call by name, including calls into a changed class that name a method it no longer has. Calls already broken before the change are notes, not blocks. On mlp-movie it found three Title buttons that call `Settings.Close` and `Settings.MoreApps`, which `Settings` hasn't had since before the last commit.
+  - Renamed or removed methods that buttons (UnityEvents) or animation events still call by name, including calls into a changed class that name a method it no longer has. Calls already broken before the change are notes, not blocks. On the test project it found three menu buttons that call `Settings.Close` and `Settings.OpenStore`, which `Settings` hasn't had since before the last commit.
 - **`calls apply` / `calls rename`**: rename the saved calls of a renamed method. Text scenes, prefabs, animations and model import settings are rewritten at once; binary files are queued for the bridge, which renames them once the new code compiles and logs it.
-- **`fix-guid`**: put an asset's old guid back (or restore the `.meta` of a file moved without it); list missing scripts with the script that declares the fields they saved; repoint missing scripts to a script, in text files and in binary ones (the guid in the reference table is replaced in place). On mlp-movie it lists `AgeGate` on 4 prefabs under an old guid with the command to fix it.
+- **`fix-guid`**: put an asset's old guid back (or restore the `.meta` of a file moved without it); list missing scripts with the script that declares the fields they saved; repoint missing scripts to a script, in text files and in binary ones (the guid in the reference table is replaced in place). On the test project it lists a gate script on 4 prefabs under an old guid with the command to fix it.
 - **`edit`: change scenes and prefabs through the Unity Editor**: `set` a field, `wire` / `unwire` a button or other UnityEvent (with an argument), `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. The bridge applies the edits with Unity's API and saves the file, so binary files work; with Unity open the command waits for the result. Tested on a binary Unity 6 scene and prefab, in batch mode and in a running Editor.
 
 ### Changed
-- **Faster asset lookups:** the guid of every `.meta` file is cached in `.ai/.state/meta-guids.tsv` (re-read only when the file changes), shared by the facts generator, `scene`, `refs` and the guard. On mlp-movie a lookup takes 0.4 s instead of 8 s.
+- **Faster asset lookups:** the guid of every `.meta` file is cached in `.ai/.state/meta-guids.tsv` (re-read only when the file changes), shared by the facts generator, `scene`, `refs` and the guard. On the test project a lookup takes 0.4 s instead of 8 s.
 - The bridge's heartbeat counts pending edits; hooks also check that Unity's process is still running (not on Windows), so a finished batch run isn't taken for an open Editor.
 - `AGENTS.md`: rules for renamed methods (`calls apply`), moving files with their `.meta` (`fix-guid`), and changing scenes with `edit`; the Stop hook and git checks list the guard.
 
-### Fixed (found by redoing mlp-movie's title-button refactor with this version, with the Unity Editor open)
+### Fixed (found by redoing the test project's menu-button refactor with this version, with the Unity Editor open)
 - The bridge now names files Unity creates while it saves a scene. Saving an older scene in Unity 6 moves its lighting settings into a new `<Scene>Settings.lighting` asset; the bridge's changelog entry and the `edit` result list it, so the agent isn't asked about a file it never saw.
 - The guard's notes (calls that were already broken) have their own heading in the Stop hook and `verify`, instead of running on from the "not in the map" list.
 - `refs Class.Method` no longer lists files that only have the class attached ("mentions its guid").
@@ -111,7 +138,7 @@ Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI an
 ## 0.12.0 (2026-12-14)
 
 ### Added
-- **`scene`: look inside a scene or prefab** (`ai-log.sh scene <name>`, `ai-scene.py`). Prints the GameObject tree of a text or binary scene or prefab: components, inactive objects, disabled components, project script field values (references as object or asset paths), other components' asset references and text, **UnityEvent calls saved in the Inspector** (`Button.onClick → StartButton.OnClicked()`), **prefab instances with their overrides** (resolved to the object inside the prefab), and missing scripts. `--find`, `--path`, `--depth`; stops at 300 lines unless `--all`. On mlp-movie's binary `Title` scene it shows the title buttons, their `onClick` sound calls, the `StartButton` / `PlaySingAlong` fields and the five prefab instances.
+- **`scene`: look inside a scene or prefab** (`ai-log.sh scene <name>`, `ai-scene.py`). Prints the GameObject tree of a text or binary scene or prefab: components, inactive objects, disabled components, project script field values (references as object or asset paths), other components' asset references and text, **UnityEvent calls saved in the Inspector** (`Button.onClick → StartButton.OnClicked()`), **prefab instances with their overrides** (resolved to the object inside the prefab), and missing scripts. `--find`, `--path`, `--depth`; stops at 300 lines unless `--all`. On the test project's binary main-menu scene it shows the menu buttons, their `onClick` sound calls, the buttons' fields and the five prefab instances.
 - **`refs`: what uses this** (`ai-log.sh refs <path | name | Class | Class.Member>`). For a script: where it's attached (subclasses included), ScriptableObjects of the class, UnityEvent calls into it, code. For a method: button calls, animation events, code (also by name in strings). For a prefab or asset: instances, fields in scenes, prefabs and assets, Addressables addresses, import settings, `Resources.Load` paths. For a scene: Build Settings, fields and overrides that name it, code. Agents are told to run it before renaming, moving or deleting something.
 - **Changelog merges without conflicts.** A git merge driver (`ai-merge-changelog.py`) for `.ai/AI_CHANGELOG.md` and `.ai/changelog/*.md` keeps the entries both branches added, drops entries either one archived, and sorts them newest first. The installer adds the `.gitattributes` lines; `git-hooks` sets up the driver in each clone; without it git merges as before.
 - **Features guide** (`docs/FEATURES.md`): every feature of the kit, grouped by the problem it solves.
@@ -127,11 +154,11 @@ Tested with every command, simulated turns of Claude Code, Cursor, Gemini CLI an
 
 ## 0.11.2 (2026-12-14)
 
-Found by checking a real change in mlp-movie (a title-button refactor done by an agent).
+Found by checking a real change in the test project (a menu-button refactor done by an agent).
 
 ### Fixed
 - **Fields moved into a base class are no longer reported as removed.** Unity keeps their values (same name, same component), so the field check now looks through the class's base classes in the new code. A field moved up and renamed counts as a rename. Before, an agent that moved shared fields into a new base class was told its values would be lost, and kept the fields on each subclass behind abstract properties instead.
-- **The Unity bridge starts from its first Editor update** instead of `EditorApplication.delayCall`. Another plugin can clear that queue (or throw in it, which skips the callbacks after it), and the bridge then never recorded a compile, wrote no editor facts and didn't watch scripts. In mlp-movie the start was also delayed about two minutes while the iOS resolver's CocoaPods install froze the Editor.
+- **The Unity bridge starts from its first Editor update** instead of `EditorApplication.delayCall`. Another plugin can clear that queue (or throw in it, which skips the callbacks after it), and the bridge then never recorded a compile, wrote no editor facts and didn't watch scripts. In the test project the start was also delayed about two minutes while the iOS resolver's CocoaPods install froze the Editor.
 - **The Stop hook and `verify` catch map names the change made stale.** If the map names a method or class that the changed scripts had and the code no longer has (e.g. a renamed `OnStartClicked` in a flow description), the agent is told which name and which map file. Names that were already stale before the change don't block it; `lint` lists those.
 
 ---
@@ -139,7 +166,7 @@ Found by checking a real change in mlp-movie (a title-button refactor done by an
 ## 0.11.1 (2026-12-14)
 
 ### Fixed
-- Installing or upgrading the Unity bridge no longer asks for a changelog entry naming each of its files: `Packages/com.ai-docs.bridge/` is the kit's own package, so the Stop hooks, `verify` and the commit check skip it like `.ai/`. Found while installing into mlp-movie.
+- Installing or upgrading the Unity bridge no longer asks for a changelog entry naming each of its files: `Packages/com.ai-docs.bridge/` is the kit's own package, so the Stop hooks, `verify` and the commit check skip it like `.ai/`. Found while installing into the test project.
 
 ---
 
@@ -172,7 +199,7 @@ Found by checking a real change in mlp-movie (a title-button refactor done by an
 ## 0.10.0 (2026-12-11)
 
 ### Added
-- **Missing scripts and broken references in the generated facts.** A new section lists, per project scene and prefab, components whose script no longer exists ("Missing (Mono Script)", including empty script slots) and fields that point to a deleted asset, with the object path and field. When a missing script's saved fields match an existing script, it names that script (its `.meta` guid probably changed). Prefab instances whose prefab was deleted, or that override a field with a deleted asset, are listed too. Package assets are recognised from `Library/PackageCache`, with their IDs cached in `.ai/.state/package-guids.txt`. Without that folder only empty script slots are checked, and the section says so. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported. On mlp-movie it finds `AgeGate` on 4 prefabs under an old guid (the script's `.meta` was regenerated), 3 other missing scripts, deleted sprites on the page-1 actors and the prototype levels, a deleted font in the credits and a deleted skybox in Carousel12.
+- **Missing scripts and broken references in the generated facts.** A new section lists, per project scene and prefab, components whose script no longer exists ("Missing (Mono Script)", including empty script slots) and fields that point to a deleted asset, with the object path and field. When a missing script's saved fields match an existing script, it names that script (its `.meta` guid probably changed). Prefab instances whose prefab was deleted, or that override a field with a deleted asset, are listed too. Package assets are recognised from `Library/PackageCache`, with their IDs cached in `.ai/.state/package-guids.txt`. Without that folder only empty script slots are checked, and the section says so. Unity's built-in resources and the old `UnityEngine.UI.dll` IDs, which Unity maps to the UI package, are not reported. On the test project it finds a gate script on 4 prefabs under an old guid (the script's `.meta` was regenerated), 3 other missing scripts, deleted sprites in two scenes, a deleted font and a deleted skybox.
 
 ---
 
@@ -182,7 +209,7 @@ From the second benchmark (Haiku): documentation upkeep made code tasks cost 21�
 
 ### Added
 - **`ai-log.sh log`: write a changelog entry with one command.** `bash .ai/bin/ai-log.sh log "<title>" "<path> - <what changed and why>" ...` adds the entry below the marker with the real time (agents could make up timestamps when editing by hand), keeps the file's line endings, and refuses `<...>` placeholders or changes without a path. With 3+ files or any option it writes the full form (`--why` required; `--by`, `--feature`, `--map`, `--risks`, `--agent` optional) and fills in the agent/model from the hooks and the features whose map files list the paths. It always writes to the project it lives in, so it works from any folder and in worktrees.
-- **Scene field values in the generated facts.** The facts generator now reads scenes and prefabs through their type trees (text files, and binary files saved by Unity 5.x to 6) and lists the values of string fields that hold scene names or are named `*scene*`. A script with `next…`/`prev…` scene fields gets a page-order table (all its simple fields per scene), the chain from the first page, and mismatches (A's next is B but B's prev isn't A, a next that isn't a scene, pages reached but disabled in Build Settings, pages nothing points to). Other scene fields and prefab overrides are summarised. On mlp-movie this shows the real chain `Carousel1 → Prototype → Carousel3 … Carousel30 → MusicPage`, the `CarouselButton` targets in the page menu, and that `StoryTimeController.nextSceneName` is empty on every page.
+- **Scene field values in the generated facts.** The facts generator now reads scenes and prefabs through their type trees (text files, and binary files saved by Unity 5.x to 6) and lists the values of string fields that hold scene names or are named `*scene*`. A script with `next…`/`prev…` scene fields gets a page-order table (all its simple fields per scene), the chain from the first page, and mismatches (A's next is B but B's prev isn't A, a next that isn't a scene, pages reached but disabled in Build Settings, pages nothing points to). Other scene fields and prefab overrides are summarised. On the test project this shows the real chain `Level1 → Level2 → Level3 … Level30 → Ending`, the level-select button targets, and that `PageController.nextSceneName` is empty on every page.
 
 ### Changed
 - **Map edits only when needed.** `AGENTS.md` now says to edit the map only for a new feature; files added, moved, renamed or deleted; a change to how a feature is extended; or a map statement that is now wrong. A fix inside mapped files needs only the changelog entry.
@@ -200,7 +227,7 @@ From the second benchmark (Haiku): documentation upkeep made code tasks cost 21�
 ### Fixed (found in the first live test)
 - **The generated facts file changed in every session.** Whenever scripts changed, `.ai/generated/unity-facts.md` was rewritten with a new "Generated ... on <date>" line even when nothing else in it changed, leaving a one-line change in the working tree. The generator now leaves the file untouched when only the timestamp would differ (it just marks it as checked, so it isn't re-run every session), and the session summary hides the new "Unchanged" message.
 
-### Confirmed live (kit 0.8.1, real Claude Code session on mlp-movie, Sonnet, in a worktree)
+### Confirmed live (kit 0.8.1, real Claude Code session on the test project, Sonnet, in a worktree)
 - Session-start summary, change tracking, Stop hook block with a pre-filled entry, `verify`, `brief`, and the git `commit-msg` check (rejected without the changelog, accepted with it) all work. The agent also corrected an out-of-date map line on its own.
 
 ---
@@ -218,7 +245,7 @@ From the second benchmark (Haiku): documentation upkeep made code tasks cost 21�
 ## 0.8.0 (2026-12-11)
 
 ### Added
-- **Scenes named in code**, in `.ai/generated/unity-facts.md`: scripts that load a scene by name (`SceneManager.LoadScene("Title")`), scripts that name scenes in strings or constants (including a family prefix such as `"Carousel"` → `Carousel*`), and scripts that load a scene from a variable. Commented-out code is ignored.
+- **Scenes named in code**, in `.ai/generated/unity-facts.md`: scripts that load a scene by name (`SceneManager.LoadScene("MainMenu")`), scripts that name scenes in strings or constants (including a family prefix such as `"Level"` → `Level*`), and scripts that load a scene from a variable. Commented-out code is ignored.
 - Scenes named only in code no longer appear under "No other scene, prefab or script names these".
 - This changelog.
 

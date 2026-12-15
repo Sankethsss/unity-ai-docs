@@ -705,3 +705,50 @@ def save_checks(root, section, data):
     tmp = p + f".{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as fh: json.dump(j, fh, indent=1, sort_keys=True); fh.write("\n")
     os.replace(tmp, p)
+
+
+# ---------------------------------------------------------------- which branch a queued job belongs to
+def repo_stamp(root):
+    """{"branch": current branch ("" when detached), "head": commit} for jobs queued for the Unity bridge, so it
+    doesn't apply them after a branch switch."""
+    def git(*a):
+        try:
+            r = subprocess.run(["git", "-C", root] + list(a), capture_output=True, text=True)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        except OSError:
+            return ""
+    head = git("rev-parse", "HEAD")
+    return {"branch": git("symbolic-ref", "--short", "-q", "HEAD"), "head": head} if head else {}
+
+
+# ---------------------------------------------------------------- the Unity version a file was saved with
+def saved_with(data):
+    """Unity version a binary scene/prefab/asset was saved with (e.g. "5.6.0p3"), or None (text files don't say)."""
+    if not data or data[:1] == b"%": return None
+    try:
+        h = R(data)
+        h.u("I"); h.u("I"); v = h.u("I"); h.u("I")
+        if v < 9 or v > 23: return None
+        h.p = 20
+        if v >= 22: h.u("I"); h.u("q"); h.u("q"); h.u("q")
+        s = h.cstr()
+        return s if re.match(r"^\d+\.\d+", s) else None
+    except Exception:
+        return None
+
+
+def project_unity(root):
+    try:
+        m = re.search(r"m_EditorVersion:\s*(\S+)", open(os.path.join(root, "ProjectSettings", "ProjectVersion.txt")).read())
+        return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+def upgrades(root, data):
+    """The older Unity version a binary file was saved with, if saving it in this project's Unity upgrades it
+    (a different year/major version: the whole file is rewritten, and old scenes gain a <Scene>Settings.lighting)."""
+    old, cur = saved_with(data), project_unity(root)
+    if not old or not cur: return None
+    major = lambda s: tuple(s.split(".")[:2])
+    return old if major(old) != major(cur) else None
