@@ -6,6 +6,42 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.19.0 (2026-12-16)
+
+Found by installing the kit on two more real projects: a Unity 6.3 game with Addressables and a vendor folder named `Third Party Assets`, and a large Unity 6 app (2,700 prefabs, 80 scenes, 2 GB of assets, Git LFS, Asset Store packs).
+
+### Added
+- **Addressables references are references.** `AssetReference` fields (saved as `m_AssetGUID`, in text and binary files) now count everywhere a normal reference does:
+  - `refs` names the field (`Spawner › LevelSpawner.levels.prefab (Addressable reference: loaded at runtime)`) instead of "mentions its guid";
+  - the guard blocks deleting an asset that an Addressables reference still loads (before, deleting the gameplay prefabs a scene loaded this way passed);
+  - `unity-facts.md` lists, per scene and prefab, the prefabs it loads through Addressables, and reports Addressables references to deleted assets as broken;
+  - the scene outline shows them as `` `Assets/…/Level 1.prefab` (Addressable) ``.
+- **Guard: class name and file name.** A MonoBehaviour or ScriptableObject whose class no longer matches its file name (a file renamed without the class, or the other way round) is blocked: Unity can't load it, and every object that uses it shows "The associated script can not be loaded". A mismatch that was already there before the change isn't blamed on it.
+- **Guard: renames by delete + new file.** An agent that "renames" a script by deleting it and writing a new one loses the `.meta`, so every scene and prefab using it breaks. The guard now pairs the two files by content (not only by file name) and says so; `fix-guid <new file>` puts the old `.meta` back.
+- **Guard: a deleted asset whose `.meta` was left behind** is still checked for uses (the orphan `.meta` kept its guid alive, so the check was skipped), with a note to delete the `.meta`.
+- **`THIRD_PARTY=` in `.ai/config`** for your own vendor folders (paths or folder names, spaces allowed). **On install, folders that look like Asset Store packs or SDKs** (at least two of: a readme, license, changelog, documentation, a PDF, a Demo or Examples folder) are put there, and install names them. On the large project this found three Asset Store packs: 1,339 prefabs, 70 demo scenes and 63 scripts that had counted as the app's own.
+- **`refs` knows the methods Unity calls itself.** `refs Class.Update` (or `Awake`, `OnTriggerEnter`, `OnStateEnter`, …) and EventSystem handlers such as `OnPointerDown` (when the class implements `IPointerDownHandler`) say that Unity calls them, instead of "nothing refers to it", which invited deleting them. A member the class doesn't declare is pointed out.
+
+### Changed
+- **Third-party folders are found by name**, in any case, right under `Assets/` or one level down: `Plugins`, `Third Party…`, `Vendor`, `AssetStore…`, `Samples`, `TextMesh Pro` and known SDKs. Before, only a fixed list of exact paths was skipped, so `Assets/Third Party Assets/UniWebView` counted as 66 of the project's scripts in coverage and the facts. One rule now serves the facts, coverage, `refs`, the guard and the fields check.
+- **Scene outline:** lists of structs show their entries (`[{type = 0, prefabReference = …}, …]`) instead of `[{…}, …]`; package assets are shown as `Packages/<name>/…` instead of the `Library/PackageCache/<name>@<hash>/…` folder; the same value on 3+ fields is listed once (`actionsAsset, pointAction, moveAction and 8 more = …`).
+- **Git worktrees without `Library/`** (where agents often work) use the main checkout's `Library/PackageCache`, so package scripts get their names (`Button`) instead of raw guids in the guard and the outline.
+- **`unity-facts.md` on big projects:** each scene and prefab is read once per run and its result cached in `.ai/.state/facts-cache.json` until the file changes (a cached result is reused only if the assets it refers to still resolve the same way, so new broken references still show). On the large project: 38 s → 1 s when little changed, 24 s on a first run. A first run at session start (a new clone, where the committed facts file is there to read meanwhile) happens in the background. Prefabs in one folder that hold the same scripts (content like characters or props) are one line, and long "attached to" lists are counted by folder: the facts file went from 327 KB to 38 KB.
+- **`calls apply`** opens only the files that call the old method (from the scan index) instead of every scene, prefab, asset and `.meta`: 7.6 s → 1.4 s on the large project.
+
+### Fixed
+- **Git LFS hooks:** the kit's line in a shared `post-merge` / `post-rewrite` hook could stop the rest of it (`git lfs post-merge`) if it failed. After a merge there's nothing to stop, so those lines never exit now.
+- **Session summary:** AI commits made before the kit was installed were listed as "committed with --no-verify?". Commits from before the first commit with `.ai/AI_CHANGELOG.md` are no longer checked (summary, `stats` and `ci`).
+- **Button calls into prefab instances** showed the class as `?` (`?.BuyItem()`) when the saved call didn't name it (older Unity versions); the class is now read from the component or from the prefab.
+- **`fields`: false "now inside an #if block" note** when only uses of the field (in a method) were inside `#if`; only declarations count now.
+- **`uninstall.sh`** left a blank line at the end of `.gitignore`; it now gives the file back as it was.
+- `fields`: "saved in 1 components, all with the default value" wording.
+
+### Upgrade note
+- Re-run `install.sh` (it adds `THIRD_PARTY=` to `.ai/config`). If coverage or the facts counted a vendor folder as yours, they no longer do; run `bash .ai/bin/ai-log.sh unity-facts` to refresh the facts.
+
+---
+
 ## 0.18.0 (2026-12-15)
 
 Production readiness of the jobs the Unity bridge applies: an agent's queued change must never land on the wrong project state, run twice, or rewrite more than it says.

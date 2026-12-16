@@ -123,7 +123,7 @@ It also suggests adding **new** files to the map. After 2 reminders in one turn 
 
 Read straight from the scene, prefab and Build Settings files, **including binary ones** that agents can't read:
 - Build Settings scenes and whether each is enabled;
-- which scripts and prefabs each scene and prefab uses, and where each script is attached;
+- which scripts and prefabs each scene and prefab uses (also prefabs it loads through Addressables `AssetReference` fields), and where each script is attached;
 - MonoBehaviours that are attached nowhere;
 - scene families (`Level1` … `Level9`) summarised as what they share and what each adds or lacks;
 - scripts that load scenes by name, by constant or prefix (`Level*`), or from a variable.
@@ -138,10 +138,10 @@ A script with both `next…` and `prev…` scene fields gets a **page-order tabl
 ## 9. Missing scripts and broken references
 Part of the facts. Per project scene and prefab, with the object path and field:
 - components whose script no longer exists ("Missing (Mono Script)", including empty script slots);
-- fields that point to a deleted asset (`Background/Sky › SpriteRenderer.m_Sprite`);
+- fields that point to a deleted asset (`Background/Sky › SpriteRenderer.m_Sprite`), Addressables `AssetReference` fields included;
 - prefab instances whose prefab was deleted, or that override a field with a deleted asset.
 
-When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache`; Unity's built-in resources and the old UI DLL IDs aren't reported.
+When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache` (in a git worktree without one, the main checkout's); Unity's built-in resources and the old UI DLL IDs aren't reported.
 
 ## 10. Scene outline: `scene`
 ```bash
@@ -149,7 +149,7 @@ bash .ai/bin/ai-log.sh scene MainMenu --find start
 ```
 Prints a scene's or prefab's GameObject tree, **binary files included**, so an agent can see how it's wired without opening Unity:
 - each object's components (Transform, RectTransform and CanvasRenderer left out), inactive objects, disabled components;
-- project scripts' field values, with references written as object paths (`Canvas/Panel`) or asset paths;
+- project scripts' field values, with references written as object paths (`Canvas/Panel`) or asset paths, lists of structs shown entry by entry, Addressables references marked `(Addressable)`, package assets as `Packages/<name>/…`, and the same value on many fields listed once;
 - other components' asset references (sprites, audio clips, animator controllers) and text;
 - **button calls and other UnityEvents** wired in the Inspector: `Button.onClick → ButtonAction.PlayButtonSFX() on MainMenu - Canvas/Start`;
 - **prefab instances** with their prefab, name and overrides, resolved to the object inside the prefab (`Popup › GameObject.m_IsActive = "0"`); position and size overrides are only counted;
@@ -168,8 +168,8 @@ Lists everything that refers to a script, method, prefab, scene or asset, so age
 | Target | What it finds |
 |---|---|
 | Script / class | Every object it's attached to in scenes and prefabs (subclasses too, which are named), ScriptableObject assets of the class, button calls into it, code that names it |
-| `Class.Method` | Button and other UnityEvent calls, animation events (`.anim` files and model import settings), code, the name in strings or `nameof` |
-| Prefab or asset | Prefab instances, fields in scenes, prefabs and other assets, Addressables entries with their address, import settings, `Resources.Load` paths, code strings |
+| `Class.Method` | Button and other UnityEvent calls, animation events (`.anim` files and model import settings), code, the name in strings or `nameof`; methods Unity calls itself (`Update`, `OnTriggerEnter`, EventSystem handlers such as `OnPointerDown`) are named as such |
+| Prefab or asset | Prefab instances, fields in scenes, prefabs and other assets (Addressables `AssetReference` fields too), Addressables entries with their address, import settings, `Resources.Load` paths, code strings |
 | Scene | Build Settings (enabled or not), fields and overrides that hold its name, code |
 
 Only files whose bytes contain the asset's guid are parsed, so it's quick even on big projects. The same field on many objects in one file is folded into one line.
@@ -185,8 +185,10 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | It catches | Fix it with |
 |---|---|
 | A `.meta` deleted while its asset stays, or its guid changed | `fix-guid <asset>` puts the old guid back |
-| A file moved without its `.meta` | `fix-guid <new path>` restores the old `.meta` there (next time: `git mv` both) |
-| A deleted asset that scenes, prefabs or Build Settings still use | Restore it, remove the uses first, or `guard accept <path>` |
+| A file moved without its `.meta`, or renamed by deleting it and writing a new file (paired by content) | `fix-guid <new path>` restores the old `.meta` there (next time: `git mv` both) |
+| A deleted asset whose `.meta` was left behind | Delete the `.meta` too (a note) |
+| A MonoBehaviour or ScriptableObject whose class name no longer matches its file name | Rename the class or the file (Unity can't load it otherwise) |
+| A deleted asset that scenes, prefabs, Addressables references or Build Settings still use | Restore it, remove the uses first, or `guard accept <path>` |
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
 | A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
 
@@ -236,7 +238,7 @@ bash .ai/bin/ai-log.sh coverage   # scripts, prefabs and scenes the map doesn't 
 ```
 - **lint** checks every backticked `Assets/...` path and every code-like name (`AdService.ShowThen`) against the code, asset names, tags and packages. Names from outside the project go in `.ai/lint-ignore.txt`.
 - **stale** uses git history, and ignores commits that logged their change.
-- **coverage** counts a file as mapped if the map names its path, its name, a specific folder it's in, or its numbered family. Third-party folders are left out.
+- **coverage** counts a file as mapped if the map names its path, its name, a specific folder it's in, or its numbered family. Third-party folders are left out: folders named like `Plugins`, `Third Party…`, `Vendor`, `AssetStore…`, `Samples` or a known SDK, right under `Assets/` or one level down, plus any listed in `THIRD_PARTY=` in `.ai/config`.
 
 ## 17. Git checks
 Installed into each clone (`bash .ai/bin/ai-log.sh git-hooks` for teammates). They apply to every tool and person:
@@ -271,9 +273,10 @@ Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Antigravit
 ./uninstall.sh /path/to/YourUnityProject          # add --all to also delete .ai/
 ```
 - Re-running is how you upgrade. It says whether it's installing, upgrading (from which version) or re-applying, and stamps the version.
-- It never overwrites your map or changelog, replaces only its own rules block and hook entries, and keeps your own hooks and command files.
+- It never overwrites your map or changelog, replaces only its own rules block and hook entries, and keeps your own hooks and command files. Git hooks it shares with other tools (Git LFS's `post-merge`) keep running as before, and uninstall gives files back as they were.
+- On the first install it finds folders that look like Asset Store packs or SDKs (a readme, changelog, docs or demo) and lists them in `THIRD_PARTY=`, so their scripts and prefabs aren't counted as yours.
 - Works with a Unity project in a subfolder of a bigger repository, symlinked paths, git worktrees, Windows (Git Bash) and projects without git.
-- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`, `UNITY_START_WAIT`.
+- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`, `UNITY_START_WAIT`, `COMMIT_CHECK_BUDGET`, `JOB_MAX_DAYS`, `THIRD_PARTY`.
 
 ## 21. Fail-safe design
 - Every hook has a timeout and can't fail a session; hooks are silent in a project without `.ai/`.
@@ -295,6 +298,7 @@ The Stop hook and `verify` run every check at the end of each turn, so they are 
 - **Only what can break:** the guard skips the project scan when no file was deleted, no `.meta` changed and no script changed; a script whose method names stayed the same (and no saved data changed) isn't searched for.
 - **Reused answers:** the Stop hook and `verify` keep their last answer in `.ai/.state/eval-cache/`, and reuse it while the changed files, the map, the changelog and Unity's compile state are the same.
 - **One process:** the guard and the fields check run in one Python process (`ai-scene.py checks`); files are read from git through one `git cat-file --batch`; the hook reads the bridge heartbeat and the map once per run.
-- **Fewer tokens:** the rules block in `AGENTS.md` (loaded in every session) is short; the details are in `.ai/AGENT_REFERENCE.md`, read when needed. `unity-facts.md` starts with a contents list giving each section's lines, so an agent reads only the section it needs.
+- **Cached facts:** `ai-unity-facts.py` keeps what it read from each scene and prefab in `.ai/.state/facts-cache.json` until the file changes, so regenerating the facts after a small change reads only that file. A first run with no cache at session start happens in the background while the existing facts file is read.
+- **Fewer tokens:** the rules block in `AGENTS.md` (loaded in every session) is short; the details are in `.ai/AGENT_REFERENCE.md`, read when needed. `unity-facts.md` starts with a contents list giving each section's lines, so an agent reads only the section it needs. Prefabs in one folder that hold the same scripts are one line, and long lists of prefabs are counted by folder.
 
-Measured on the test project (37 scenes, 113 scripts, the Editor open in the background): `verify` went from 54 s to 4.6 s (7 s when it has Unity compile a change first; 0.3 s when nothing changed since the last run); the guard from 7.4 s to 1.9 s; the fields check from 2 s to 1.1 s; `lint` from 2.6 s to 0.4 s; `AGENTS.md` from 8.4 KB to 3.8 KB.
+Measured on the test project (37 scenes, 113 scripts, the Editor open in the background): `verify` went from 54 s to 4.6 s (7 s when it has Unity compile a change first; 0.3 s when nothing changed since the last run); the guard from 7.4 s to 1.9 s; the fields check from 2 s to 1.1 s; `lint` from 2.6 s to 0.4 s; `AGENTS.md` from 8.4 KB to 3.8 KB. On a large project (2,700 prefabs, 80 scenes): regenerating the facts went from 38 s to 1 s and the file from 327 KB to 38 KB; `calls apply` from 7.6 s to 1.4 s; every check stays under 2 s.

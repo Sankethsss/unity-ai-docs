@@ -30,6 +30,11 @@ COMMIT_CHECK_BUDGET=3
 # on their own: `bash .ai/bin/ai-log.sh jobs retry <id>` or `jobs drop <id>` decides. 0 = no limit.
 JOB_MAX_DAYS=7
 
+# Extra third-party folders, comma-separated: their scripts and prefabs aren't counted as the project's (map coverage,
+# unity-facts.md). Folders named like Plugins, Third Party..., Vendor, AssetStore..., Samples or a known SDK (UniWebView,
+# Firebase, ...) right under Assets/ or one level down are already left out. A path from Assets/ or a folder name.
+THIRD_PARTY=
+
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list.
-# Any of: claude, codex, cursor, copilot, gemini, windsurf, aider   (or: all)
+# Any of: claude, codex, cursor, copilot, gemini, antigravity, windsurf, aider   (or: all)
 AGENTS=claude

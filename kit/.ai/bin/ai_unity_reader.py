@@ -226,18 +226,35 @@ def yaml_objects(text):
 
 
 _GREF = re.compile(r"\{fileID: -?\d+, guid: ([0-9a-f]{32})")
+_AREF = re.compile(r"^ *(?:- )?m_AssetGUID: ([0-9a-f]{32})\s*$")
+
+
+_KEY = re.compile(r"^( *)(- )?(\w[\w ]*?):( |$)")
 
 
 def _yaml_refs(body):
-    out, stack = [], []   # stack of (indentation, key) down to the current line
-    for line in body.split("\n")[1:]:
-        m = re.match(r"^( *)(- )?(\w[\w ]*?):( |$)", line)
-        if m:
+    """[(field path, guid)] of every reference to another asset in one YAML object. Only the lines that hold a guid
+    are looked at closely: the field path is rebuilt from the keys above them with less indentation (big scenes and
+    prefabs have few such lines among many)."""
+    if "guid: " not in body and "m_AssetGUID: " not in body: return []
+    lines = body.split("\n")[1:]
+    out = []
+    for i, line in enumerate(lines):
+        if "guid: " not in line and "GUID: " not in line: continue
+        refs = [g.group(1) for g in _GREF.finditer(line)]
+        a = _AREF.match(line)
+        if not refs and not a: continue
+        keys, limit = [], None   # the keys still "open" at line i: each with less indentation than the ones below it
+        for j in range(i, -1, -1):
+            m = _KEY.match(lines[j])
+            if not m: continue
             ind = len(m.group(1)) + (2 if m.group(2) else 0)
-            while stack and stack[-1][0] >= ind: stack.pop()
-            stack.append((ind, m.group(3)))
-        for g in _GREF.finditer(line):
-            out.append((".".join(k for _, k in stack), g.group(1)))
+            if limit is None or ind < limit:
+                keys.append(m.group(3)); limit = ind
+                if ind == 0: break
+        keys.reverse()
+        for g in refs: out.append((".".join(keys), g))
+        if a: out.append((".".join(keys[:-1]), a.group(1)))   # an Addressables AssetReference
     return out
 
 
@@ -249,6 +266,15 @@ BUILTIN_GUID = re.compile(r"^0{16}[0-9a-f]0{15}$")   # Unity's built-in resource
 # The old UnityEngine.UI.dll (Unity 4.6 to 2019.1): Unity maps references to it onto the UI package when it loads them
 REMAPPED_GUIDS = {"f70555f144d8491a825f0804e09c671c", "f5f67c52d1564df4a8936ccd202a3bd8"}
 OLD_UI = {-765806418: "Image", 708705254: "Text", 1392445389: "Button", -1862395651: "EventTrigger"}   # its class IDs
+
+
+def _asset_refs(v, path, out):  # every (field path, guid) of an Addressables AssetReference in a binary object's value
+    if isinstance(v, dict):
+        g = v.get("m_AssetGUID")
+        if isinstance(g, str) and re.fullmatch(r"[0-9a-f]{32}", g): out.append((path, g)); return
+        for k, x in v.items(): _asset_refs(x, f"{path}.{k}" if path else k, out)
+    elif isinstance(v, list):
+        for x in v: _asset_refs(x, path, out)
 
 
 def _pptrs(v, path, out):  # every (field path, PPtr) inside a binary object's value
@@ -331,6 +357,7 @@ def component_fields(data, known=None):
             found = []
             if bad: _pptrs(v, "", found)
             refs = [(f, ext[pp["m_FileID"] - 1]) for f, pp in found if pp["m_FileID"] in bad]
+            if known is not None: _asset_refs(v, "", refs)
         for f, g in refs:
             if not gone(g) or f == "m_Script" or f.startswith("m_Modification.m_Modifications.target"): continue
             if cid == 1001 and f in ("m_SourcePrefab", "m_ParentPrefab"): problems.append((where, "prefab", "", "", g, ()))
@@ -469,6 +496,88 @@ def is_pptr(v):
 _assets = {}
 
 
+def config_value(root, key, default=""):
+    """KEY=value from .ai/config; the last line wins."""
+    v = default
+    try:
+        for line in open(os.path.join(root, ".ai", "config"), errors="ignore"):
+            if line.startswith(key + "="): v = line.split("=", 1)[1].strip().strip("\"'") or default
+    except OSError:
+        pass
+    return v
+
+
+# Third-party folders (their scripts/prefabs aren't reported as the project's): a folder with one of these names
+# right under Assets/ or one level down, any case ("Third Party Assets", "Plugins", "Vendor", "UniWebView", ...).
+# Keep in step with THIRD_PARTY_RE in ai-log.sh. Add more in .ai/config: THIRD_PARTY=Assets/Shared Audio,SomeSdk
+THIRD_PARTY_NAMES = (r"plugins|third[ _-]?party[^/]*|vendors?|asset ?store[^/]*|samples|textmesh ?pro|"
+                     r"googlemobileads|uniwebview|externaldependencymanager|levelplay|ironsource|maxsdk|"
+                     r"unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer")
+_TP = {}
+
+
+def third_party_re(root):
+    if root not in _TP:
+        pats = [r"Assets/(?:[^/]+/)?(?:%s)/" % THIRD_PARTY_NAMES]
+        for x in config_value(root, "THIRD_PARTY").split(","):
+            x = x.strip().strip("/")
+            if x: pats.append(re.escape(x) + "/" if x.startswith("Assets/") else r"Assets/(?:[^/]+/)*" + re.escape(x) + "/")
+        _TP[root] = re.compile("^(?:" + "|".join(pats) + ")", re.I)
+    return _TP[root]
+
+
+def is_third_party(root, p):
+    return bool(third_party_re(root).match(p))
+
+
+_VENDOR_SIGNS = re.compile(r"^(readme|license|licence|changelog|change ?log|release ?notes|third[ _-]?party[ _-]?notices)"
+                           r"(\.(txt|md|pdf|rtf|html?))?$|^.*documentation.*$|^.*\.pdf$|^(demo|demos|example|examples|samples?)$", re.I)
+
+
+def vendor_folders(root):
+    """Folders right under Assets/ (or one level down) that look like Asset Store packs or SDKs: at least two signs
+    (a readme, license, changelog, documentation, a PDF, a Demo or Examples folder) in the folder itself, and not
+    already third-party. install.sh offers them for THIRD_PARTY= in .ai/config."""
+    out = []
+    base = os.path.join(root, "Assets")
+    def look(rel_dir, depth):
+        full = os.path.join(root, rel_dir)
+        try: names = [n for n in os.listdir(full) if not n.endswith(".meta") and not n.startswith(".")]
+        except OSError: return
+        if depth > 0 and not is_third_party(root, rel_dir + "/"):
+            if sum(1 for n in names if _VENDOR_SIGNS.match(n)) >= 2:
+                out.append(rel_dir); return
+        if depth < 2:
+            for n in sorted(names):
+                if os.path.isdir(os.path.join(full, n)) and not is_third_party(root, f"{rel_dir}/{n}/"):
+                    look(f"{rel_dir}/{n}", depth + 1)
+    if os.path.isdir(base): look("Assets", 0)
+    return out
+
+
+_pkg_dirs = {}
+
+
+def package_cache_dir(root):
+    """Library/PackageCache of the project, or, in a git worktree that Unity never opened (no Library/), the one of
+    the main checkout: the same packages, so package scripts and assets still get their names. None if neither."""
+    if root in _pkg_dirs: return _pkg_dirs[root]
+    d = os.path.join(root, "Library", "PackageCache")
+    if not os.path.isdir(d):
+        d = None
+        try:
+            common = subprocess.run(["git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                                    capture_output=True, text=True, timeout=10).stdout.strip()
+            main = os.path.dirname(common) if common.endswith(os.sep + ".git") else ""
+            if main and os.path.realpath(main) != os.path.realpath(root) and \
+                    os.path.isdir(os.path.join(main, "Library", "PackageCache")):
+                d = os.path.join(main, "Library", "PackageCache")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _pkg_dirs[root] = d
+    return d
+
+
 def asset_index(root):   # once per process (the combined checks share it)
     if root not in _assets: _assets[root] = _asset_index(root)
     return _assets[root]
@@ -509,8 +618,9 @@ def _asset_index(root):
                     seen[r] = (key, g or "")
                 if g: out[g] = r[:-5]
 
-    cache_dir = os.path.join(root, "Library", "PackageCache")
-    if os.path.isdir(cache_dir):
+    cache_dir = package_cache_dir(root)
+    if cache_dir:
+        borrowed = os.path.dirname(os.path.dirname(cache_dir))   # the project the cache belongs to
         sig = "|".join(sorted(os.listdir(cache_dir)))
         cache_file = os.path.join(state, "package-guids.txt")
         pkg = {}
@@ -521,7 +631,8 @@ def _asset_index(root):
         except OSError:
             pass
         if not pkg:
-            scan(cache_dir); pkg = dict(out)
+            scan(cache_dir); pkg = {g: os.path.relpath(os.path.join(root, p), borrowed).replace(os.sep, "/")
+                                    for g, p in out.items()}
             if can_cache:
                 try:
                     os.makedirs(state, exist_ok=True)

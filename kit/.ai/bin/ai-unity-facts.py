@@ -13,7 +13,7 @@ What it finds, by scanning scene and prefab files for script/prefab asset IDs
     Read with each file's type tree: text files, and binary files saved by the Unity Editor 5.x to 6.
   - missing scripts and fields that point to deleted assets (package assets are known from Library/PackageCache)
 """
-import os, re, struct, sys, time
+import hashlib, json, os, re, struct, sys, time
 
 
 def _one_line_errors(kind, err, tb):  # never dump a traceback into an agent's context
@@ -29,13 +29,10 @@ from ai_unity_reader import *   # noqa: E402,F401  (R, parse, objects, yaml_obje
 
 # ================================================================ facts
 
-# Folders treated as third-party: their scripts/prefabs are not reported (edit to taste).
-THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
-               "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/Unity-Logs-Viewer/",
-               "Assets/Samples/", "Assets/ThirdParty/", "Assets/Third Party/", "Assets/AssetStore/")
 FAMILY_MIN = 3        # scenes sharing a name stem (Level1, Level2, ...) are summarised as a family
 COMMON_SHARE = 0.8    # items in at least this share of a family are listed once as "common"
 MANY = 6              # "used in N scenes" instead of listing them all
+PREFAB_GROUP = 5      # prefabs in one folder with the same scripts are summarised as one line from this many
 
 if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
     print(__doc__.strip()); sys.exit(0)
@@ -44,7 +41,7 @@ if not os.path.isdir(os.path.join(root, "Assets")):   # never write a facts file
     sys.stderr.write(f"ai-unity-facts: {root} is not a Unity project (no Assets folder)\n"); sys.exit(2)
 out_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(root, ".ai", "generated", "unity-facts.md")
 rel = lambda p: os.path.relpath(p, root).replace(os.sep, "/")
-third = lambda p: p.startswith(THIRD_PARTY) or "/Editor/" in p or p.startswith("Assets/Editor/")
+third = lambda p: is_third_party(root, p) or "/Editor/" in p or p.startswith("Assets/Editor/")
 
 # ---- asset GUIDs from .meta files (cached in .ai/.state/: only changed .meta files are read again)
 assets = asset_index(root)   # every asset's guid -> path: project, embedded packages, Library/PackageCache
@@ -53,33 +50,109 @@ prefabs = {g: p for g, p in assets.items() if p.startswith("Assets/") and p.ends
 scenes = []
 for d, dirs, files in os.walk(os.path.join(root, "Assets")):
     for f in files:
-        if f.endswith(".unity") and not rel(os.path.join(d, f)).startswith(THIRD_PARTY):
+        if f.endswith(".unity") and not is_third_party(root, rel(os.path.join(d, f))):
             scenes.append(rel(os.path.join(d, f)))
 scenes.sort()
-cache_dir = os.path.join(root, "Library", "PackageCache")
-packages_known = os.path.isdir(cache_dir) or not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
+packages_known = package_cache_dir(root) is not None or not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
 
 def swapped(g):  # binary serialization stores each hex pair nibble-swapped
     return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))
 
 proj_scripts = {g: p for g, p in scripts.items() if not third(p)}
-proj_prefabs = {g: p for g, p in prefabs.items() if not p.startswith(THIRD_PARTY)}
+proj_prefabs = {g: p for g, p in prefabs.items() if not is_third_party(root, p)}
 watch = {**{g: ("s", p) for g, p in proj_scripts.items()}, **{g: ("p", p) for g, p in proj_prefabs.items()}}
 watch_bin = {swapped(g): v for g, v in watch.items()}
 
-def refs(path):
-    data = open(os.path.join(root, path), "rb").read()
-    if data[:5] == b"%YAML":
-        found = {g.decode() for g in re.findall(rb"guid: ([0-9a-f]{32})", data)}
-        hits = [watch[g] for g in found if g in watch]
+# ---- what each scene and prefab holds, read once per file and cached in .ai/.state/facts-cache.json (keyed by the
+# file's size and modification time), so a later run reads only the files that changed. A cached result that depends
+# on other assets (missing scripts, broken references) is reused only if those still resolve the same way.
+FACTS_CACHE_VERSION = 1
+_cache_path = os.path.join(root, ".ai", ".state", "facts-cache.json")
+_can_cache = os.path.isdir(os.path.join(root, ".ai")) and out_path == os.path.join(root, ".ai", "generated", "unity-facts.md")
+try:
+    _j = json.load(open(_cache_path, encoding="utf-8")) if _can_cache else {}
+    _old = _j.get("files", {}) if _j.get("v") == FACTS_CACHE_VERSION else {}
+except (OSError, ValueError):
+    _old = {}
+_new = {}
+
+
+def _resolve_key(gs):   # how the guids a file refers to resolve now (asset path, or missing)
+    known = assets if packages_known else None
+    h = hashlib.sha1(b"1" if known is not None else b"0")
+    for g in gs: h.update(f"{g}={known.get(g, '') if known is not None else ''};".encode())
+    return h.hexdigest()[:16]
+
+
+def _tup(x): return tuple(_tup(i) for i in x) if isinstance(x, list) else x
+
+
+def file_info(path):
+    """-> {"g": guids it refers to, "a": guids in Addressables references, "n": scene names in its data,
+    "cf": component_fields() result or None}."""
+    if path in _new: return _new[path][1]
+    full = os.path.join(root, path)
+    try: st = os.stat(full)
+    except OSError: return {"g": [], "a": [], "n": [], "cf": None}
+    key = f"{st.st_size}:{st.st_mtime_ns}"
+    hit = _old.get(path)
+    if hit and hit[0] == key:
+        info = hit[1]
+        if info.get("nk") != scene_key: info = None   # scenes were added or renamed: names are matched again
+        elif info.get("rk") != _resolve_key(info["g"] + info["a"]): info["cf"] = _cf(path, None)   # assets moved or went
     else:
-        hits = [v for b, v in watch_bin.items() if b in data]
+        info = None
+    if info is None:
+        data = open(full, "rb").read()
+        if data[:5] == b"%YAML": g = sorted({x.decode() for x in re.findall(rb"guid: ([0-9a-f]{32})", data)})
+        else:
+            try: res = objects(data)
+            except Exception: res = None
+            g = sorted({x for x in res[0] if x}) if res else sorted(gg for gg in watch if swapped(gg) in data)
+        a = sorted({x.decode() for x in _ADDR.findall(data)})
+        runs = {r.decode().strip() for r in re.findall(rb"[A-Za-z0-9_ .-]{3,64}", data)}
+        info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key}
+        info["cf"] = _cf(path, data)
+    info["rk"] = _resolve_key(info["g"] + info["a"])
+    _new[path] = [key, info]
+    return info
+
+
+def _cf(path, data):
+    try:
+        if data is None: data = open(os.path.join(root, path), "rb").read()
+        res = component_fields(data, assets if packages_known else None)
+    except Exception:
+        res = None
+    return [list(x) for x in res] if res is not None else None
+
+
+def save_facts_cache():
+    if not _can_cache: return
+    if _new.keys() == _old.keys() and all(_old[k] == v for k, v in _new.items()): return
+    try:
+        os.makedirs(os.path.dirname(_cache_path), exist_ok=True)
+        tmp = _cache_path + f".{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"v": FACTS_CACHE_VERSION, "files": _new}, fh, separators=(",", ":"))
+        os.replace(tmp, _cache_path)
+    except OSError:
+        pass
+
+
+def refs(path):
+    info = file_info(path)
+    hits = [watch[g] for g in info["g"] if g in watch]
     s = sorted({os.path.basename(p)[:-3] for k, p in hits if k == "s"})
     pf = sorted({p for k, p in hits if k == "p" and p != path})
+    # Addressables AssetReference fields save the guid as plain text (m_AssetGUID), in text and binary files alike
+    ad = sorted({proj_prefabs[g] for g in info["a"] if g in proj_prefabs} - set(pf) - {path})
+    if ad: addr_refs[path] = ad
     return s, pf
 
-scene_refs = {s: refs(s) for s in scenes}
-prefab_refs = {p: refs(p) for p in sorted(proj_prefabs.values())}
+_ADDR = re.compile(rb"(?:m_AssetGUID: |\x20\x00\x00\x00|\x00\x00\x00\x20)([0-9a-f]{32})(?![0-9a-f])")
+addr_refs = {}   # scene or prefab -> project prefabs it loads through Addressables references
+
 
 # ---- Build Settings
 build, build_note = [], ""
@@ -99,10 +172,10 @@ if os.path.exists(bs):
 # ---- scene links: other scenes' names found in each scene's saved data (next/prev fields, button targets, loaders)
 def sname(p): return os.path.basename(p)[:-6]
 scene_names = {sname(s) for s in scenes} | {sname(p) for p, _ in build if p.endswith(".unity")}
-def named_scenes(path):
-    data = open(os.path.join(root, path), "rb").read()
-    runs = {r.decode().strip() for r in re.findall(rb"[A-Za-z0-9_ .-]{3,64}", data)}
-    return sorted(runs & scene_names)
+scene_key = hashlib.sha1("|".join(sorted(scene_names)).encode()).hexdigest()[:12]
+scene_refs = {s: refs(s) for s in scenes}
+prefab_refs = {p: refs(p) for p in sorted(proj_prefabs.values())}
+def named_scenes(path): return list(file_info(path)["n"])
 links = {s: [n for n in named_scenes(s) if n != sname(s)] for s in scenes}
 prefab_links = {p: named_scenes(p) for p in sorted(proj_prefabs.values())}
 named_by = {n: set() for n in scene_names}
@@ -180,10 +253,8 @@ script_name = {g: os.path.basename(p)[:-3] for g, p in scripts.items()}
 field_rows, overrides, unread = [], [], []   # (container, object path, script, fields); (container, prefab, path, value)
 problems = {}   # container -> [(object path, component, field or None, guid or None)]
 for c in scenes + sorted(proj_prefabs.values()):
-    try:
-        res = component_fields(open(os.path.join(root, c), "rb").read(), assets if packages_known else None)
-    except Exception:
-        res = None
+    res = file_info(c)["cf"]
+    if res is not None: res = tuple(_tup(x) for x in res)
     if res is None:
         unread.append(c); continue
     comps, ovs, probs = res
@@ -242,7 +313,8 @@ for k, members in sorted(fams.items()):
 for s in scenes:
     if s in done: continue
     sc, pf = scene_refs[s]
-    w(f"- `{s}`: scripts " + (", ".join(f"`{x}`" for x in sc) or "none") + "; prefabs " + (", ".join(f"`{x}`" for x in pf) or "none"))
+    w(f"- `{s}`: scripts " + (", ".join(f"`{x}`" for x in sc) or "none") + "; prefabs " + (", ".join(f"`{x}`" for x in pf) or "none")
+      + ("; loads through Addressables " + ", ".join(f"`{x}`" for x in addr_refs[s]) if s in addr_refs else ""))
 w("\n## Scene links\n")
 w("Other scenes' names found in each scene's saved data: next/previous page fields, button targets, scene loaders. "
   "The direction isn't recorded (a page usually names both neighbours), and a name can also appear for other reasons.\n")
@@ -373,17 +445,37 @@ if not (code_loads or code_names or code_dynamic):
     w("- no project script loads or names a scene")
 
 w("\n## Prefabs (project prefabs that hold scripts or other prefabs)\n")
-if not any(sc or pf for sc, pf in prefab_refs.values()): w("- none")
+w(f"Prefabs in one folder that hold the same scripts and nothing else ({PREFAB_GROUP}+, e.g. content like characters or "
+  "props) are listed as one line; `bash .ai/bin/ai-log.sh scene <prefab>` shows any one of them.\n")
+if not any(sc or pf or p in addr_refs for p, (sc, pf) in prefab_refs.items()): w("- none")
+groups = {}
 for p, (sc, pf) in prefab_refs.items():
-    if sc or pf:
-        w(f"- `{p}`: " + ", ".join(f"`{x}`" for x in sc) + (("; nests " + ", ".join(f"`{x}`" for x in pf)) if pf else ""))
+    if sc and not pf and p not in addr_refs: groups.setdefault((os.path.dirname(p), tuple(sc)), []).append(p)
+shown = set()
+for p, (sc, pf) in prefab_refs.items():
+    if not (sc or pf or p in addr_refs) or p in shown: continue
+    g = groups.get((os.path.dirname(p), tuple(sc))) if sc and not pf and p not in addr_refs else None
+    if g and len(g) >= PREFAB_GROUP:
+        shown.update(g)
+        eg = ", ".join(f"`{os.path.basename(x)[:-7]}`" for x in g[:3])
+        w(f"- `{os.path.dirname(p)}/`: {len(g)} prefabs (e.g. {eg}): " + ", ".join(f"`{x}`" for x in sc))
+        continue
+    w(f"- `{p}`: " + ", ".join(f"`{x}`" for x in sc) + (("; nests " + ", ".join(f"`{x}`" for x in pf)) if pf else "")
+      + (("; loads through Addressables " + ", ".join(f"`{x}`" for x in addr_refs[p])) if p in addr_refs else ""))
+def prefab_list(pf):   # names, or for a long list the folders that hold many of them with their counts
+    if len(pf) <= 12: return ", ".join(os.path.basename(x)[:-7] for x in pf)
+    by = {}
+    for x in pf: by.setdefault(os.path.dirname(x), []).append(x)
+    big = sorted((d for d, xs in by.items() if len(xs) >= PREFAB_GROUP), key=lambda d: -len(by[d]))
+    rest = [x for d, xs in by.items() if d not in big for x in xs]
+    parts = [f"{len(by[d])} in `{d}/`" for d in big] + [os.path.basename(x)[:-7] for x in rest[:12]]
+    return ", ".join(parts) + (f" and {len(rest) - 12} more" if len(rest) > 12 else "")
 w("\n## Where each project script is attached\n")
 for name in sorted(used_in):
     where = used_in[name]
     sc = [x for x in where if x.endswith(".unity")]; pf = [x for x in where if x.endswith(".prefab")]
     sc_txt = (f"{len(sc)} scenes" if len(sc) > MANY else ", ".join(os.path.basename(x)[:-6] for x in sc))
-    w(f"- `{name}`: " + "; ".join(t for t in [sc_txt and "scenes: " + sc_txt,
-                                               pf and "prefabs: " + ", ".join(os.path.basename(x)[:-7] for x in pf)] if t))
+    w(f"- `{name}`: " + "; ".join(t for t in [sc_txt and "scenes: " + sc_txt, pf and "prefabs: " + prefab_list(pf)] if t))
 w("\n## MonoBehaviours attached nowhere\n")
 w("Not on any scene or prefab. Check before deleting: something may still add them at runtime by name.\n")
 for p, _ in unattached: w(f"- `{p}`: not referenced from other code either")
@@ -413,3 +505,5 @@ if old_text is not None and without_stamp(old_text) == without_stamp(new_text):
 else:
     open(out_path, "w").write(new_text)
     print(f"Wrote {rel(out_path)}: {len(scenes)} scenes, {len(prefab_refs)} prefabs, {len(proj_scripts)} project scripts.")
+
+save_facts_cache()

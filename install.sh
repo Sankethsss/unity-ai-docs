@@ -76,7 +76,8 @@ put_commands() {  # $1 = format, $2 = folder, $3 = file suffix
 
 set_config() {  # $1 = key, $2 = value, in DEST/.ai/config
   local c="$DEST/.ai/config"
-  if grep -q "^$1=" "$c" 2>/dev/null; then sed "s|^$1=.*|$1=$2|" "$c" > "$c.tmp" && mv "$c.tmp" "$c"
+  local v; v="$(printf '%s' "$2" | sed 's/[\\|&]/\\&/g')"   # the value may hold sed's special characters
+  if grep -q "^$1=" "$c" 2>/dev/null; then sed "s|^$1=.*|$1=$v|" "$c" > "$c.tmp" && mv "$c.tmp" "$c"
   else printf '%s=%s\n' "$1" "$2" >> "$c"; fi
 }
 
@@ -119,6 +120,7 @@ trap 'rm -f "$AG"' EXIT
 # .ai/ docs and the shared scripts (used by every agent's hooks and by the git checks)
 copy_if_missing ".ai/PROJECT_MAP.md"
 copy_if_missing ".ai/AI_CHANGELOG.md"
+NEW_CONFIG=""; [ -e "$DEST/.ai/config" ] || NEW_CONFIG=1
 copy_if_missing ".ai/config"
 add_config_default REQUIRE_LOG_FOR
 add_config_default IGNORE_CHANGES
@@ -127,6 +129,16 @@ add_config_default UNITY_COMPILE_WAIT
 add_config_default UNITY_START_WAIT
 add_config_default COMMIT_CHECK_BUDGET
 add_config_default JOB_MAX_DAYS
+if [ -n "$NEW_CONFIG" ] || ! grep -q "^THIRD_PARTY=" "$DEST/.ai/config" 2>/dev/null; then   # first time: add folders that look like vendor packs
+  add_config_default THIRD_PARTY
+  VENDOR="$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from ai_unity_reader import vendor_folders; print(",".join(vendor_folders(sys.argv[2])))' "$KIT/.ai/bin" "$DEST" 2>/dev/null)"
+  if [ -n "$VENDOR" ]; then
+    set_config THIRD_PARTY "$VENDOR"
+    echo "  these look like Asset Store packs or SDKs (a readme, changelog, docs or demo), so they are left out as third-party:"
+    echo "           $(printf '%s' "$VENDOR" | sed 's/,/, /g')"
+    echo "           If one is your own code, take it out of THIRD_PARTY= in .ai/config."
+  fi
+fi
 set_config AGENTS "$AGENTS"
 # Before 0.16.0, guard accept / fields rename / fields drop were kept per machine: move them into .ai/checks.json (committed)
 if [ -f "$DEST/.ai/.state/guard.json" ] || [ -f "$DEST/.ai/.state/fields.json" ]; then

@@ -237,14 +237,14 @@ Two branches that each add a changelog entry would conflict, since both insert b
 Changelog entries don't carry a commit line. The commit that added an entry is looked up from git (`git log -S`), and the session summary shows it next to each title, e.g. `Add save system (3f51500)`. Nothing rewrites the changelog after a commit, so the working tree stays clean.
 
 ### Map coverage
-The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, prefabs 29/32, scenes 37/37)`. A file counts as mapped if the map mentions its path, its name, a specific folder it's in (three levels or deeper), or its numbered family (`Level3` is covered by `Level1` … `Level9`). Third-party folders are left out (`THIRD_PARTY_RE` in `ai-log.sh`).
+The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, prefabs 29/32, scenes 37/37)`. A file counts as mapped if the map mentions its path, its name, a specific folder it's in (three levels or deeper), or its numbered family (`Level3` is covered by `Level1` … `Level9`). Third-party folders are left out (vendor and SDK folder names, plus `THIRD_PARTY=` in `.ai/config`).
 
 ### What lint checks
 - **Paths:** every backticked `Assets/...`, `Packages/...`, `ProjectSettings/...` path must exist.
 - **Names:** every backticked code-like name (`AdService`, `AdService.ShowThen`, `UNITY_EDITOR`) must appear somewhere in the project: in the C# code, an asset file name (scene, prefab), a tag or a package name. This catches renamed or deleted classes and methods. External names that appear nowhere (e.g. a Unity API the project doesn't call yet) go in `.ai/lint-ignore.txt`, one per line; listing `Foo` also covers `Foo.Bar`.
 
 ### Unity facts generator
-`ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. Third-party folders are skipped (edit `THIRD_PARTY` at the top of the script). Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
+`ai-unity-facts.py` scans scene and prefab files for script and prefab asset IDs, so it works with binary serialization, where agents can't read the files. Third-party folders are skipped (the same rule; add your own with `THIRD_PARTY=` in `.ai/config`). Prefabs loaded through Addressables `AssetReference` fields are listed too. Same-script prefabs in one folder (content like characters or props) are summarised as one line, and the results are cached per file, so a big project's facts regenerate in about a second. Scenes named like `Level1`, `Level2`, ... are summarised as a family: what they all share, then what each adds or lacks.
 
 **Scene links:** for each scene, the other scenes its saved data names (next/previous page fields, button targets, scene loaders), plus prefabs that name scenes and scenes nothing names. In practice this gives the real page order, e.g. `Level1` names `Level2`, which names `Level1` and `Level3`.
 

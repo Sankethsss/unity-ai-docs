@@ -88,8 +88,9 @@ FEATURES="$AI/features"
 FACTS="$AI/generated/unity-facts.md"
 HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 GENERATED_GLOBS="*.csproj *.sln"                # files Unity regenerates; agents shouldn't edit them
-# Third-party folders left out of coverage (keep in step with THIRD_PARTY in ai-unity-facts.py)
-THIRD_PARTY_RE='^Assets/(Plugins|GoogleMobileAds|UniWebView|TextMesh Pro|ExternalDependencyManager|LevelPlay|Unity-Logs-Viewer|Samples|ThirdParty|Third Party|AssetStore)/'
+# Third-party folders left out of coverage, matched in any case (keep in step with THIRD_PARTY_NAMES in
+# ai_unity_reader.py). More in .ai/config: THIRD_PARTY=Assets/Shared Audio,SomeSdk
+THIRD_PARTY_RE='^Assets/([^/]+/)?(plugins|third[ _-]?party[^/]*|vendors?|asset ?store[^/]*|samples|textmesh ?pro|googlemobileads|uniwebview|externaldependencymanager|levelplay|ironsource|maxsdk|unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer)/'
 MARKER="<!-- NEW ENTRIES BELOW -->"
 TAB="$(printf '\t')"
 
@@ -443,6 +444,14 @@ unity_facts() {  # regenerate the facts file if it's missing or assets changed s
       -newer "$FACTS" -print 2>/dev/null | head -n1)" ] || return 0
   [ -d "$ROOT/Assets" ] && [ -f "$HOOKS_DIR/ai-unity-facts.py" ] || return 0
   py="$(python_cmd)" || { echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; }
+  # No per-file cache yet (a new clone of a big project: a first run can take half a minute) but a facts file to read
+  # meanwhile: refresh it in the background instead of making the session wait
+  if [ "$1" != "force" ] && [ -f "$FACTS" ] && [ ! -f "$AI/.state/facts-cache.json" ] && [ -z "${AI_DOCS_NO_WARM:-}" ]; then
+    mkdir -p "$AI/.state"
+    ( nohup "$py" "$HOOKS_DIR/ai-unity-facts.py" "$ROOT" "$FACTS" >/dev/null 2>&1 & ) 2>/dev/null
+    echo "(.ai/generated/unity-facts.md is being refreshed in the background; it can be a little out of date for a minute)"
+    return 0
+  fi
   "$py" "$HOOKS_DIR/ai-unity-facts.py" "$ROOT" "$FACTS"
 }
 
@@ -488,7 +497,7 @@ coverage_rows() {  # "1|0<TAB>path" for each project script, prefab and scene: i
   local tok="$AI/.state/tok.$$"; mkdir -p "$AI/.state"
   map_files | while IFS= read -r f; do grep -o '`[^`]*`' "$f"; done | tr -d '`' | sed 's#/$##' | sort -u > "$tok"
   find "$ROOT/Assets" -type f \( -name '*.cs' -o -name '*.prefab' -o -name '*.unity' \) 2>/dev/null \
-    | sed "s#^$ROOT/##" | grep -vE "$THIRD_PARTY_RE" | sort | awk -v tokf="$tok" '
+    | sed "s#^$ROOT/##" | grep -viE "$(third_party_re)" | sort | awk -v tokf="$tok" '
     function stem(x) { sub(/^.*\//, "", x); sub(/\.[^.]*$/, "", x); return x }
     function dir(x) { sub(/\/[^\/]*$/, "", x); return x }
     BEGIN { while ((getline t < tokf) > 0) {
@@ -520,8 +529,11 @@ install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line,
   dir="$(git -C "$ROOT" rev-parse --git-path hooks)"; case "$dir" in /*) ;; *) dir="$ROOT/$dir" ;; esac
   mkdir -p "$dir"; hook="$dir/$name"; pre="$(git_prefix)"
   [ "$name" = commit-msg ] && arg=' "$1"'
+  # pre-commit and commit-msg can stop the commit; after a merge or rewrite there's nothing to stop, and the rest of a
+  # shared hook (Git LFS's post-merge) must still run, so those never exit
+  local fail='exit 1'; case "$name" in post-*) fail=':' ;; esac
   # Runs from the repo root; the project may be a subfolder. If the kit is removed, the line does nothing.
-  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.ai/bin/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.ai/bin/ai-log.sh" '"$name$arg"' || exit 1; fi  # ai-docs'
+  line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.ai/bin/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.ai/bin/ai-log.sh" '"$name$arg"' || '"$fail"'; fi  # ai-docs'
   if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line
     awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
     echo "git $name check is installed."; return 0
@@ -714,6 +726,18 @@ is_generated() {
   local g; for g in $GENERATED_GLOBS; do case "$1" in $g|*/$g) return 0 ;; esac; done
   case "$1" in Library/*|Temp/*|obj/*|Logs/*) return 0 ;; esac
   return 1
+}
+
+third_party_re() {  # THIRD_PARTY_RE plus the folders named in THIRD_PARTY= in .ai/config
+  local re="$THIRD_PARTY_RE" x
+  while IFS= read -r x; do
+    x="$(printf '%s' "$x" | sed 's#^ *##; s# *$##; s#^/*##; s#/*$##; s#[][\\.^$*+?(){}|]#\\&#g')"
+    [ -n "$x" ] || continue
+    case "$x" in Assets/*) re="$re|^$x/" ;; *) re="$re|^Assets/(.*/)?$x/" ;; esac
+  done <<EOT
+$(grep -E '^THIRD_PARTY=' "$AI/config" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '"\r'"'" | tr ',' '\n')
+EOT
+  printf '%s' "$re"
 }
 
 config() {  # value of KEY=value in .ai/config, or $2 as the default
@@ -1112,7 +1136,14 @@ show_stats() {  # $1 days: how often the checks ran, blocked, were skipped or sl
 commit_scan() {  # git log arguments -> "hash date subject who skipped logged files", separated by \037, per commit that
   # changed project files (who: ai or person; skipped: the AI-Docs-Skipped value; logged: yes if it changed the changelog)
   is_git || return 0
-  local US; US="$(printf '\037')"
+  local US start; US="$(printf '\037')"
+  # Only commits made since the kit came: those before it had no checks to skip. The kit came with the first commit
+  # that added the changelog; not committed yet, there is nothing to report.
+  start="$(git -C "$ROOT" log --diff-filter=A --format=%H -- .ai/AI_CHANGELOG.md 2>/dev/null | tail -n1)"
+  [ -n "$start" ] || return 0
+  if git -C "$ROOT" rev-parse -q --verify "$start^" >/dev/null; then
+    case "$*" in *..*) set -- "$@" "^$start^" ;; *) set -- "$@" HEAD "^$start^" ;; esac   # (a lone ^rev lists nothing)
+  fi
   git -C "$ROOT" log --no-merges --relative --name-only --date=short \
       --format="@@%h%x1e%ad%x1e%an%x1e%s%x1e%(trailers:only,unfold,separator=%x1f)" "$@" -- . 2>/dev/null |
   { local h="" d="" a="" s="" tr="" files="" logged="" f who skip

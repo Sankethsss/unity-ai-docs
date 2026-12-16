@@ -122,7 +122,9 @@ fi
 
 GI="$DEST/.gitignore"
 if [ -f "$GI" ] && grep -q "^\.ai/\.state/" "$GI"; then
-  grep -v -e '^# Agentic Documentation hook state$' -e '^\.ai/\.state/$' -e '^\.ai/generated/unity-console\.md$' "$GI" > "$GI.tmp"; mv "$GI.tmp" "$GI"
+  # drop our lines, and the blank lines install.sh put before them at the end of the file
+  grep -v -e '^# Agentic Documentation hook state$' -e '^\.ai/\.state/$' -e '^\.ai/generated/unity-console\.md$' "$GI" \
+    | awk '/^[[:space:]]*$/ { blank = blank $0 "\n"; next } { printf "%s", blank; blank = ""; print }' > "$GI.tmp"; mv "$GI.tmp" "$GI"
   echo "  removed  .ai/.state/ from .gitignore"
 fi
 

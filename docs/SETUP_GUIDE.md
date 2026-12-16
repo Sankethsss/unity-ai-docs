@@ -311,7 +311,7 @@ Short form, for 1–2 files when the map is unaffected:
 REQUIRE_LOG_FOR=ai
 
 # Agents install.sh sets up; re-running install.sh without --agents keeps this list
-AGENTS=claude,codex,cursor,copilot,gemini,windsurf,aider
+AGENTS=claude,codex,cursor,copilot,gemini,antigravity,windsurf,aider
 
 # Unity Editor bridge: yes = install.sh adds/updates Packages/com.ai-docs.bridge, no = keep it out
 UNITY_BRIDGE=yes
@@ -329,6 +329,12 @@ UNITY_START_WAIT=12
 IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
 ```
 
+`THIRD_PARTY` adds folders whose scripts and prefabs aren't the project's own (left out of map coverage and `unity-facts.md`): a path from `Assets/` or a folder name, comma-separated. Folders named like `Plugins`, `Third Party…`, `Vendor`, `AssetStore…`, `Samples` or a known SDK, right under `Assets/` or one level down, are left out already.
+
+```ini
+THIRD_PARTY=Assets/Shared Audio,SomeSdk
+```
+
 ### Settings at the top of `.ai/bin/ai-log.sh`
 
 These are kit defaults; change them in the kit's copy (`kit/.ai/bin/ai-log.sh`) and re-install, so the change isn't lost on the next upgrade.
@@ -340,7 +346,7 @@ These are kit defaults; change them in the kit's copy (`kit/.ai/bin/ai-log.sh`) 
 | `RECENT_ENTRIES` | `5` | Changelog titles shown at session start |
 | `MAX_BLOCKS` | `2` | Reminders per turn before the agent may stop anyway |
 | `GENERATED_GLOBS` | `*.csproj *.sln` | Files Unity regenerates, which agents must not edit |
-| `THIRD_PARTY_RE` | Plugins, SDK folders... | Folders left out of map coverage (keep in step with `THIRD_PARTY` in `ai-unity-facts.py`) |
+| `THIRD_PARTY_RE` | Plugins, Third Party…, Vendor, SDK folders... | Folder names left out of map coverage and the facts (keep in step with `THIRD_PARTY_NAMES` in `ai_unity_reader.py`). For your own folders use `THIRD_PARTY=` in `.ai/config` instead |
 
 ### `.ai/lint-ignore.txt`
 

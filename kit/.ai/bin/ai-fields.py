@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
+from ai_unity_reader import is_third_party, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -28,9 +28,6 @@ def _one_line_errors(kind, err, tb):
 
 sys.excepthook = _one_line_errors
 
-THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
-               "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/Unity-Logs-Viewer/",
-               "Assets/Samples/", "Assets/ThirdParty/", "Assets/Third Party/", "Assets/AssetStore/")
 ASSET_EXT = (".unity", ".prefab", ".asset")
 
 # ================================================================ git
@@ -183,15 +180,34 @@ DIRECTIVE = re.compile(r"(?m)^[ \t]*#[ \t]*(?:if|elif|else|endif|region|endregio
 
 
 def guarded_fields(text):
-    """Names declared inside #if blocks (the build target decides whether Unity sees them)."""
-    depth, names = 0, set()
+    """Serialized fields declared inside #if blocks (the build target decides whether Unity sees them). Only
+    declarations at class-member level count, not uses of a field inside #if blocks in methods. Braces are counted in
+    the first branch of each #if only, as each branch usually opens and closes the same blocks."""
+    try: fields = {f[0] for c in parse_cs(text)[0].values() for f in c["fields"]}
+    except Exception: return set()
+    out, ifs, depth, levels, pending = set(), [], 0, [], False
     for line in strip_cs(text)[0].splitlines():
         s = line.strip()
-        if re.match(r"#\s*if\b", s): depth += 1; continue
-        if re.match(r"#\s*endif\b", s): depth = max(0, depth - 1); continue
-        if s.startswith("#") or not depth: continue
-        names |= set(re.findall(r"\b([A-Za-z_]\w*)\s*(?:=(?!=)|;|,)", s))
-    return names
+        if re.match(r"#\s*if\b", s): ifs.append(False); continue
+        if re.match(r"#\s*(else|elif)\b", s):
+            if ifs: ifs[-1] = True
+            continue
+        if re.match(r"#\s*endif\b", s):
+            if ifs: ifs.pop()
+            continue
+        if s.startswith("#"): continue
+        if ifs and levels and depth == levels[-1]:
+            out |= {n for n in re.findall(r"\b([A-Za-z_]\w*)\s*(?:=(?!=)|;|,)", s) if n in fields}
+        if any(ifs): continue   # an #else / #elif branch: its braces mirror the first branch's
+        if re.search(r"\b(class|struct)\s+\w+", s): pending = True
+        for ch in s:
+            if ch == "{":
+                depth += 1
+                if pending: levels.append(depth); pending = False
+            elif ch == "}":
+                if levels and depth == levels[-1]: levels.pop()
+                depth -= 1
+    return out
 
 
 def parse_cs(text):
@@ -553,7 +569,7 @@ def analyse():
         return out
     # the files that may hold them
     listing = (git("ls-tree", "-r", "-z", "--name-only", BASE, "--", "Assets") or "").split("\0")
-    assets = [p for p in listing if p.endswith(ASSET_EXT) and not p.startswith(THIRD_PARTY)]
+    assets = [p for p in listing if p.endswith(ASSET_EXT) and not is_third_party(ROOT, p)]
     # files that differ from HEAD anywhere (index or working copy): their "before" values come from HEAD
     modified = {x for x in (git("diff", "--name-only", "-z", BASE, "--", "Assets") or "").split("\0") if x}
     def base_data(p):
@@ -777,7 +793,8 @@ def check(apply=False):
         if r["reason"] == "dropped" or not used:
             if r["reason"] != "renamed" or not used:
                 if used: info.append(f"`{key}`: removed; its saved values are dropped as you asked")
-                elif r["defaults"]: info.append(f"`{key}`: removed; it is saved in {len(r['defaults'])} components, all with the default value, so it can just go")
+                elif r["defaults"]: info.append(f"`{key}`: removed; it is saved in {len(r['defaults'])} component{'s' if len(r['defaults']) != 1 else ''}, " \
+                    f"{'all ' if len(r['defaults']) != 1 else ''}with the default value, so it can just go")
                 continue
         if r["reason"].startswith("ambiguous") or r["reason"] == "removed":
             first = r["set"][0] if r["set"] else None

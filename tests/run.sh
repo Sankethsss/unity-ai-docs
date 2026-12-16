@@ -442,7 +442,8 @@ if ! skip; then
   has  "says which file"                              "$out" "Assets/Scripts/Player/Enemy.cs"
   out="$(cd "$P" && AI_DOCS_SKIP=1 git commit -qm rm 2>&1)"; rc=$?
   equals "AI_DOCS_SKIP=1 lets it through"             "$rc" "0"
-  out="$(cd "$P" && git mv Assets/Scripts/Player/Player.cs Assets/Scripts/Player/Hero.cs && git commit -qm mv 2>&1)"
+  out="$(cd "$P" && git mv Assets/Scripts/Player/Player.cs Assets/Scripts/Player/Hero.cs && git mv Assets/Scripts/Player/Player.cs.meta Assets/Scripts/Player/Hero.cs.meta \
+         && sed -i.bak 's/class Player /class Hero /' Assets/Scripts/Player/Hero.cs && rm Assets/Scripts/Player/Hero.cs.bak && git add -A && git commit -qm mv 2>&1)"
   equals "a rename is listed once"                    "$(printf '%s' "$out" | grep -c 'Player/Player.cs')" "1"
   ( cd "$P" && git reset -q --hard )
   out="$(cd "$P" && echo '- `Assets/Nope.cs`' >> .ai/PROJECT_MAP.md && git add -A && git commit -qm bad 2>&1)"; rc=$?
@@ -939,7 +940,14 @@ if ! skip; then
   P=$(new_project uninstall)
   mkdir -p "$P/.claude"; echo '{"permissions":{"allow":["Bash(ls)"]}}' > "$P/.claude/settings.json"
   printf '# Team notes\nKeep me.\n' > "$P/AGENTS.md"
-  install_kit "$P"; "$ROOT/uninstall.sh" "$P" > "$TMP/u.log" 2>&1
+  printf '/Library/\n\n# OS\n.DS_Store\n' > "$P/.gitignore"; cp "$P/.gitignore" "$TMP/gi.before"
+  printf '#!/bin/sh\ngit lfs post-merge "$@"\n' > "$P/.git/hooks/post-merge"; chmod +x "$P/.git/hooks/post-merge"; cp "$P/.git/hooks/post-merge" "$TMP/pm.before"
+  install_kit "$P"
+  has  "a shared post-merge hook (Git LFS) keeps its lines"  "$(cat "$P/.git/hooks/post-merge")" 'git lfs post-merge'
+  hasnt "...and the kit's line there never exits before them" "$(grep ai-docs "$P/.git/hooks/post-merge")" 'exit 1'
+  "$ROOT/uninstall.sh" "$P" > "$TMP/u.log" 2>&1
+  cmp -s "$P/.git/hooks/post-merge" "$TMP/pm.before" && ok "uninstall gives the LFS hook back as it was" || bad "uninstall gives the LFS hook back as it was"
+  cmp -s "$P/.gitignore" "$TMP/gi.before" && ok ".gitignore is back as it was" || bad ".gitignore is back as it was" "$(diff "$TMP/gi.before" "$P/.gitignore")"
   [ ! -f "$P/.ai/bin/ai-log.sh" ] && ok "removes the hook scripts" || bad "removes the hook scripts"
   equals "keeps other settings"                       "$(jq -c . "$P/.claude/settings.json")" '{"permissions":{"allow":["Bash(ls)"]}}'
   equals "keeps the team's AGENTS.md text only"       "$(cat "$P/AGENTS.md" | grep -c .)" "2"
@@ -1606,6 +1614,152 @@ PY
   cli "$P" jobs drop "$id" >/dev/null
   [ ! -f "$j" ] && ok "jobs drop removes it" || bad "jobs drop removes it"
   has  "...and the log records it"                   "$(cat "$P/.ai/.state/jobs.log")" "dropped by hand"
+fi
+
+# ---------------------------------------------------------------- second real project: Addressables, vendor folders, renames
+
+section "addressables"
+if ! skip; then
+  P=$(new_project addressables)
+  mkdir -p "$P/Assets/Prefabs" "$P/Assets/Third Party Assets/WebKit" "$P/Assets/Shared Audio" "$P/Assets/AddressableAssetsData/AssetGroups"
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Level\n' > "$P/Assets/Prefabs/Level.prefab"
+  printf 'fileFormatVersion: 2\nguid: 55555555555555555555555555555555\n' > "$P/Assets/Prefabs/Level.prefab.meta"
+  printf 'using UnityEngine;\nusing UnityEngine.AddressableAssets;\npublic class Spawner : MonoBehaviour {\n  [System.Serializable] struct Entry { public int kind; public AssetReferenceGameObject prefab; }\n  [SerializeField] System.Collections.Generic.List<Entry> entries;\n}\n' > "$P/Assets/Scripts/Spawner.cs"
+  printf 'fileFormatVersion: 2\nguid: 66666666666666666666666666666666\n' > "$P/Assets/Scripts/Spawner.cs.meta"
+  cat > "$P/Assets/Scenes/Game.unity" <<'YAML'
+%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Name: Spawner
+  m_Component:
+  - component: {fileID: 11}
+  - component: {fileID: 12}
+  m_IsActive: 1
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+--- !u!114 &12
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 66666666666666666666666666666666, type: 3}
+  entries:
+  - kind: 0
+    prefab:
+      m_AssetGUID: 55555555555555555555555555555555
+      m_SubObjectName: 
+  - kind: 1
+    prefab:
+      m_AssetGUID: 77777777777777777777777777777777
+      m_SubObjectName: 
+YAML
+  printf 'fileFormatVersion: 2\nguid: 88888888888888888888888888888888\n' > "$P/Assets/Scenes/Game.unity.meta"
+  printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Name: Default Local Group\n  m_SerializeEntries:\n  - m_GUID: 55555555555555555555555555555555\n    m_Address: Level\n' > "$P/Assets/AddressableAssetsData/AssetGroups/Default Local Group.asset"
+  printf 'using UnityEngine;\npublic class WebView : MonoBehaviour {}\n' > "$P/Assets/Third Party Assets/WebKit/WebView.cs"
+  printf 'using UnityEngine;\npublic class Mixer : MonoBehaviour {}\n' > "$P/Assets/Shared Audio/Mixer.cs"
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
+  # vendor folders: matched by name in any case, plus THIRD_PARTY= in .ai/config
+  out="$(cli "$P" coverage)"
+  hasnt "a 'Third Party Assets' folder is third-party"  "$out" "WebView.cs"
+  has  "control: other folders are counted"            "$out" "Mixer.cs"
+  printf 'THIRD_PARTY=Assets/Shared Audio\n' >> "$P/.ai/config"
+  hasnt "THIRD_PARTY= adds folders (with spaces)"       "$(cli "$P" coverage)" "Mixer.cs"
+  python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null; f="$(cat "$P/.ai/generated/unity-facts.md")"
+  hasnt "...and the facts leave them out"              "$f" "WebView"
+  # Addressables references (m_AssetGUID) are references
+  has  "facts: the scene loads the prefab through Addressables" "$f" "loads through Addressables \`Assets/Prefabs/Level.prefab\`"
+  has  "facts: an Addressable reference to a deleted asset is broken" "$f" "guid \`77777777777777777777777777777777\`"
+  out="$(cli "$P" refs Assets/Prefabs/Level.prefab)"
+  has  "refs names the field holding the Addressable reference" "$out" "Spawner.entries.prefab (Addressable reference"
+  has  "...and the Addressables group"                 "$out" "address \`Level\`"
+  has  "outline shows list entries and the Addressable target" "$(cli "$P" scene Game)" "prefab = \`Assets/Prefabs/Level.prefab\` (Addressable)"
+  ( cd "$P" && git rm -q Assets/Prefabs/Level.prefab Assets/Prefabs/Level.prefab.meta )
+  has  "guard: deleting a prefab loaded through Addressables" "$(cli "$P" guard)" "Level.prefab\` was deleted but is still used"
+  ( cd "$P" && git reset -q --hard && git rm -q --cached Assets/Prefabs/Level.prefab && rm Assets/Prefabs/Level.prefab )
+  out="$(cli "$P" guard)"
+  has  "...also when its .meta was left behind"        "$out" "was deleted but is still used"
+  has  "...with a note to delete the .meta"            "$out" "its \`.meta\` is still there"
+  ( cd "$P" && git reset -q --hard )
+  # a MonoBehaviour whose file name differs from its class
+  ( cd "$P" && git mv Assets/Scripts/Spawner.cs Assets/Scripts/LevelSpawner.cs && git mv Assets/Scripts/Spawner.cs.meta Assets/Scripts/LevelSpawner.cs.meta )
+  has  "class name must match the file name"           "$(cli "$P" guard)" "declares \`Spawner\` (a MonoBehaviour), but the file is named \`LevelSpawner.cs\`"
+  sed -i.bak 's/class Spawner /class LevelSpawner /' "$P/Assets/Scripts/LevelSpawner.cs"; rm "$P/Assets/Scripts/LevelSpawner.cs.bak"
+  equals "...renamed together: OK"                     "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git reset -q --hard )
+  printf 'using UnityEngine;\npublic class Old : MonoBehaviour {}\n' > "$P/Assets/Scripts/Odd.cs"; ( cd "$P" && git add -A && git commit -q --no-verify -m odd )
+  printf 'using UnityEngine;\npublic class Old : MonoBehaviour { int x; }\n' > "$P/Assets/Scripts/Odd.cs"
+  hasnt "...a mismatch that was already there isn't blamed on an edit" "$(cli "$P" guard)" "Odd.cs"
+  ( cd "$P" && git reset -q --hard )
+  # renamed by deleting the script and writing a new one: the .meta is lost, and fix-guid puts it back
+  ( cd "$P" && sed 's/Spawner/LevelSpawner/g' Assets/Scripts/Spawner.cs > Assets/Scripts/LevelSpawner.cs && rm Assets/Scripts/Spawner.cs Assets/Scripts/Spawner.cs.meta )
+  has  "a rename by delete + new file is recognised"   "$(cli "$P" guard)" "was renamed to \`Assets/Scripts/LevelSpawner.cs\` without its .meta"
+  cli "$P" fix-guid Assets/Scripts/LevelSpawner.cs >/dev/null
+  has  "fix-guid restores the old guid for it"         "$(cat "$P/Assets/Scripts/LevelSpawner.cs.meta")" "66666666666666666666666666666666"
+  ( cd "$P" && git reset -q --hard && git clean -qfd Assets )
+  # a git worktree without Library/ borrows the main checkout's package cache
+  mkdir -p "$P/Library/PackageCache/com.unity.ugui@abc123/Runtime"
+  printf 'fileFormatVersion: 2\nguid: 99999999999999999999999999999999\n' > "$P/Library/PackageCache/com.unity.ugui@abc123/Runtime/Button.cs.meta"
+  touch "$P/Library/PackageCache/com.unity.ugui@abc123/Runtime/Button.cs"
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Btn\n  m_Component:\n  - component: {fileID: 3}\n  - component: {fileID: 2}\n  m_IsActive: 1\n--- !u!4 &3\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Father: {fileID: 0}\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: 99999999999999999999999999999999, type: 3}\n' > "$P/Assets/Prefabs/Btn.prefab"
+  ( cd "$P" && git add Assets && git commit -qm btn --no-verify && git worktree add -q --detach "$P.wt" HEAD )
+  has  "worktree: package scripts get their names"     "$(cli "$P.wt" scene Btn)" "Btn: Button"
+fi
+
+# ---------------------------------------------------------------- third real project: vendor packs, big content, old-style calls
+
+section "bigproject"
+if ! skip; then
+  P=$(new_project bigproject)
+  # an Asset Store pack: a readme and a demo folder
+  mkdir -p "$P/Assets/Toon FX/Demo" "$P/Assets/Toon FX/Scripts" "$P/Assets/Content/Props"
+  printf 'readme\n' > "$P/Assets/Toon FX/Readme.txt"
+  printf 'using UnityEngine;\npublic class FxSpin : MonoBehaviour {}\n' > "$P/Assets/Toon FX/Scripts/FxSpin.cs"
+  # content prefabs: many in one folder with the same script
+  printf 'using UnityEngine;\nusing UnityEngine.EventSystems;\npublic class Prop : MonoBehaviour, IPointerDownHandler {\n  public float maxSize = 100f;\n  void Update() {\n#if UNITY_IOS\n    float s = Mathf.Clamp(1f, 0f, maxSize);\n#endif\n  }\n  public void OnPointerDown(PointerEventData e) {}\n}\n' > "$P/Assets/Scripts/Prop.cs"
+  printf 'fileFormatVersion: 2\nguid: abababababababababababababababab\n' > "$P/Assets/Scripts/Prop.cs.meta"
+  for n in 1 2 3 4 5 6; do
+    printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Prop%s\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: abababababababababababababababab, type: 3}\n  maxSize: 20\n' $n > "$P/Assets/Content/Props/Prop$n.prefab"
+    printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000a%03d\n' $n > "$P/Assets/Content/Props/Prop$n.prefab.meta"
+  done
+  mkdir -p "$P/Library/PackageCache"   # Unity has opened it: package assets are known, so missing scripts can be told
+  ( cd "$P" && git add -A && git commit -qm content )
+  # AI commits made before the kit came had no checks to skip
+  ( cd "$P" && echo '// x' >> Assets/Scripts/Util.cs && git commit -qam "$(printf 'old work\n\nAI-Agent: Claude Code (test)')" )
+  install_kit "$P"
+  has  "a fresh install finds vendor packs (readme + demo)" "$(cat "$P/.ai/config")" "THIRD_PARTY=Assets/Toon FX"
+  has  "...and says so"                                "$(cat "$P.install.log")" "look like Asset Store packs"
+  hasnt "...and leaves them out of coverage"           "$(cli "$P" coverage)" "FxSpin.cs"
+  hasnt "AI commits from before the kit aren't reported as skipping checks" "$(cli "$P" brief)" "old work"
+  ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  hasnt "...also once the kit is committed"            "$(cli "$P" brief)" "old work"
+  ( cd "$P" && echo '// y' >> Assets/Scripts/Util.cs && git commit -qam "$(printf 'new work
+
+AI-Agent: Claude Code (test)')" --no-verify )
+  has  "...while later AI commits without an entry are" "$(cli "$P" brief)" "new work"
+  ( cd "$P" && git reset -q --hard HEAD~1 )
+  # the facts: same-script prefabs in one folder are one line; long prefab lists are counted by folder
+  f="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "facts group content prefabs"                   "$f" "\`Assets/Content/Props/\`: 6 prefabs (e.g."
+  hasnt "...instead of one line each"                  "$f" "\`Assets/Content/Props/Prop4.prefab\`"
+  # a second run reuses the per-file cache; a changed prefab is read again
+  [ -f "$P/.ai/.state/facts-cache.json" ] && ok "facts keep a per-file cache" || bad "facts keep a per-file cache"
+  printf '  extra: 1\n' >> "$P/Assets/Content/Props/Prop6.prefab"
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Odd\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd, type: 3}\n' > "$P/Assets/Content/Odd.prefab"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000b001\n' > "$P/Assets/Content/Odd.prefab.meta"
+  python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null
+  has  "...and still sees new problems (a missing script)" "$(cat "$P/.ai/generated/unity-facts.md")" "Assets/Content/Odd.prefab"
+  rm "$P/Assets/Content/Odd.prefab" "$P/Assets/Content/Odd.prefab.meta"; ( cd "$P" && git checkout -q -- . )
+  # refs knows the methods Unity calls itself
+  has  "refs: a MonoBehaviour message"                 "$(cli "$P" refs Prop.Update)" "Unity calls \`Update\` itself"
+  has  "refs: an EventSystem handler"                  "$(cli "$P" refs Prop.OnPointerDown)" "through \`IPointerDownHandler\`"
+  has  "refs: a member the class doesn't declare"      "$(cli "$P" refs Prop.OnMouseDrag)" "don't declare \`OnMouseDrag\`"
+  # a field used inside an #if block in a method isn't "inside an #if block"
+  perl -pi -e 's/\bmaxSize\b/sizeMax/g' "$P/Assets/Scripts/Prop.cs"
+  out="$(cli "$P" fields check)"
+  has  "control: the renamed field is found"           "$out" "\`Prop.maxSize\` was renamed to \`sizeMax\`"
+  hasnt "...without a false #if note (only a use is inside #if)" "$out" "inside an #if block"
+  ( cd "$P" && git checkout -q -- . )
 fi
 
 # ---------------------------------------------------------------- summary

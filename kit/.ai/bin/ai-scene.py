@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (is_third_party, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -25,8 +25,7 @@ if not os.environ.get("AI_DOCS_DEBUG"):
     sys.excepthook = _one_line_errors
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")
-THIRD_PARTY = ("Assets/Plugins/", "Assets/GoogleMobileAds/", "Assets/UniWebView/", "Assets/TextMesh Pro/",
-               "Assets/ExternalDependencyManager/", "Assets/LevelPlay/", "Assets/IronSource/", "Assets/MaxSdk/")
+third_party = lambda p: is_third_party(ROOT, p)
 HIDDEN = {"Transform", "RectTransform", "CanvasRenderer"}          # on nearly every object: not listed
 LAYOUT = re.compile(r"^m_(Local(Position|Rotation|Scale|EulerAnglesHint)|AnchoredPosition|SizeDelta|Anchor(Min|Max)|"
                     r"Pivot|RootOrder|ConstrainProportionsScale)\b")
@@ -54,13 +53,17 @@ def index():
 
 
 def packages_known():
-    return (os.path.isdir(os.path.join(ROOT, "Library", "PackageCache"))
+    return (package_cache_dir(ROOT) is not None
             or not os.path.exists(os.path.join(ROOT, "Packages", "manifest.json")))
+
+
+def nice_path(p):   # Library/PackageCache/com.x@1a2b3c/... -> Packages/com.x/... (the cache folder name changes)
+    return re.sub(r"^Library/PackageCache/([^/@]+)@[^/]+/", r"Packages/\1/", p)
 
 
 def asset_desc(g):
     p = index().get(g)
-    if p: return f"`{p}`"
+    if p: return f"`{nice_path(p)}`"
     if BUILTIN_GUID.match(g) or g in REMAPPED_GUIDS: return "a built-in resource"
     return f"a deleted asset (guid `{g}`)" if packages_known() else f"asset guid `{g}`"
 
@@ -235,7 +238,7 @@ class Doc:
         if g in REMAPPED_GUIDS: return OLD_UI.get(sc.get("m_PathID"), "UI component"), "package"
         if g and g in index():
             p = index()[g]
-            return stem(p), ("project" if p.startswith("Assets/") and not p.startswith(THIRD_PARTY) else "package")
+            return stem(p), ("project" if p.startswith("Assets/") and not third_party(p) else "package")
         if not g: return "Missing script (empty slot)", "missing"
         return (f"Missing script (guid `{g}`)", "missing") if packages_known() else (f"script `{g}`", "package")
 
@@ -261,6 +264,13 @@ def self_root(doc, pi, m):
 
 
 # ================================================================ formatting values
+def addressable_guid(x):
+    """An Addressables AssetReference ({m_AssetGUID: ...}): its guid, "" when empty, None if x isn't one."""
+    if not isinstance(x, dict) or "m_AssetGUID" not in x: return None
+    g = str(x.get("m_AssetGUID") or "").strip()
+    return g if re.fullmatch(r"[0-9a-f]{32}", g) else ""
+
+
 def fmt(doc, x, depth=0):
     if isinstance(x, bool): return "true" if x else "false"
     if isinstance(x, (int, float)): return f"{x:g}" if isinstance(x, float) else str(x)
@@ -273,11 +283,14 @@ def fmt(doc, x, depth=0):
         return "none" if not i else doc.describe_local(i)
     if isinstance(x, dict):
         if "m_PersistentCalls" in x: return None
+        g = addressable_guid(x)
+        if g is not None: return (asset_desc(g) + " (Addressable)") if g else "none"
         if set(x) <= {"x", "y", "z", "w"} or set(x) == {"r", "g", "b", "a"}:
             return "(" + ", ".join(fmt(doc, x[k]) or "?" for k in x) + ")"
-        if depth >= 1: return "{…}"
+        if depth >= 2: return "{…}"
         parts = [f"{k} = {f}" for k, v in x.items() if (f := fmt(doc, v, depth + 1)) is not None]
-        return "{" + ", ".join(parts[:6]) + (", …" if len(parts) > 6 else "") + "}"
+        n = 6 if depth == 0 else 3
+        return "{" + ", ".join(parts[:n]) + (", …" if len(parts) > n else "") + "}"
     if isinstance(x, list):
         if not x: return "[]"
         items = [f for v in x[:4] if (f := fmt(doc, v, depth + 1)) is not None]
@@ -303,6 +316,7 @@ def events(doc, v, path=""):
                     if not cls and i in doc.obj and doc.obj[i][0] not in (1, 1001) and i not in doc.stub_inst:
                         cls = doc.comp_name(i)[0]
                     elif not cls and i in doc.obj and doc.obj[i][0] == 1: cls = "GameObject"
+                    elif not cls and i in doc.stub_inst: cls = stub_class(doc, i)
                 elif not i: where = "no object (empty target)"
                 mode = c.get("m_Mode")
                 arg = ""
@@ -317,6 +331,25 @@ def events(doc, v, path=""):
     elif isinstance(v, list):
         for x in v: out += events(doc, x, path)
     return out
+
+
+def stub_class(doc, i, depth=0):
+    """The class of an object inside a prefab instance (a stand-in in this file): from its script, else from the object
+    it stands for in the prefab (nested prefabs followed a few levels)."""
+    if i not in doc.obj: return ""
+    cid, t, v = doc.obj[i]
+    if cid == 1: return "GameObject"
+    if cid != 114: return t if t and t != "EditorExtension" else ""
+    name, kind = doc.comp_name(i)
+    if kind != "missing": return name
+    src = v.get("m_CorrespondingSourceObject") or v.get("m_PrefabParentObject") or {}
+    g = guid_of(src, doc.ext)
+    if depth > 3 or not g or g not in index(): return ""
+    pf = Doc.load(index()[g])
+    fid = src.get("m_PathID") if isinstance(src, dict) else None
+    if not pf or fid not in pf.obj: return ""
+    if pf.is_stub(fid): return stub_class(pf, fid, depth + 1)
+    return pf.comp_name(fid)[0] if pf.obj[fid][0] == 114 else pf.obj[fid][1]
 
 
 def nice_field(k):
@@ -349,8 +382,27 @@ def comp_lines(doc, cpid, own_path):
                 gs = [guid_of(i, doc.ext) for i in x]
                 if any(g and not BUILTIN_GUID.match(g) for g in gs):
                     vals.append(f"{nice_field(k)} = {fmt(doc, x)}")
-    if vals: lines.insert(0, f"{name}: " + ", ".join(vals))
+    if vals: lines.insert(0, f"{name}: " + ", ".join(same_values(vals)))
     return lines
+
+
+def same_values(vals):
+    """["a = X", "b = X", "c = X", "d = 1"] -> ["a, b, c = X", "d = 1"]: 3+ fields with the same long value are listed once."""
+    by = {}
+    for v in vals:
+        k, _, f = v.partition(" = ")
+        by.setdefault(f, []).append(k)
+    out, done = [], set()
+    for v in vals:
+        k, _, f = v.partition(" = ")
+        if f in done: continue
+        ks = by[f]
+        if len(ks) >= 3 and len(f) > 12:
+            done.add(f)
+            out.append((", ".join(ks) if len(ks) <= 4 else ", ".join(ks[:3]) + f" and {len(ks) - 3} more") + f" = {f}")
+        else:
+            out.append(v)
+    return out
 
 
 def override_lines(doc, pi):
@@ -517,6 +569,7 @@ def swapped(g):
     return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))
 
 
+UNITY_BASES = {"MonoBehaviour", "ScriptableObject", "StateMachineBehaviour", "NetworkBehaviour"}   # file name = class name
 CLASS_DECL = re.compile(r"\b(?:class|struct|interface)\s+(\w+)(?:\s*<[^>{]*>)?\s*(?::\s*([\w.<>, ]+?))?\s*(?:where\b[^{]*)?\{")
 
 
@@ -588,6 +641,8 @@ def obj_label(doc, pid):
 
 def pptr_sites(x, path, out):
     if is_pptr(x): out.append((path, x)); return
+    g = addressable_guid(x)
+    if g: out.append((path, {"m_FileID": 0, "m_PathID": 0, "guid": g, "addressable": 1})); return
     if isinstance(x, dict):
         for k, v in x.items():
             if k in ("m_CorrespondingSourceObject", "m_PrefabAsset", "m_PrefabParentObject", "m_PrefabInternal",
@@ -761,7 +816,8 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             for field, pp in ([] if calls_only else doc_sites(doc, pid)):
                 if field == "m_Script": continue
                 if guid_of(pp, doc.ext) in guids:
-                    add("Referenced by fields" if scene_like else "Other assets", f"`{f}`: {obj_label(doc, pid)}.{field}")
+                    add("Referenced by fields" if scene_like else "Other assets", f"`{f}`: {obj_label(doc, pid)}.{field}"
+                        + (" (Addressable reference: loaded at runtime)" if pp.get("addressable") else ""))
                     found = True
             if cls and not member:
                 for field, where, c, m, arg, tid in doc_events(doc, pid):
@@ -820,6 +876,49 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             for h in code_hits(src, r'"(?:[^"\n]*/)?%s(?:\.\w+)?"' % re.escape(s)): add("Code (by name in a string)", h)
 
     return sections
+
+
+# Methods Unity calls by name, so no scene, prefab or code mentions them
+MB_MESSAGES = set("""Awake Start Update LateUpdate FixedUpdate OnEnable OnDisable OnDestroy OnValidate Reset OnGUI
+OnApplicationPause OnApplicationFocus OnApplicationQuit OnBecameVisible OnBecameInvisible OnDrawGizmos OnDrawGizmosSelected
+OnTriggerEnter OnTriggerStay OnTriggerExit OnTriggerEnter2D OnTriggerStay2D OnTriggerExit2D OnCollisionEnter OnCollisionStay
+OnCollisionExit OnCollisionEnter2D OnCollisionStay2D OnCollisionExit2D OnControllerColliderHit OnJointBreak OnJointBreak2D
+OnMouseDown OnMouseUp OnMouseUpAsButton OnMouseEnter OnMouseExit OnMouseOver OnMouseDrag OnAnimatorMove OnAnimatorIK
+OnParticleCollision OnParticleTrigger OnParticleSystemStopped OnRenderObject OnWillRenderObject OnPreRender OnPostRender
+OnPreCull OnRenderImage OnTransformParentChanged OnTransformChildrenChanged OnRectTransformDimensionsChange
+OnCanvasGroupChanged OnBeforeTransformParentChanged OnDidApplyAnimationProperties OnAudioFilterRead""".split())
+SO_MESSAGES = {"Awake", "OnEnable", "OnDisable", "OnDestroy", "OnValidate", "Reset"}
+SMB_MESSAGES = {"OnStateEnter", "OnStateExit", "OnStateUpdate", "OnStateMove", "OnStateIK", "OnStateMachineEnter",
+                "OnStateMachineExit"}
+HANDLERS = {"OnPointerDown": "IPointerDownHandler", "OnPointerUp": "IPointerUpHandler", "OnPointerClick": "IPointerClickHandler",
+            "OnPointerEnter": "IPointerEnterHandler", "OnPointerExit": "IPointerExitHandler", "OnPointerMove": "IPointerMoveHandler",
+            "OnBeginDrag": "IBeginDragHandler", "OnDrag": "IDragHandler", "OnEndDrag": "IEndDragHandler", "OnDrop": "IDropHandler",
+            "OnInitializePotentialDrag": "IInitializePotentialDragHandler", "OnScroll": "IScrollHandler",
+            "OnSelect": "ISelectHandler", "OnDeselect": "IDeselectHandler", "OnUpdateSelected": "IUpdateSelectedHandler",
+            "OnMove": "IMoveHandler", "OnSubmit": "ISubmitHandler", "OnCancel": "ICancelHandler",
+            "OnBeforeSerialize": "ISerializationCallbackReceiver", "OnAfterDeserialize": "ISerializationCallbackReceiver"}
+
+
+def unity_caller(cls, member, src, decl, bases):
+    """How Unity itself calls this method (by name or through an interface), or None."""
+    chain = [cls] + ancestry(cls, bases)
+    if member in HANDLERS:
+        iface = HANDLERS[member]
+        for c in chain:
+            f = decl.get(c)
+            if f and re.search(r"\bclass\s+" + re.escape(c) + r"\b[^{]*\b" + iface + r"\b", strip_comments(src.get(f, ""))):
+                who = "Unity's EventSystem" if iface.startswith("I") and "Serialization" not in iface else "Unity"
+                return (f"{who} calls `{member}` through `{iface}` (declared by `{c}`), so nothing names it: it runs on every "
+                        f"object the class is attached to (`bash .ai/bin/ai-log.sh refs {cls}`).")
+    kinds = [("MonoBehaviour", MB_MESSAGES), ("NetworkBehaviour", MB_MESSAGES), ("ScriptableObject", SO_MESSAGES),
+             ("StateMachineBehaviour", SMB_MESSAGES)]
+    for base, names in kinds:
+        if base in chain and member in names:
+            return (f"Unity calls `{member}` itself (a {base} message), so nothing names it: it runs on every "
+                    + ("asset of the class" if base == "ScriptableObject" else "state that has it" if base == "StateMachineBehaviour"
+                       else "enabled component of the class") + f" (`bash .ai/bin/ai-log.sh refs {cls}`). "
+                    "Renaming it means Unity no longer calls it.")
+    return None
 
 
 def refs(args):
@@ -883,8 +982,18 @@ def refs(args):
 
     sections = find_uses(files, src, decl, guids, family, cls, member, target_path, guid)
 
+    if member:
+        chain = [cls] + ancestry(cls, bases)
+        if not any(re.search(r"\b" + re.escape(member) + r"\b", no_strings(src.get(decl.get(c), "")))
+                   for c in chain if decl.get(c)):
+            print(f"\nNote: `{cls}` and its base classes in the project don't declare `{member}` (check the name; "
+                  "it may come from a Unity or package base class).")
+    caller = unity_caller(cls, member, src, decl, bases) if member else None
+    if caller: print("\n" + caller)
     shown = print_sections(sections)
-    if not shown:
+    if not shown and caller:
+        print("\nNothing else in the project's scenes, prefabs, assets, settings or code refers to it.")
+    elif not shown:
         print("\nNothing in the project's scenes, prefabs, assets, settings or code refers to it."
               + (" Code can still reach it by a name built at runtime." if target_path else ""))
     if not packages_known():
@@ -960,6 +1069,33 @@ def target_file(path, staged):
     if staged: return git_file(f":./{path}")
     try: return open(os.path.join(ROOT, path), "rb").read()
     except OSError: return None
+
+
+def match_moves(deleted, added, staged):
+    """{new path: old path} for files that look moved or renamed: the same file name, or (a script, scene, prefab or
+    other text asset renamed by deleting it and writing a new file) nearly the same content, with the old name
+    replaced by the new one."""
+    import difflib
+    out, claimed = {}, set()
+    for p in deleted:
+        same = [a for a in added if os.path.basename(a) == os.path.basename(p) and a not in claimed]
+        if len(same) == 1: out[same[0]] = p; claimed.add(same[0])
+    for p in deleted:
+        if p in out.values(): continue
+        ext = os.path.splitext(p)[1]
+        cands = [a for a in added if a not in claimed and os.path.splitext(a)[1] == ext]
+        old = head_file(p) if cands else None
+        if not old or len(old) > 300_000 or b"\0" in old[:4096]: continue
+        best, score = None, 0.0
+        for a in cands:
+            new = target_file(a, staged)
+            if not new or len(new) > 300_000: continue
+            o = old.replace(stem(p).encode(), stem(a).encode()).decode("utf-8", "replace").split("\n")
+            r = difflib.SequenceMatcher(None, o, new.decode("utf-8", "replace").split("\n"), autojunk=False)
+            q = r.ratio() if r.quick_ratio() >= 0.6 else 0.0
+            if q > score: best, score = a, q
+        if best and score >= 0.6: out[best] = p; claimed.add(best)
+    return out
 
 
 def meta_guid_of(data):
@@ -1072,16 +1208,16 @@ def analyse_guard(staged=False):
         if g: head_guid[p] = g
 
     # ---- .meta files
-    moved_from = {}
-    for p in deleted:
-        g = head_guid.get(p)
-        if not g or g in now_guids: continue   # moved together with its .meta (the guid is still there)
-        same = [a for a in added if os.path.basename(a) == os.path.basename(p)]
-        if len(same) == 1: moved_from[same[0]] = p
+    moved_from = match_moves([p for p in deleted if head_guid.get(p) and head_guid[p] not in now_guids],
+                             # (moved together with its .meta, the guid is still there: nothing to pair)
+                             [a for a in added if not (os.path.exists(os.path.join(ROOT, a + ".meta")) and
+                                                       meta_guid_of(target_file(a + ".meta", staged)) in head_guid.values())],
+                             staged)
     for new, old in sorted(moved_from.items()):
         if f"{old} (moved)" in accepted or new in accepted: continue
         cur = meta_guid_of(target_file(new + ".meta", staged))
-        problems.append(f"`{old}` was moved to `{new}` without its .meta file, so it " +
+        verb = "moved" if os.path.basename(old) == os.path.basename(new) else "renamed"
+        problems.append(f"`{old}` was {verb} to `{new}` without its .meta file, so it " +
                         ("has no .meta yet: Unity will give it a new guid" if not cur else f"got a new guid (`{cur}` instead of `{head_guid[old]}`)") +
                         " and every scene, prefab and asset that used it loses the reference. "
                         f"Fix: `bash .ai/bin/ai-log.sh fix-guid {new}` (puts the old guid back). Move files with their .meta next time (`git mv` both).")
@@ -1131,6 +1267,9 @@ def analyse_guard(staged=False):
     # ---- deleted assets that are still used
     for p in sorted(deleted):
         g = head_guid.get(p)
+        if g and idx.get(g) == p and not p.endswith("/") and p + ".meta" not in st:   # its .meta was left behind
+            notes.append(f"`{p}` was deleted but its `.meta` is still there; delete it too (`git rm \"{p}.meta\"`).")
+            now_guids.discard(g)
         if not g or g in now_guids or p in moved_from.values() or p in accepted: continue
         GONE[g] = stem(p)
         s_, d_, b_ = code()
@@ -1147,6 +1286,28 @@ def analyse_guard(staged=False):
                         + "\n".join(lines[:15]) + (f"\n    - …and {len(lines) - 15} more" if len(lines) > 15 else "") +
                         f"\n  Restore it (`git checkout HEAD -- \"{p}\" \"{p}.meta\"`), or remove these uses first. If they should break: "
                         f"`bash .ai/bin/ai-log.sh guard accept {p}`.")
+
+    # ---- a MonoBehaviour or ScriptableObject whose file is named differently: Unity can't load it
+    cs_new = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
+    if cs_new:
+        if not files: files = project_files()
+        s_, d_, b_ = code()
+        for p in sorted(cs_new):
+            text = (target_file(p, staged) or b"").decode("utf-8", "replace")
+            classes = [m.group(1) for m in CLASS_DECL.finditer(strip_comments(text))]
+            if stem(p) in classes or p in accepted: continue
+            if st[p] == "M" and stem(p) not in [m.group(1) for m in CLASS_DECL.finditer(
+                    strip_comments((head_file(p) or b"").decode("utf-8", "replace")))]: continue   # already so before
+            bad = [(c, next(b for b in ancestry(c, b_) if b in UNITY_BASES)) for c in classes
+                   if UNITY_BASES & set(ancestry(c, b_))
+                   and not re.search(r"\babstract\s+(?:\w+\s+)*class\s+" + c + r"\b", text)
+                   and not re.search(r"\bclass\s+" + c + r"\s*<", text)]
+            if not bad: continue
+            c, b = bad[0]
+            problems.append(f"`{p}` declares `{c}` (a {b}), but the file is named `{stem(p)}.cs`. Unity needs the file "
+                            "name to match the class: objects that use it show \"The associated script can not be loaded\", "
+                            f"and it can't be added to objects. Rename the class to `{stem(p)}`, or the file to `{c}.cs` "
+                            "(move its .meta with it).")
 
     # ---- methods renamed or removed while saved data still calls them
     cs = [p for p, c in st.items() if c == "M" and p.endswith(".cs")]
@@ -1271,9 +1432,12 @@ def calls(args):
         names = {c for c, _ in fam}
         anim_ok = old not in declared
         bin_files = []
+        summ = scanned(files)   # which methods each file calls by name: open only the files that call `old`
         for f in files:
             ext = os.path.splitext(f)[1]
             if not (ext in SERIALIZED or f.endswith(".meta")): continue
+            sm = summ.get(f)
+            if sm is not None and "x" not in sm and old not in sm.get("m", ()): continue
             try: data = open(os.path.join(ROOT, f), "rb").read()
             except OSError: continue
             if old.encode() not in data: continue
@@ -1357,11 +1521,12 @@ def restore_guid(path):
         print(f"`{path}` doesn't exist."); return 1
     meta = os.path.join(ROOT, path + ".meta")
     want, source = meta_guid_of(head_file(path + ".meta")), path
-    if not want:   # moved: the deleted file with the same name had the guid
+    if not want:   # moved or renamed: the deleted file of the same name, or with nearly the same content, had the guid
         st = changes(False)
-        cands = [p for p, c in st.items() if c == "D" and not p.endswith(".meta") and os.path.basename(p) == os.path.basename(path)]
-        if len(cands) == 1:
-            want, source = meta_guid_of(head_file(cands[0] + ".meta")), cands[0]
+        gone = [p for p, c in st.items() if c == "D" and not p.endswith(".meta")]
+        src_ = match_moves(gone, [path], False).get(path)
+        if src_:
+            want, source = meta_guid_of(head_file(src_ + ".meta")), src_
     if not want:
         print(f"No earlier guid for `{path}` in the last commit (not there, and no deleted file of the same name)."); return 1
     cur = open(meta, "rb").read() if os.path.exists(meta) else None
@@ -1435,7 +1600,7 @@ def list_missing():
     src, decl, bases = code_index(files)
     missing = {}
     for f in files:
-        if not f.endswith((".unity", ".prefab")) or f.startswith(THIRD_PARTY): continue
+        if not f.endswith((".unity", ".prefab")) or third_party(f): continue
         doc = Doc.load(f)
         if not doc: continue
         for pid in doc.order:
