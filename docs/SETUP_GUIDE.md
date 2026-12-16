@@ -326,7 +326,7 @@ UNITY_START_WAIT=12
 `IGNORE_CHANGES` lists files that never need a changelog entry, because Unity, the package manager or an SDK rewrites them on its own. Comma-separated globs; `*` also matches across folders:
 
 ```ini
-IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
+IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml,Assets/AddressableAssetsData/link.xml,Assets/AddressableAssetsData/*/addressables_content_state.bin
 ```
 
 `THIRD_PARTY` adds folders whose scripts and prefabs aren't the project's own (left out of map coverage and `unity-facts.md`): a path from `Assets/` or a folder name, comma-separated. Folders named like `Plugins`, `Third Party…`, `Vendor`, `AssetStore…`, `Samples` or a known SDK, right under `Assets/` or one level down, are left out already.
@@ -377,6 +377,7 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh refs <path, name, Class or Class.Method>` | Everything that uses it: where it's attached, fields and button calls in scenes and prefabs, prefab instances, Build Settings, Addressables, animation events, other assets and code |
 | `bash .ai/bin/ai-log.sh guard` | What the current change breaks: `.meta` files deleted or given a new guid, files moved without their `.meta`, deleted assets still in use, renamed or removed methods still called by buttons or animation events. `guard accept <path or Class.Method>` if they should break |
 | `bash .ai/bin/ai-log.sh calls apply` / `calls rename <Class.Old> <New>` | Rename the saved button and animation-event calls of a renamed method (binary files through the Unity Editor) |
+| `bash .ai/bin/ai-log.sh anims apply` | Re-bind animation clips to GameObjects that were renamed or moved (binary clips through the Unity Editor) |
 | `bash .ai/bin/ai-log.sh fix-guid [<asset> \| <missing guid> <script>]` | Without arguments: list missing scripts and the script each one probably is. With an asset: put its old guid back. With a guid and a script: repoint the missing scripts to it |
 | `bash .ai/bin/ai-log.sh edit <scene or prefab> <operation> ...` | Change a scene or prefab through the Unity Editor: `set`, `wire`, `unwire`, `add-component`, `remove-component`, `create`, `delete`, `active`, `rename`. `edit status` lists queued edits |
 | `bash .ai/bin/ai-log.sh brief` | The session summary (for tools without hooks) |

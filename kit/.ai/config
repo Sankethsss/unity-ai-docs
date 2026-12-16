@@ -9,7 +9,7 @@ REQUIRE_LOG_FOR=ai
 # Files that the Unity Editor, the package manager or SDK resolvers rewrite on their own. Changes to them
 # never need a changelog entry (Stop hooks, verify and the commit check skip them). Comma-separated globs;
 # * also matches across folders, e.g. Assets/*/Editor/*Versions.json
-IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml
+IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml,Assets/AddressableAssetsData/link.xml,Assets/AddressableAssetsData/*/addressables_content_state.bin
 
 # Unity Editor bridge (Packages/com.ai-docs.bridge): reports compile errors to agents, refreshes scripts in the
 # background and applies field migrations. yes = install.sh adds/updates it, no = leave it out (and keep it out).

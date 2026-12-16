@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (is_third_party, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -65,6 +65,8 @@ def asset_desc(g):
     p = index().get(g)
     if p: return f"`{nice_path(p)}`"
     if BUILTIN_GUID.match(g) or g in REMAPPED_GUIDS: return "a built-in resource"
+    was = deleted_assets(ROOT).get(g)
+    if was: return f"a deleted asset (was `{was}`)"
     return f"a deleted asset (guid `{g}`)" if packages_known() else f"asset guid `{g}`"
 
 
@@ -88,9 +90,14 @@ class Doc:
             except (OSError, ValueError): cls._cache[path] = None
         return cls._cache[path]
 
-    def __init__(s, path):
+    @classmethod
+    def from_bytes(cls, path, data):   # a version of the file that isn't on disk (the last commit, the index)
+        if not data: raise ValueError("no data")
+        return Doc(path, data)
+
+    def __init__(s, path, data=None):
         s.file = path
-        data = open(os.path.join(ROOT, path), "rb").read()
+        if data is None: data = open(os.path.join(ROOT, path), "rb").read()
         s.binary = data[:1] != b"%"
         res = read_objects(data)
         if not res: raise ValueError("unreadable")
@@ -235,11 +242,13 @@ class Doc:
         if cid != 114: return t, "builtin"
         sc = v.get("m_Script") or {}
         g = guid_of(sc, s.ext)
+        if fsm_of(v): return "PlayMakerFSM", "package"
         if g in REMAPPED_GUIDS: return OLD_UI.get(sc.get("m_PathID"), "UI component"), "package"
         if g and g in index():
             p = index()[g]
             return stem(p), ("project" if p.startswith("Assets/") and not third_party(p) else "package")
         if not g: return "Missing script (empty slot)", "missing"
+        if g in KNOWN_PACKAGE_SCRIPTS: return KNOWN_PACKAGE_SCRIPTS[g], "package"
         return (f"Missing script (guid `{g}`)", "missing") if packages_known() else (f"script `{g}`", "package")
 
     def describe_local(s, i):
@@ -357,11 +366,56 @@ def nice_field(k):
     return k[2].lower() + k[3:] if k.startswith("m_") and len(k) > 2 else k
 
 
+# ---------------------------------------------------------------- PlayMaker state machines (visual scripting)
+FIND_ACTIONS = {"FindChild", "GetChild", "FindGameObject", "FindClosest", "GetChildNum", "FindChildByName"}
+
+
+def fsm_of(v):
+    f = v.get("fsm") if isinstance(v, dict) else None
+    return f if isinstance(f, dict) and isinstance(f.get("states"), list) else None
+
+
+def short_type(n): return re.split(r"[.+]", str(n))[-1]
+
+
+def fsm_strings(state):
+    ad = state.get("actionData") or {}
+    out = [x.get("value") for x in (ad.get("fsmStringParams") or []) if isinstance(x, dict)]
+    out += list(ad.get("stringParams") or [])
+    return [str(x) for x in out if x not in (None, "")]
+
+
+def fsm_lines(f, max_states=25):
+    """A PlayMaker state machine, readably: its states with their actions and transitions."""
+    states = [x for x in f["states"] if isinstance(x, dict)]
+    ev = [e.get("name") for e in (f.get("events") or []) if isinstance(e, dict) and str(e.get("isSystemEvent")) != "1"]
+    var = []
+    for k, lst in (f.get("variables") or {}).items():
+        if k.endswith("Variables") and isinstance(lst, list):
+            var += [f"{x.get('name')} ({k[:-9]})" for x in lst if isinstance(x, dict) and x.get("name")]
+    head = (f"state machine `{f.get('name')}`: starts in `{f.get('startState')}`, {len(states)} state(s)"
+            + (f"; events: " + ", ".join(f"`{e}`" for e in ev[:12]) + (" …" if len(ev) > 12 else "") if ev else "")
+            + (f"; variables: " + ", ".join(var[:10]) + (" …" if len(var) > 10 else "") if var else ""))
+    out = [head]
+    for g in f.get("globalTransitions") or []:
+        if isinstance(g, dict): out.append(f"  ◦ any state: `{(g.get('fsmEvent') or {}).get('name')}` → `{g.get('toState')}`")
+    for st in states[:max_states]:
+        acts = [short_type(a) for a in ((st.get("actionData") or {}).get("actionNames") or [])]
+        strs = [" ".join(x.split()) for x in fsm_strings(st) if len(x) <= 40 and x.strip()][:4]
+        tr = [f"`{(t.get('fsmEvent') or {}).get('name')}` → `{t.get('toState')}`" for t in st.get("transitions") or [] if isinstance(t, dict)]
+        out.append(f"  ◦ `{st.get('name')}`" + (": " + ", ".join(acts) if acts else "")
+                   + (" (" + ", ".join(f'"{x}"' for x in strs) + ")" if strs else "") + (" | " + "; ".join(tr) if tr else ""))
+    if len(states) > max_states: out.append(f"  ◦ …and {len(states) - max_states} more states")
+    return out
+
+
 def comp_lines(doc, cpid, own_path):
     """Detail lines for one component: its saved values worth knowing."""
     cid, t, v = doc.obj[cpid]
     name, kind = doc.comp_name(cpid)
     lines = []
+    f = fsm_of(v)
+    if f: return [f"{name}: " + l if i == 0 else l for i, l in enumerate(fsm_lines(f))]
     for field, where, cls, meth, arg, _ in events(doc, v):
         on = "" if where == f"`{own_path}`" else f" on {where}"
         lines.append(f"{name}.{nice_field(field)} → {cls}.{meth}({arg}){on}")
@@ -408,10 +462,11 @@ def same_values(vals):
 def override_lines(doc, pi):
     g = doc.prefab_of(pi)
     pf = Doc.load(index()[g]) if g in index() else None
-    shown, layout, order, calls, parts = [], 0, [], {}, {}
+    shown, layout, order, calls, parts, fsm_ov = [], 0, [], {}, {}, 0
     for m in doc.mods(pi):
         pp = str(m.get("propertyPath", ""))
         if LAYOUT.match(pp): layout += 1; continue
+        if re.match(r"^(?:.*\.)?fsm\.", pp): fsm_ov += 1; continue   # PlayMaker's internal state machine data
         if pp in ("m_Name", "m_IsActive") and self_root(doc, pi, m): continue
         t = (m.get("target") or {}).get("m_PathID")
         where = ""
@@ -448,6 +503,7 @@ def override_lines(doc, pi):
     if shown:
         out.append("overrides: " + "; ".join(shown[:12]) + (f"; …and {len(shown) - 12} more" if len(shown) > 12 else ""))
     if layout: out.append(f"{layout} position/size override{'s' if layout != 1 else ''} not shown")
+    if fsm_ov: out.append(f"{fsm_ov} override{'s' if fsm_ov != 1 else ''} of the PlayMaker state machine not shown (open it in PlayMaker to see them)")
     return out
 
 
@@ -570,7 +626,7 @@ def swapped(g):
 
 
 UNITY_BASES = {"MonoBehaviour", "ScriptableObject", "StateMachineBehaviour", "NetworkBehaviour"}   # file name = class name
-CLASS_DECL = re.compile(r"\b(?:class|struct|interface)\s+(\w+)(?:\s*<[^>{]*>)?\s*(?::\s*([\w.<>, ]+?))?\s*(?:where\b[^{]*)?\{")
+CLASS_DECL = re.compile(r"\b(?:class|struct|interface)\s+(\w+)(?:\s*<[^>{]*>)?\s*(?::\s*([\w.<>,\s]+?))?\s*(?:where\b[^{]*)?\{")   # base list may span lines
 
 
 def strip_comments(t):
@@ -582,7 +638,7 @@ def code_index(files):
     src, decl, bases = {}, {}, {}
     for f in files:
         if not f.endswith(".cs"): continue
-        try: src[f] = open(os.path.join(ROOT, f), encoding="utf-8", errors="replace").read()
+        try: src[f] = read_code(os.path.join(ROOT, f))
         except OSError: continue
         for m in CLASS_DECL.finditer(strip_comments(src[f])):
             decl.setdefault(m.group(1), f)
@@ -663,7 +719,7 @@ def string_sites(x, path, want, out):
         for v in x: string_sites(v, path, want, out)
 
 
-ORDER = ["Attached to", "Prefab instances", "Referenced by fields", "UnityEvent calls (Inspector-wired, e.g. buttons)",
+ORDER = ["Attached to", "PlayMaker state machines", "Prefab instances", "Referenced by fields", "UnityEvent calls (Inspector-wired, e.g. buttons)",
          "Scene name in saved data", "Build Settings", "Addressables", "Resources", "Animation events",
          "ScriptableObject assets of this class", "Other assets", "Import settings of other assets", "Code",
          "Code (by name in a string)"]
@@ -743,6 +799,7 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             hit_guid = not guids.keys().isdisjoint(s.get("g", ()))
             hit_name = False
             hit_cls = not class_set.isdisjoint(s.get("t", ()))
+            hit_pm = bool(cls) and not member and not class_set.isdisjoint(s.get("p", ()))
             hit_meth = bool(member) and member in s.get("m", ())
             if calls_only and not (s.get("m") and (hit_guid or hit_cls)): continue
         else:
@@ -754,9 +811,10 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
             hit_guid = any(n in data for n in needles)
             hit_name = bool(scene_name) and scene_name.encode() in data and not is_meta
             hit_cls = bool(class_names) and any(c in data for c in class_names)
+            hit_pm = bool(cls) and not member and b"actionNames:" in data and hit_cls
             hit_meth = bool(meth) and meth in data
         anim = ext in (".anim", ".controller") or is_meta   # animation events name only the method
-        if not (hit_guid or hit_name or (member and hit_meth and (hit_guid or hit_cls or anim))): continue
+        if not (hit_guid or hit_name or hit_pm or (member and hit_meth and (hit_guid or hit_cls or anim))): continue
         data = read_bytes(f)
         if data is None: continue
         if is_meta:
@@ -773,6 +831,14 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
         for pid in doc.order:
             cid, t, v = doc.obj[pid]
             if doc.is_stub(pid): continue
+            f_ = fsm_of(v) if hit_pm else None
+            if f_:
+                sts = [st.get("name") for st in f_["states"] if isinstance(st, dict)
+                       and {short_type(a) for a in ((st.get("actionData") or {}).get("actionNames") or [])} & class_set]
+                if sts:
+                    add("PlayMaker state machines", f"`{f}`: {obj_label(doc, pid)} › state machine `{f_.get('name')}`, state"
+                        + ("s " if len(sts) > 1 else " ") + ", ".join(f"`{x}`" for x in sts[:8]) + (f" and {len(sts) - 8} more" if len(sts) > 8 else ""))
+                    found = True
             if member:
                 for field, where, c, m, arg, tid in doc_events(doc, pid):
                     tg = doc.comp_name(tid) if tid in doc.obj and doc.obj[tid][0] == 114 else None
@@ -863,7 +929,7 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
         users = {f for f, t in src.items() if any(re.search(r"\b%s\b" % re.escape(c), no_strings(t)) for c, _ in family)}
         for h in code_hits(src, r"\b%s\b" % re.escape(member), only=fam_files | users, strings=False): add("Code", h)
         for h in code_hits(src, r'"%s"|nameof\(\s*%s\s*\)' % (re.escape(member), re.escape(member)),
-                           only=set(src) - fam_files - users): add("Code (by name in a string)", h)
+                           only={f for f in src if not third_party(f)} - fam_files - users): add("Code (by name in a string)", h)
     elif cls:
         own = decl.get(cls)
         for c, _ in family:
@@ -873,7 +939,9 @@ def find_uses(files, src, decl, guids, family, cls=None, member=None, target_pat
     elif target_path:
         s = stem(target_path)
         if len(s) >= 3:
-            for h in code_hits(src, r'"(?:[^"\n]*/)?%s(?:\.\w+)?"' % re.escape(s)): add("Code (by name in a string)", h)
+            # a name in a string is weak evidence: only the project's own code counts (vendor code doesn't load its assets)
+            for h in code_hits(src, r'"(?:[^"\n]*/)?%s(?:\.\w+)?"' % re.escape(s), only={f for f in src if not third_party(f)}):
+                add("Code (by name in a string)", h)
 
     return sections
 
@@ -1062,13 +1130,54 @@ def git_file(spec):
 
 
 def head_file(path):
-    return git_file(f"{BASE}:./{path}")
+    d = git_file(f"{BASE}:./{path}")
+    return to_utf8(d) if path.endswith(".cs") else d
 
 
 def target_file(path, staged):
-    if staged: return git_file(f":./{path}")
-    try: return open(os.path.join(ROOT, path), "rb").read()
+    try: d = git_file(f":./{path}") if staged else open(os.path.join(ROOT, path), "rb").read()
     except OSError: return None
+    return to_utf8(d) if path.endswith(".cs") else d
+
+
+def res_key(p):   # Assets/.../Resources/UI/Icon.png -> "UI/Icon" (the path Resources.Load takes), or None
+    return os.path.splitext(p.split("/Resources/", 1)[1])[0] if p and "/Resources/" in p else None
+
+
+# Code that names an Animator parameter or state, or a method, in a string
+ANIM_CALL = (r'\b(?:SetTrigger|ResetTrigger|SetBool|GetBool|SetFloat|GetFloat|SetInteger|GetInteger|StringToHash|Play|'
+             r'PlayInFixedTime|CrossFade|CrossFadeInFixedTime)\s*\(\s*"(%s)"')
+STRING_CALL = (r'\b(?:Invoke|InvokeRepeating|CancelInvoke|IsInvoking|SendMessage|SendMessageUpwards|BroadcastMessage|'
+               r'StartCoroutine|StopCoroutine)\s*\(\s*"%s"')
+
+
+def controller_names(data):
+    """Parameter and state names in a text Animator controller (empty for binary or missing files)."""
+    if not data or data[:5] != b"%YAML": return set()
+    t = data.decode("utf-8", "replace")
+    names = set()
+    for m in re.finditer(r"^  m_AnimatorParameters:\n((?:  - .*\n|    .*\n)*)", t, re.M):
+        names |= set(re.findall(r"^  - m_Name: (.+)$", m.group(1), re.M))
+    for m in re.finditer(r"^--- !u!1102 &-?\d+\nAnimatorState:\n(?:  .*\n)*?  m_Name: (.+)$", t, re.M):
+        names.add(m.group(1))
+    return {n.strip() for n in names}
+
+
+def qualified_classes(text):
+    """namespace.Class for each class in a C# file (the first namespace applies to all of them)."""
+    t = strip_comments(text)
+    ns = re.search(r"^\s*namespace\s+([\w.]+)", t, re.M)
+    pre = ns.group(1) + "." if ns else ""
+    return {pre + m.group(1) for m in re.finditer(r"\bclass\s+(\w+)", t)}
+
+
+def dl1(a, b):   # one edit apart: a letter added, removed, changed, or two neighbours swapped
+    if a == b or abs(len(a) - len(b)) > 1: return False
+    if len(a) == len(b):
+        d = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(d) == 1 or (len(d) == 2 and d[1] == d[0] + 1 and a[d[0]] == b[d[1]] and a[d[1]] == b[d[0]])
+    if len(a) > len(b): a, b = b, a
+    return any(b[:i] + b[i + 1:] == a for i in range(len(b)))
 
 
 def match_moves(deleted, added, staged):
@@ -1170,6 +1279,123 @@ def changes(staged):
         for f in (git_out("ls-files", "--others", "--exclude-standard", "--", "Assets") or "").splitlines():
             st[f] = "A"
     return st
+
+
+FIND_CALL = r'\b(?:GameObject\.Find|Find|FindChild|FindDeepChild)\s*\(\s*"(?:[^"]*/)?%s(?:/[^"]*)?"'
+ANIM_FIXES = []   # clips to re-bind, found by the guard: {"clip", "from", "to", "file"}
+_ctrl_clips, _clip_binds = {}, {}
+
+
+def controller_clips(g, depth=0):
+    """The clips an Animator controller (or override controller) can play."""
+    p = index().get(g)
+    if not p or depth > 3: return []
+    if p.endswith(".anim"): return [p]
+    if not p.endswith((".controller", ".overrideController")): return []
+    if p not in _ctrl_clips:
+        data = read_bytes(p) or b""
+        if data[:5] == b"%YAML": gs = {x.decode() for x in re.findall(rb"guid: ([0-9a-f]{32})", data)}
+        else:
+            try: gs = {x for x in (read_objects(data) or ([], []))[0] if x}
+            except Exception: gs = set()
+        out = []
+        for x in gs:
+            q = index().get(x)
+            if q and q.endswith(".anim"): out.append(q)
+            elif q and q.endswith(".controller") and p.endswith(".overrideController"): out += controller_clips(x, depth + 1)
+        _ctrl_clips[p] = sorted(set(out))
+    return _ctrl_clips[p]
+
+
+def clip_binds(clip):
+    if clip not in _clip_binds: _clip_binds[clip] = clip_bindings(read_bytes(clip) or b"")
+    return _clip_binds[clip]
+
+
+def animators_above(doc, node):
+    """[(node, clips)] for each GameObject above `node` with an Animator or (legacy) Animation component."""
+    out, a, seen = [], doc.parent(node), set()
+    while a and a not in seen:
+        seen.add(a)
+        clips = []
+        if a[0] == "go":
+            for c in doc.components(a):
+                cid, t, v = doc.obj[c]
+                if cid == 95: clips += controller_clips(guid_of(v.get("m_Controller") or {}, doc.ext))
+                elif cid == 111:
+                    for pp in [v.get("m_Animation")] + list(v.get("m_Animations") or []):
+                        clips += controller_clips(guid_of(pp or {}, doc.ext))
+        if clips: out.append((a, sorted(set(clips))))
+        a = doc.parent(a)
+    return out
+
+
+def object_moves(old, new):
+    """[(node, old path, new path)] of GameObjects and prefab instances renamed or moved to another parent; only the
+    topmost one when a whole branch moved."""
+    ch = {}
+    for pid, (cid, t, v) in new.obj.items():
+        if cid not in (1, 1001) or pid not in old.obj or old.obj[pid][0] != cid: continue
+        if cid == 1 and (new.is_stub(pid) or old.is_stub(pid)): continue
+        n = ("go" if cid == 1 else "pi", pid)
+        try:
+            if old.name(n) != new.name(n) or old.parent(n) != new.parent(n): ch[n] = (old.path(n), new.path(n))
+        except Exception:
+            continue
+    out = []
+    for n, (op, np_) in ch.items():
+        a, top = old.parent(n), True
+        while a:
+            if a in ch: top = False; break
+            a = old.parent(a)
+        if top and op != np_: out.append((n, op, np_))
+    return sorted(out, key=lambda x: x[1])
+
+
+def anims_pending():
+    d = os.path.join(ROOT, ".ai", ".state", "migrations")
+    out = set()
+    for f in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+        if f.endswith(".json"):
+            try: m = json.load(open(os.path.join(d, f)))
+            except (OSError, ValueError): continue
+            if m.get("kind") == "anims":
+                for c in m.get("files", []):
+                    for p in m.get("paths", []): out.add((c, p.get("from"), p.get("to")))
+    return out
+
+
+def anims(args):
+    """anims apply: re-bind the animation clips the guard found (text clips here, binary clips through the Unity bridge)."""
+    if not args or args[0] != "apply":
+        print("Usage: bash .ai/bin/ai-log.sh anims apply   (re-binds clips to renamed or moved GameObjects)"); return 2
+    analyse_guard(False)
+    if not ANIM_FIXES: print("Nothing to update: no clip uses an old object path."); return 0
+    by, manual = {}, []
+    for f in ANIM_FIXES:
+        if f["to"] is None: manual.append(f); continue
+        by.setdefault(f["clip"], []).append((f["from"], f["to"]))
+    changed, queued = [], []
+    for clip, paths in sorted(by.items()):
+        data = read_bytes(clip) or b""
+        if data[:5] == b"%YAML":
+            new, n = rebind_clip_text(data.decode("utf-8", "surrogateescape"), paths=paths)
+            if n:
+                open(os.path.join(ROOT, clip), "wb").write(new.encode("utf-8", "surrogateescape")); changed.append(clip)
+        else:
+            d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
+            job = {"version": 1, "kind": "anims", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                   "summary": f"{clip}: " + ", ".join(f"{a} → {b}" for a, b in paths), "files": [clip],
+                   "paths": [{"from": a, "to": b} for a, b in paths], **job_stamp(ROOT, [clip])}
+            name = time.strftime("%Y%m%d-%H%M%S") + "-anims-" + re.sub(r"\W+", "_", stem(clip)) + ".json"
+            json.dump(job, open(os.path.join(d, name), "w"), indent=1); queued.append(clip)
+    if changed: print("Re-bound the curves in: " + ", ".join(f"`{c}`" for c in changed))
+    if queued: print("Queued for the Unity Editor (binary clips): " + ", ".join(f"`{c}`" for c in queued))
+    for f in manual:
+        print(f"Not done: `{f['clip']}` animates `{f['from']}`, which is no longer under that Animator; move it back, or "
+              "re-record those curves in the Animation window.")
+    if changed or queued: print("Name these clips in your changelog entry.")
+    return 0
 
 
 def calls_pending():
@@ -1274,7 +1500,10 @@ def analyse_guard(staged=False):
         GONE[g] = stem(p)
         s_, d_, b_ = code()
         secs = find_uses(files, s_, d_, {g: stem(p)}, [], None, None, p, g)
-        secs.pop("Code", None); secs.pop("Code (by name in a string)", None) if p.endswith(".cs") else None
+        code_lines = secs.pop("Code", [])
+        if secs.pop("Resources", None) is not None:   # under Resources/: code that loads it by its path is a use
+            secs["Loaded by path with Resources.Load"] = [h for h in code_lines if f'"{res_key(p)}"' in h]
+        if p.endswith(".cs"): secs.pop("Code (by name in a string)", None)
         bs = secs.get("Build Settings", [])
         if bs and bs[0].startswith("not in Build Settings"): secs.pop("Build Settings")
         if not any(secs.values()): continue
@@ -1286,6 +1515,173 @@ def analyse_guard(staged=False):
                         + "\n".join(lines[:15]) + (f"\n    - …and {len(lines) - 15} more" if len(lines) > 15 else "") +
                         f"\n  Restore it (`git checkout HEAD -- \"{p}\" \"{p}.meta\"`), or remove these uses first. If they should break: "
                         f"`bash .ai/bin/ai-log.sh guard accept {p}`.")
+
+    # ---- assets under Resources/ that moved or were renamed: Resources.Load("old/path") no longer finds them
+    moved_res, dirs_done = [], set()
+    for p in sorted(deleted):
+        g = head_guid.get(p)
+        newp = idx.get(g) if g and g in now_guids else None
+        if not newp or newp == p or "/Resources/" not in p or p in accepted: continue
+        if res_key(newp) == res_key(p): continue
+        moved_res.append((p, newp))
+    if moved_res:
+        if not files: files = project_files()
+        s_, d_, b_ = code()
+        for p, newp in moved_res:
+            old, new = res_key(p), res_key(newp)
+            hits = code_hits(s_, r'"' + re.escape(old) + r'"')
+            if not hits: continue
+            now = f"now `Resources.Load(\"{new}\")`" if new else "now outside any Resources folder, so Resources.Load can't load it"
+            problems.append(f"`{p}` moved to `{newp}` ({now}), but code still loads it by its old path:\n"
+                            + "\n".join(f"    - {h}" for h in hits[:10])
+                            + f"\n  Update the path in the code, or move it back. If that's intended: `bash .ai/bin/ai-log.sh guard accept {p}`.")
+        for p, newp in moved_res:   # a whole folder moved: code that builds paths from the folder name
+            od, nd = os.path.dirname(res_key(p)), os.path.dirname(res_key(newp) or "")
+            if not od or od == nd or od in dirs_done: continue
+            dirs_done.add(od)
+            hits = code_hits(s_, r'"' + re.escape(od) + r'/"')
+            if hits:
+                problems.append(f"Assets in `Resources/{od}/` moved (to `Resources/{nd}/`)" if nd else f"Assets in `Resources/{od}/` moved out of Resources")
+                problems[-1] += (", but code builds load paths from the old folder:\n" + "\n".join(f"    - {h}" for h in hits[:10])
+                                 + "\n  Update the folder in the code, or move the assets back.")
+
+    # ---- GameObjects renamed or moved: animation clips address them by path, and code may Find them by name
+    ANIM_FIXES.clear()
+    sp = [p for p, c in st.items() if c == "M" and p.endswith((".unity", ".prefab")) and not third_party(p)]
+    if sp:
+        if not files: files = project_files()
+        s_, d_, b_ = code()
+        pend = anims_pending()
+        for p in sorted(sp):
+            try:
+                old = Doc.from_bytes(p, head_file(p)); new = Doc.from_bytes(p, target_file(p, staged))
+            except (ValueError, Exception):
+                continue
+            for node, op, np_ in object_moves(old, new):
+                if f"{p}:{op}" in accepted: continue
+                hits = []
+                for anode, clips in animators_above(old, node):
+                    ap_old = old.path(anode)
+                    rel_old, rel_new = op[len(ap_old) + 1:], None
+                    if anode[1] in new.obj:
+                        ap_new = new.path(anode)
+                        if np_.startswith(ap_new + "/"): rel_new = np_[len(ap_new) + 1:]
+                    for clip in clips:
+                        if not any(b[0] == rel_old or b[0].startswith(rel_old + "/") for b in clip_binds(clip)): continue
+                        if (clip, rel_old, rel_new) in pend:
+                            waiting.append(f"`{clip}`: curves for `{rel_old}` → `{rel_new}` wait for the Unity Editor."); continue
+                        ANIM_FIXES.append({"clip": clip, "from": rel_old, "to": rel_new, "file": p})
+                        hits.append(f"    - `{clip}` (played by the Animator on `{ap_old}`) animates `{rel_old}`")
+                if hits:
+                    fix = ("Update them: `bash .ai/bin/ai-log.sh anims apply`." if all(f["to"] for f in ANIM_FIXES if f["file"] == p)
+                           else "It's no longer under that Animator: move it back, or re-record the curves in the Animation window.")
+                    problems.append(f"`{op}` in `{p}` was renamed or moved to `{np_}`, but animation clips still address it by its "
+                                    "old path, so those curves now animate nothing (Unity shows no error):\n" + "\n".join(hits[:10])
+                                    + f"\n  {fix} If intended: `bash .ai/bin/ai-log.sh guard accept \"{p}:{op}\"`.")
+                oname, nname = op.rsplit("/", 1)[-1], np_.rsplit("/", 1)[-1]
+                if oname != nname:   # PlayMaker find actions in this file that name the object
+                    users = []
+                    for q, (cid, t, v) in old.obj.items():
+                        f_ = fsm_of(v)
+                        if not f_: continue
+                        for st_ in f_["states"]:
+                            if not isinstance(st_, dict): continue
+                            acts = {short_type(a) for a in ((st_.get("actionData") or {}).get("actionNames") or [])}
+                            if acts & FIND_ACTIONS and any(x == oname or x.endswith("/" + oname) or ("/" + oname + "/") in x
+                                                            for x in fsm_strings(st_)):
+                                users.append(f"    - {obj_label(old, q)} › state machine `{f_.get('name')}` › state `{st_.get('name')}`")
+                    if users:
+                        problems.append(f"`{op}` in `{p}` was renamed to `{nname}`, but PlayMaker actions find it by the old name:\n"
+                                        + "\n".join(users[:10]) + f"\n  Update the name in those actions, or rename it back. If intended: "
+                                        f"`bash .ai/bin/ai-log.sh guard accept \"{p}:{op}\"`.")
+                if oname != nname:
+                    found = code_hits(s_, FIND_CALL % re.escape(oname))
+                    if found:
+                        still = any(new.name(("go", q)) == oname for q, (cid, t, v) in new.obj.items() if cid == 1 and not new.is_stub(q))
+                        msg = (f"`{op}` in `{p}` was renamed to `{nname}`, but code finds an object by the old name"
+                               + (" (another object here still has it)" if still else "") + ":\n"
+                               + "\n".join(f"    - {h}" for h in found[:10]))
+                        if still: notes.append(msg)
+                        else: problems.append(msg + f"\n  Update the name in the code, or rename it back. If intended: "
+                                                    f"`bash .ai/bin/ai-log.sh guard accept \"{p}:{op}\"`.")
+
+    # ---- Animator parameters and states that code sets by name, removed or renamed in a controller
+    ctrl = [p for p, c in st.items() if p.endswith(".controller") and c in "MD"]
+    if ctrl:
+        if not files: files = project_files()
+        s_, d_, b_ = code()
+        now_names = set()
+        for f in files:
+            if f.endswith((".controller", ".overrideController")):
+                now_names |= controller_names(target_file(f, staged) if f in st else read_bytes(f))
+        for p in sorted(ctrl):
+            gone_n = controller_names(head_file(p)) - controller_names(target_file(p, staged) if st[p] == "M" else b"") - now_names
+            for n in sorted(gone_n):
+                if f"{p}:{n}" in accepted: continue
+                hits = code_hits(s_, ANIM_CALL % re.escape(n))
+                if hits:
+                    problems.append(f"`{n}` is no longer a parameter or state of `{p}` (or any other controller), but code still uses it by name "
+                                    "(Unity only logs a warning when it runs):\n" + "\n".join(f"    - {h}" for h in hits[:10])
+                                    + f"\n  Rename it in the code too, or put it back. If intended: `bash .ai/bin/ai-log.sh guard accept {p}:{n}`.")
+    cs_touched = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
+    if cs_touched:
+        names_all = None
+        for p in sorted(cs_touched):
+            newl = set(re.findall(ANIM_CALL % r'([A-Za-z_][\w .-]*)', strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
+            oldl = set(re.findall(ANIM_CALL % r'([A-Za-z_][\w .-]*)', strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
+            fresh_l = newl - oldl
+            if not fresh_l: continue
+            if names_all is None:
+                if not files: files = project_files()
+                names_all = set()
+                for f in files:
+                    if f.endswith((".controller", ".overrideController")): names_all |= controller_names(read_bytes(f))
+                if not names_all: break   # no text controllers to check against (binary, or none)
+            for n in sorted(fresh_l - names_all):
+                notes.append(f"`{p}` uses Animator parameter or state `{n}` by name, but no controller in the project has it "
+                             "(a typo, or a controller from a package?).")
+
+    # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
+    cs_any = [p for p, c in st.items() if p.endswith(".cs")]
+    if cs_any:
+        old_c, new_c = set(), set()
+        for p in cs_any:
+            old_c |= {m.group(1) for m in CLASS_DECL.finditer(strip_comments((head_file(p) or b"").decode("utf-8", "replace")))}
+            if st[p] != "D": new_c |= {m.group(1) for m in CLASS_DECL.finditer(strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace")))}
+        gone_c = old_c - new_c
+        if gone_c:
+            if not files: files = project_files()
+            s_, d_, b_ = code()
+            summ = scanned(files)
+            for c in sorted(gone_c):
+                if c in d_ or c in accepted: continue   # still declared somewhere (moved to another file)
+                users = sorted(f for f, sm in summ.items() if c in sm.get("p", ()))
+                if not users: continue
+                problems.append(f"The PlayMaker action `{c}` was renamed or removed, but state machines in these files use it, and "
+                                "PlayMaker finds actions by class name, so they lose it (the action becomes missing):\n"
+                                + "\n".join(f"    - `{u}`" for u in users[:10]) + (f"\n    - …and {len(users) - 10} more" if len(users) > 10 else "")
+                                + f"\n  Rename it back, or replace the action in those state machines in PlayMaker. If intended: "
+                                f"`bash .ai/bin/ai-log.sh guard accept {c}`.")
+
+    # ---- [SerializeReference] data names its class: renaming the class or its namespace loses the data
+    if cs_touched or any(c == "D" and p.endswith(".cs") for p, c in st.items()):
+        old_q, new_q = set(), set()
+        for p, c in st.items():
+            if not p.endswith(".cs"): continue
+            old_q |= qualified_classes((head_file(p) or b"").decode("utf-8", "replace"))
+            if c != "D": new_q |= qualified_classes((target_file(p, staged) or b"").decode("utf-8", "replace"))
+        gone_q = old_q - new_q
+        if gone_q:
+            if not files: files = project_files()
+            summ = scanned(files)
+            for q in sorted(gone_q):
+                users = sorted(f for f, sm in summ.items() if q in sm.get("r", ()))
+                if not users or q in accepted: continue
+                ns, _, c = q.rpartition(".")
+                problems.append(f"`{q}` was renamed or moved, but [SerializeReference] data saved in these files names it, so Unity "
+                                "can't load that data and drops it on the next save:\n" + "\n".join(f"    - `{u}`" for u in users[:10])
+                                + f"\n  Add `[UnityEngine.Scripting.APIUpdating.MovedFrom(true, sourceNamespace: \"{ns}\", sourceClassName: \"{c}\")]` "
+                                f"to the class (Unity then updates the data), or rename it back. If intended: `bash .ai/bin/ai-log.sh guard accept {q}`.")
 
     # ---- a MonoBehaviour or ScriptableObject whose file is named differently: Unity can't load it
     cs_new = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
@@ -1308,6 +1704,28 @@ def analyse_guard(staged=False):
                             "name to match the class: objects that use it show \"The associated script can not be loaded\", "
                             f"and it can't be added to objects. Rename the class to `{stem(p)}`, or the file to `{c}.cs` "
                             "(move its .meta with it).")
+
+    # ---- Unity messages (Update, OnTriggerEnter, ...) misspelt in new code, or renamed to something Unity doesn't call
+    if cs_new:
+        s_, d_, b_ = code()
+        for p in sorted(cs_new):
+            new_text = (target_file(p, staged) or b"").decode("utf-8", "replace")
+            new_m = methods_of(new_text)
+            old_m = methods_of((head_file(p) or b"").decode("utf-8", "replace")) if st[p] == "M" else {}
+            for cls, ms in new_m.items():
+                chain = [cls] + ancestry(cls, b_)
+                if not ({"MonoBehaviour", "NetworkBehaviour"} & set(chain)): continue
+                for m in ms:
+                    if m in MB_MESSAGES or m in old_m.get(cls, {}) or f"{cls}.{m}" in accepted: continue
+                    if re.search(r"\bstatic\b[^;{}()]*\b" + re.escape(m) + r"\s*\(", new_text): continue   # never a message
+                    near = [x for x in MB_MESSAGES if m.lower() == x.lower() or (len(x) >= 6 and dl1(m, x))]
+                    if near:
+                        problems.append(f"`{cls}.{m}` looks like a misspelt Unity message `{near[0]}`. Unity calls these by their exact "
+                                        f"name, so `{m}` never runs. Rename it to `{near[0]}`, or if it's a normal method: "
+                                        f"`bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
+                for m in old_m.get(cls, {}):
+                    if m in MB_MESSAGES and m not in ms and f"{cls}.{m}" not in accepted:
+                        notes.append(f"`{cls}.{m}` is gone: Unity no longer calls it on `{cls}` components (fine if that's intended).")
 
     # ---- methods renamed or removed while saved data still calls them
     cs = [p for p, c in st.items() if c == "M" and p.endswith(".cs")]
@@ -1358,12 +1776,24 @@ def analyse_guard(staged=False):
                     secs = find_uses(files, s_, d_, {gg: c for c, gg in fam if gg}, fam, cls, n, None, None)
                     keep = {k: v for k, v in secs.items() if k.startswith("UnityEvent") or k == "Animation events"}
                     if n in declared_anywhere: keep.pop("Animation events", None)   # another class still has it
+                    by_name = code_hits(s_, STRING_CALL % re.escape(n))
+                    if n in declared_anywhere:   # another class still has it: only calls from this class's own files
+                        own_files = {d_[c] for c, _ in fam if c in d_}
+                        by_name = [h for h in by_name if re.match(r"`([^`:]+):", h).group(1) in own_files]
+                    if by_name: keep["Code that calls it by name (Invoke, SendMessage, StartCoroutine)"] = by_name
                     if not any(keep.values()): continue
                     renames.append((cls, n, to, detected))
                     lines = [f"    - {t}" for k in keep for t, _ in group(list(dict.fromkeys(keep[k])))]
                     what = (f"`{key}` looks renamed to `{to}`" if detected else f"`{key}` was renamed to `{to}`") if to \
                         else f"`{key}` was removed or renamed"
-                    fix = ("Update them: `bash .ai/bin/ai-log.sh calls apply`." if to else
+                    saved = any(k.startswith("UnityEvent") or k == "Animation events" for k in keep)
+                    in_code = " Change the name in those strings in the code (`nameof` keeps them in step)." if by_name else ""
+                    if not saved:
+                        problems.append(f"{what}, but code still calls it by name (Unity only logs an error when it runs):\n"
+                                        + "\n".join(lines[:15]) + f"\n {in_code} If intended: `bash .ai/bin/ai-log.sh guard accept {key}`.")
+                        continue
+                    fix = in_code.strip() + " " if in_code else ""
+                    fix += ("Update them: `bash .ai/bin/ai-log.sh calls apply`." if to else
                            f"If it was renamed: `bash .ai/bin/ai-log.sh calls rename {key} <new name>`, then `calls apply`. "
                            f"Otherwise remove these calls, or `bash .ai/bin/ai-log.sh guard accept {key}` if they should go.")
                     problems.append(f"{what}, but these still call it by name (Unity reports a missing method only when they run):\n"
@@ -1897,6 +2327,7 @@ if __name__ == "__main__":
     if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast
         scanned(project_files()); index(); sys.exit(0)
     if cmd == "calls": sys.exit(calls(rest))
+    if cmd == "anims": sys.exit(anims(rest))
     if cmd == "fix-guid": sys.exit(fix_guid(rest))
     if cmd == "edit": sys.exit(edit(rest))
     print(__doc__.strip()); sys.exit(2)

@@ -53,10 +53,16 @@ namespace AiDocs.Bridge
                     var before = Jobs.Take(Jobs.Files(m));
                     List<string> changed, notes;
                     string wait;
-                    bool calls = Str(m, "kind") == "calls";
+                    string kind = Str(m, "kind");
+                    bool calls = kind == "calls", anims = kind == "anims";
                     Jobs.Begin(file);
                     bool ok;
-                    try { ok = calls ? ApplyCalls(m, out changed, out notes, out wait) : Apply(m, out changed, out notes, out wait); }
+                    try
+                    {
+                        ok = calls ? ApplyCalls(m, out changed, out notes, out wait)
+                           : anims ? ApplyAnims(m, out changed, out notes, out wait)
+                           : Apply(m, out changed, out notes, out wait);
+                    }
                     finally { Jobs.End(file); }
                     if (ok)
                     {
@@ -68,10 +74,12 @@ namespace AiDocs.Bridge
                         warned.Remove(file);
                         if (calls) LogEntry("Renamed the saved calls " + Str(m, "summary"), changed, notes,
                                             "saved button / animation-event calls renamed to the new method name by the AI Docs Bridge", created);
+                        else if (anims) LogEntry("Updated animation clips " + Str(m, "summary"), changed, notes,
+                                                 "the clips animate the renamed object or field again (curves re-bound by the AI Docs Bridge)", created);
                         else LogEntry("Moved saved values of renamed field " + Str(m, "summary"), changed, notes,
                                       "saved values moved to the renamed field by the AI Docs Bridge, so they aren't lost", created);
                         created.Clear();
-                        Debug.Log("[AI Docs] " + (calls ? "Renamed saved calls " : "Applied field migration ") + Str(m, "summary") + " to " + changed.Count + " file(s)." +
+                        Debug.Log("[AI Docs] " + (calls ? "Renamed saved calls " : anims ? "Updated animation clips " : "Applied field migration ") + Str(m, "summary") + " to " + changed.Count + " file(s)." +
                                   (notes.Count > 0 ? " Notes: " + string.Join("; ", notes.ToArray()) : ""));
                     }
                     else Warn(file, wait, verbose);
@@ -455,6 +463,78 @@ namespace AiDocs.Bridge
                 created.AddRange(Bridge.Created(before, path));
             }
             return true;
+        }
+
+        // Animation clips name what they animate by path and property: a renamed or moved GameObject, or a renamed script
+        // field, leaves their curves bound to nothing. This re-binds them (binary clips; text clips are rewritten by the kit).
+        static bool ApplyAnims(Dictionary<string, object> m, out List<string> changed, out List<string> notes, out string wait)
+        {
+            changed = new List<string>(); notes = new List<string>(); wait = null;
+            var paths = List(m, "paths");
+            var fields = new List<KeyValuePair<Type, Dictionary<string, object>>>();
+            foreach (var f in List(m, "fields"))
+            {
+                var t = FindType(Str(f, "class"));
+                if (t == null) { wait = "class " + Str(f, "class") + " is not compiled (yet)"; return false; }
+                if (FindField(t, Str(f, "to")) == null) { wait = "field " + Str(f, "class") + "." + Str(f, "to") + " is not compiled (yet)"; return false; }
+                fields.Add(new KeyValuePair<Type, Dictionary<string, object>>(t, f));
+            }
+            object fs; m.TryGetValue("files", out fs);
+            foreach (var path in ((fs as List<object>) ?? new List<object>()).Select(x => Convert.ToString(x)))
+            {
+                int n = 0;
+                foreach (var o in AssetDatabase.LoadAllAssetsAtPath(path))
+                {
+                    var clip = o as AnimationClip;
+                    if (clip == null) continue;
+                    int k = 0;
+                    foreach (var b in AnimationUtility.GetCurveBindings(clip))
+                    {
+                        EditorCurveBinding nb;
+                        if (!Rebind(b, paths, fields, out nb)) continue;
+                        var curve = AnimationUtility.GetEditorCurve(clip, b);
+                        AnimationUtility.SetEditorCurve(clip, b, null);
+                        AnimationUtility.SetEditorCurve(clip, nb, curve);
+                        k++;
+                    }
+                    foreach (var b in AnimationUtility.GetObjectReferenceCurveBindings(clip))
+                    {
+                        EditorCurveBinding nb;
+                        if (!Rebind(b, paths, fields, out nb)) continue;
+                        var keys = AnimationUtility.GetObjectReferenceCurve(clip, b);
+                        AnimationUtility.SetObjectReferenceCurve(clip, b, null);
+                        AnimationUtility.SetObjectReferenceCurve(clip, nb, keys);
+                        k++;
+                    }
+                    if (k > 0) { EditorUtility.SetDirty(clip); n += k; }
+                }
+                if (n > 0) { AssetDatabase.SaveAssets(); changed.Add(path); }
+                else notes.Add(path + ": no curve used the old name any more");
+            }
+            return true;
+        }
+
+        static bool Rebind(EditorCurveBinding b, List<Dictionary<string, object>> paths,
+                           List<KeyValuePair<Type, Dictionary<string, object>>> fields, out EditorCurveBinding nb)
+        {
+            nb = b;
+            bool changedOne = false;
+            foreach (var p in paths)
+            {
+                string from = Str(p, "from"), to = Str(p, "to");
+                if (string.IsNullOrEmpty(from) || to == null) continue;
+                if (b.path == from || b.path.StartsWith(from + "/")) { nb.path = to + b.path.Substring(from.Length); changedOne = true; break; }
+            }
+            foreach (var f in fields)
+            {
+                if (b.type == null || !(b.type == f.Key || b.type.IsSubclassOf(f.Key))) continue;
+                string from = Str(f.Value, "from"), to = Str(f.Value, "to");
+                if (b.propertyName == from || b.propertyName.StartsWith(from + "."))
+                {
+                    nb.propertyName = to + b.propertyName.Substring(from.Length); changedOne = true;
+                }
+            }
+            return changedOne;
         }
 
         static int RenameCalls(Object o, string from, string to, Func<Object, bool> isTarget)

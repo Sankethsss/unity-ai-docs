@@ -66,7 +66,7 @@ watch_bin = {swapped(g): v for g, v in watch.items()}
 # ---- what each scene and prefab holds, read once per file and cached in .ai/.state/facts-cache.json (keyed by the
 # file's size and modification time), so a later run reads only the files that changed. A cached result that depends
 # on other assets (missing scripts, broken references) is reused only if those still resolve the same way.
-FACTS_CACHE_VERSION = 1
+FACTS_CACHE_VERSION = 3
 _cache_path = os.path.join(root, ".ai", ".state", "facts-cache.json")
 _can_cache = os.path.isdir(os.path.join(root, ".ai")) and out_path == os.path.join(root, ".ai", "generated", "unity-facts.md")
 try:
@@ -77,14 +77,32 @@ except (OSError, ValueError):
 _new = {}
 
 
-def _resolve_key(gs):   # how the guids a file refers to resolve now (asset path, or missing)
+gone_before = {g: p for g, p in deleted_assets(root).items() if g not in assets}   # deleted project assets (git history)
+
+
+def _resolve_key(gs):   # how the guids a file refers to resolve now (asset path, missing, or deleted in history)
     known = assets if packages_known else None
     h = hashlib.sha1(b"1" if known is not None else b"0")
-    for g in gs: h.update(f"{g}={known.get(g, '') if known is not None else ''};".encode())
+    for g in gs: h.update(f"{g}={known.get(g, '') if known is not None else ('D' if g in gone_before else '')};".encode())
     return h.hexdigest()[:16]
 
 
 def _tup(x): return tuple(_tup(i) for i in x) if isinstance(x, list) else x
+
+
+def fsm_list(data):
+    """[(object name, state machine name, number of states)] of the PlayMaker state machines in a text scene or prefab."""
+    if data[:5] != b"%YAML" or b"  fsm:" not in data: return []
+    try: objs = read_objects(data)[1]
+    except Exception: return []
+    names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+    out = []
+    for pid, cid, t, v in objs:
+        f = v.get("fsm") if isinstance(v, dict) else None
+        if isinstance(f, dict) and isinstance(f.get("states"), list):
+            go = (v.get("m_GameObject") or {}).get("m_PathID") if isinstance(v.get("m_GameObject"), dict) else None
+            out.append([names.get(go, "?"), str(f.get("name") or "FSM"), len(f["states"])])
+    return out
 
 
 def file_info(path):
@@ -111,7 +129,7 @@ def file_info(path):
             g = sorted({x for x in res[0] if x}) if res else sorted(gg for gg in watch if swapped(gg) in data)
         a = sorted({x.decode() for x in _ADDR.findall(data)})
         runs = {r.decode().strip() for r in re.findall(rb"[A-Za-z0-9_ .-]{3,64}", data)}
-        info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key}
+        info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key, "pm": fsm_list(data)}
         info["cf"] = _cf(path, data)
     info["rk"] = _resolve_key(info["g"] + info["a"])
     _new[path] = [key, info]
@@ -121,7 +139,7 @@ def file_info(path):
 def _cf(path, data):
     try:
         if data is None: data = open(os.path.join(root, path), "rb").read()
-        res = component_fields(data, assets if packages_known else None)
+        res = component_fields(data, assets if packages_known else None, gone_before)
     except Exception:
         res = None
     return [list(x) for x in res] if res is not None else None
@@ -193,7 +211,7 @@ for container, (s, _) in list(scene_refs.items()) + list(prefab_refs.items()):
 src = {}
 for g, p in proj_scripts.items():
     try:
-        src[p] = open(os.path.join(root, p), errors="ignore").read()
+        src[p] = read_code(os.path.join(root, p))
     except OSError:
         pass
 bases = {}
@@ -227,7 +245,7 @@ for d, _, files in os.walk(os.path.join(root, "Assets")):
     for f in files:
         q = rel(os.path.join(d, f))
         if f.endswith(".cs") and q not in code_src and not third(q):
-            try: code_src[q] = open(os.path.join(root, q), errors="ignore").read()
+            try: code_src[q] = read_code(os.path.join(root, q))
             except OSError: pass
 code_loads, code_names, code_dynamic = {}, {}, []
 for p, text in sorted(code_src.items()):
@@ -416,7 +434,7 @@ for c in sorted(problems, key=lambda x: natural(x)):
     for i, (where, kind, comp, f, g, saved) in enumerate(problems[c]):
         if i == 15:
             w(f"  - ...and {len(problems[c]) - 15} more"); break
-        gtxt = f" (guid `{g}`)" if g else ""
+        gtxt = (f" (was `{gone_before[g]}`)" if g in gone_before else f" (guid `{g}`)") if g else ""
         if kind == "script":
             match = same_fields(saved)
             hint = (f"; `{match[0]}` declares the fields it saved, so that script's `.meta` guid probably changed"
@@ -429,8 +447,9 @@ for c in sorted(problems, key=lambda x: natural(x)):
 if not problems:
     w(f"- none found in {len(scenes)} scenes and {len(proj_prefabs)} prefabs")
 if not packages_known:
-    w("\nReferences were not checked, only empty script slots: `Library/PackageCache` is missing, so package assets "
-      "can't be told apart from deleted ones. Open the project in Unity once, then run `bash .ai/bin/ai-log.sh unity-facts`.")
+    w("\n`Library/PackageCache` is missing (Unity hasn't opened the project here), so references were checked only against "
+      "project assets deleted in git history; a reference to any other unknown asset can't be told apart from a package "
+      "asset. Open the project in Unity once, then run `bash .ai/bin/ai-log.sh unity-facts`.")
 
 w("\n## Scenes named in code\n")
 w("Scene names that project scripts load or mention. Scripts that load from a variable get the name from a field "
@@ -470,6 +489,33 @@ def prefab_list(pf):   # names, or for a long list the folders that hold many of
     rest = [x for d, xs in by.items() if d not in big for x in xs]
     parts = [f"{len(by[d])} in `{d}/`" for d in big] + [os.path.basename(x)[:-7] for x in rest[:12]]
     return ", ".join(parts) + (f" and {len(rest) - 12} more" if len(rest) > 12 else "")
+fsm_files = {c: file_info(c).get("pm") or [] for c in scenes + sorted(proj_prefabs.values())}
+fsm_files = {c: l for c, l in fsm_files.items() if l}
+if fsm_files:
+    w("\n## PlayMaker state machines\n")
+    w("Logic made in PlayMaker (visual scripting) lives in these state machines, not in C# files. "
+      "`bash .ai/bin/ai-log.sh scene <file>` shows each one's states, actions and transitions; `refs <action class>` shows "
+      "which ones use an action.\n")
+    def fsm_text(l, own=None):   # own: the file's name, written as <name> so look-alike prefabs compare equal
+        nm = lambda x: "<name>" if own and x == own else x
+        l = sorted(l, key=lambda x: (nm(x[0]), x[1]))
+        return ", ".join(f"`{nm(o)}`" + (f" › `{n}`" if n != "FSM" else "") + f" ({k} state{'s' if k != 1 else ''})"
+                         for o, n, k in l[:12]) + (f" and {len(l) - 12} more" if len(l) > 12 else "")
+    groups = {}
+    for c in fsm_files:
+        if c.endswith(".prefab"):
+            groups.setdefault((os.path.dirname(c), fsm_text(fsm_files[c], os.path.basename(c)[:-7])), []).append(c)
+    shown = set()
+    for c in sorted(fsm_files, key=natural):
+        if c in shown: continue
+        g = groups.get((os.path.dirname(c), fsm_text(fsm_files[c], os.path.basename(c)[:-7]))) if c.endswith(".prefab") else None
+        if g and len(g) >= PREFAB_GROUP:
+            shown.update(g)
+            eg = ", ".join(f"`{os.path.basename(x)[:-7]}`" for x in sorted(g, key=natural)[:3])
+            w(f"- `{os.path.dirname(c)}/`: {len(g)} prefabs (e.g. {eg}), each with " + fsm_text(fsm_files[c], os.path.basename(c)[:-7])
+              + " (`<name>`: the prefab's own name)")
+            continue
+        w(f"- `{c}` ({len(fsm_files[c])}): " + fsm_text(fsm_files[c]))
 w("\n## Where each project script is attached\n")
 for name in sorted(used_in):
     where = used_in[name]

@@ -37,4 +37,5 @@ Claude Code, Gemini CLI, Google Antigravity and Cursor run them through hooks. I
 - Rewrite or delete old changelog entries (append only).
 - Log `Library/`, `Temp/`, `Logs/`, `UserSettings/` or `.meta`-only changes.
 - Edit generated files (`*.csproj`, `*.sln`, `Library/`, `.ai/generated/`) or change a file's line endings.
+- Leave summary or notes files (`FEATURE_COMPLETE.md`, setup guides) around the project, unless the user asks for one: put lasting knowledge in the map.
 <!-- ai-docs:end -->

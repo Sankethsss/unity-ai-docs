@@ -1762,6 +1762,374 @@ AI-Agent: Claude Code (test)')" --no-verify )
   ( cd "$P" && git checkout -q -- . )
 fi
 
+# ---------------------------------------------------------------- names Unity and code use at runtime
+
+section "runtimenames"
+if ! skip; then
+  P=$(new_project runtimenames); mkdir -p "$P/Library/PackageCache" "$P/Assets/Resources/UI" "$P/Assets/Anim" "$P/Assets/Prefabs" "$P/Assets/Data"
+  printf 'icon\n' > "$P/Assets/Resources/UI/Icon.txt"; printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000c001\n' > "$P/Assets/Resources/UI/Icon.txt.meta"
+  printf 'x\n' > "$P/Assets/Resources/UI/Unused.txt"; printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000c002\n' > "$P/Assets/Resources/UI/Unused.txt.meta"
+  cat > "$P/Assets/Scripts/Hud.cs" <<'CS'
+using UnityEngine;
+public class Hud : MonoBehaviour {
+  public Animator anim;
+  void Start() { var t = Resources.Load<TextAsset>("UI/Icon"); var all = Resources.Load("UI/" + name); SendMessage("Refresh"); anim.SetTrigger("Open"); GameObject.Find("Arm"); }
+  void Refresh() {}
+}
+CS
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000d001\n' > "$P/Assets/Scripts/Hud.cs.meta"
+  printf 'using UnityEngine;\npublic class Mover : MonoBehaviour { public float speed; }\n' > "$P/Assets/Scripts/Mover.cs"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000d002\n' > "$P/Assets/Scripts/Mover.cs.meta"
+  printf 'namespace Game { [System.Serializable] public class Shape { public int sides; } }\n' > "$P/Assets/Scripts/Shape.cs"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000d003\n' > "$P/Assets/Scripts/Shape.cs.meta"
+  printf '%%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Shapes\n  shapes:\n  - rid: 1\n  references:\n    version: 2\n    RefIds:\n    - rid: 1\n      type: {class: Shape, ns: Game, asm: Assembly-CSharp}\n      data:\n        sides: 3\n' > "$P/Assets/Data/Shapes.asset"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000e003\n' > "$P/Assets/Data/Shapes.asset.meta"
+  # an animation clip (as Unity writes it) that moves Body/Arm and animates Mover.speed on it
+  python3 - "$P/Assets/Anim/Wave.anim" <<'PY'
+import sys, zlib
+c = lambda s: zlib.crc32(s.encode())
+g = "0000000000000000000000000000d002"
+open(sys.argv[1], "w").write(f"""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: Wave
+  m_PositionCurves:
+  - curve:
+      serializedVersion: 2
+      m_Curve: []
+    path: Body/Arm
+  m_FloatCurves:
+  - curve:
+      serializedVersion: 2
+      m_Curve: []
+    attribute: speed
+    path: Body/Arm
+    classID: 114
+    script: {{fileID: 11500000, guid: {g}, type: 3}}
+  m_ClipBindingConstant:
+    genericBindings:
+    - serializedVersion: 2
+      path: {c("Body/Arm")}
+      attribute: 1
+      script: {{fileID: 0}}
+      typeID: 4
+    - serializedVersion: 2
+      path: {c("Body/Arm")}
+      attribute: {c("speed")}
+      script: {{fileID: 11500000, guid: {g}, type: 3}}
+      typeID: 114
+""")
+PY
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000f001\n' > "$P/Assets/Anim/Wave.anim.meta"
+  printf '%%YAML 1.1\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: Rig\n  m_AnimatorParameters:\n  - m_Name: Open\n    m_Type: 9\n  - m_Name: Close\n    m_Type: 9\n--- !u!1102 &1\nAnimatorState:\n  m_Name: Waving\n  m_Motion: {fileID: 7400000, guid: 0000000000000000000000000000f001, type: 2}\n' > "$P/Assets/Anim/Rig.controller"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000f002\n' > "$P/Assets/Anim/Rig.controller.meta"
+  cat > "$P/Assets/Prefabs/Robot.prefab" <<'YAML'
+%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+  m_Name: Robot
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Father: {fileID: 0}
+--- !u!95 &3
+Animator:
+  m_GameObject: {fileID: 1}
+  m_Controller: {fileID: 9100000, guid: 0000000000000000000000000000f002, type: 2}
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: Body
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 2}
+--- !u!1 &20
+GameObject:
+  m_Component:
+  - component: {fileID: 21}
+  - component: {fileID: 22}
+  m_Name: Arm
+--- !u!4 &21
+Transform:
+  m_GameObject: {fileID: 20}
+  m_Father: {fileID: 11}
+--- !u!114 &22
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000d002, type: 3}
+  speed: 0
+YAML
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000f003\n' > "$P/Assets/Prefabs/Robot.prefab.meta"
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  equals "control: the project starts clean"           "$(cli "$P" guard | head -n1)" "OK"
+  # Resources: a move keeps the guid, but Resources.Load("UI/Icon") no longer finds it
+  ( cd "$P" && mkdir -p Assets/Resources/Icons && git mv Assets/Resources/UI/Icon.txt Assets/Resources/Icons/Icon.txt && git mv Assets/Resources/UI/Icon.txt.meta Assets/Resources/Icons/Icon.txt.meta )
+  out="$(cli "$P" guard)"
+  has  "Resources: a moved asset still loaded by its old path" "$out" 'now `Resources.Load("Icons/Icon")`'
+  ( cd "$P" && git reset -q --hard && git mv Assets/Resources/UI Assets/Resources/Widgets )
+  has  "Resources: a moved folder that code builds paths from" "$(cli "$P" guard)" 'code builds load paths from the old folder'
+  ( cd "$P" && git reset -q --hard && git rm -q Assets/Resources/UI/Unused.txt Assets/Resources/UI/Unused.txt.meta )
+  equals "Resources: deleting an asset nothing loads passes" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git reset -q --hard )
+  # a method called with SendMessage("Refresh"), renamed
+  perl -pi -e 's/void Refresh\(\)/void Redraw()/' "$P/Assets/Scripts/Hud.cs"
+  has  "a method called by name from code, renamed"   "$(cli "$P" guard)" 'code still calls it by name'
+  ( cd "$P" && git checkout -q -- . )
+  # a misspelt Unity message
+  printf 'using UnityEngine;\npublic class Spin : MonoBehaviour { void Udpate() {} void OnDisable() {} }\n' > "$P/Assets/Scripts/Spin.cs"
+  out="$(cli "$P" guard)"
+  has  "a misspelt Unity message is caught"           "$out" 'misspelt Unity message `Update`'
+  hasnt "...but not a real one"                       "$out" 'Spin.OnDisable'
+  rm "$P/Assets/Scripts/Spin.cs"
+  # an Animator parameter that code sets by name, removed from the controller
+  perl -0pi -e 's/  - m_Name: Open\n    m_Type: 9\n//' "$P/Assets/Anim/Rig.controller"
+  has  "an Animator parameter code sets by name, removed" "$(cli "$P" guard)" '`Open` is no longer a parameter or state'
+  ( cd "$P" && git checkout -q -- . )
+  # a [SerializeReference] class renamed
+  perl -pi -e 's/class Shape /class Polygon /' "$P/Assets/Scripts/Shape.cs"
+  has  "a [SerializeReference] class renamed"         "$(cli "$P" guard)" '`Game.Shape` was renamed or moved, but [SerializeReference] data'
+  ( cd "$P" && git checkout -q -- . )
+  # a GameObject that a clip animates, renamed: the clip is re-bound (paths and their hashes)
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"
+  out="$(cli "$P" guard)"
+  has  "a renamed object that clips animate"          "$out" 'animation clips still address it by its old path'
+  has  "...names the clip"                            "$out" 'Assets/Anim/Wave.anim'
+  has  "...and code that Finds it by the old name"    "$out" 'code finds an object by the old name'
+  cli "$P" anims apply >/dev/null
+  clip="$(cat "$P/Assets/Anim/Wave.anim")"
+  has  "anims apply re-binds the curves"              "$clip" "path: Body/Hand"
+  has  "...and the hash Unity keeps for the path"     "$clip" "path: $(python3 -c 'import zlib;print(zlib.crc32(b"Body/Hand"))')"
+  hasnt "...and leaves no old path"                   "$clip" "Body/Arm"
+  hasnt "after that the clip isn't reported"          "$(cli "$P" guard)" 'animation clips still address it'
+  ( cd "$P" && git checkout -q -- . )
+  # a script field that a clip animates, renamed: fields apply re-binds the clip too
+  perl -pi -e 's/public float speed;/public float velocity;/' "$P/Assets/Scripts/Mover.cs"
+  out="$(cli "$P" fields check)"
+  has  "a renamed field that a clip animates"         "$out" 'animation clips animate it by the old name'
+  cli "$P" fields apply >/dev/null
+  clip="$(cat "$P/Assets/Anim/Wave.anim")"
+  has  "fields apply renames the animated property"   "$clip" "attribute: velocity"
+  has  "...and its hash"                              "$clip" "attribute: $(python3 -c 'import zlib;print(zlib.crc32(b"velocity"))')"
+  hasnt "after that the field is fine"                "$(cli "$P" fields check)" 'animate it by the old name'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/public float speed;//' "$P/Assets/Scripts/Mover.cs"
+  has  "a removed field that a clip animates"         "$(cli "$P" fields check)" 'was removed, but animation clips animate it'
+  ( cd "$P" && git checkout -q -- . )
+fi
+
+# ---------------------------------------------------------------- a project Unity never opened here (no Library/), modern C#
+
+section "nolibrary"
+if ! skip; then
+  P=$(new_project nolibrary); mkdir -p "$P/Assets/Game/Art Work" "$P/Assets/Vendor Kit/Demo" "$P/Packages"
+  printf '{"dependencies": {"com.unity.ugui": "2.0.0"}}\n' > "$P/Packages/manifest.json"   # packages, but no Library/
+  cat > "$P/Assets/Scripts/Detector.cs" <<'CS'
+using UnityEngine;
+namespace Game.Systems
+{
+    public class Detector : MonoBehaviour,
+        UnityEngine.EventSystems.IPointerDownHandler
+    {
+        [Header("Configuration")]
+        [SerializeField] private float limit = 5f;
+        [Tooltip("Seconds"), SerializeField] private float grace = 1f;
+        public void OnPointerDown(UnityEngine.EventSystems.PointerEventData e) {}
+        private void Watch() {}
+    }
+}
+CS
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000aa01\n' > "$P/Assets/Scripts/Detector.cs.meta"
+  printf 'png\n' > "$P/Assets/Game/Art Work/Frame (big).png"; printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000aa02\n' > "$P/Assets/Game/Art Work/Frame (big).png.meta"
+  printf 'readme\n' > "$P/Assets/Vendor Kit/Readme.txt"; printf 'using UnityEngine;\npublic class Kit : MonoBehaviour { void Start() { Debug.Log("Board"); } }\n' > "$P/Assets/Vendor Kit/Kit.cs"
+  cat > "$P/Assets/Game/Board.prefab" <<'YAML'
+%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+  - component: {fileID: 4}
+  m_Name: Board
+  m_IsActive: 1
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Father: {fileID: 0}
+--- !u!114 &3
+MonoBehaviour:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000aa01, type: 3}
+  limit: 9
+  grace: 2
+--- !u!114 &4
+MonoBehaviour:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: fe87c0e1cc204ed48ad3b37840f39efc, type: 3}
+  m_Sprite: {fileID: 21300000, guid: 0000000000000000000000000000aa02, type: 3}
+YAML
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000aa03\n' > "$P/Assets/Game/Board.prefab.meta"
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  # an asset deleted in an earlier commit (its path has spaces): known as deleted without Library/
+  ( cd "$P" && git rm -q "Assets/Game/Art Work/Frame (big).png" "Assets/Game/Art Work/Frame (big).png.meta" && git commit -qm "remove art" --no-verify )
+  python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null; f="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "no Library/: a reference to an asset deleted in git history is reported" "$f" 'points to a deleted asset (was `Assets/Game/Art Work/Frame (big).png`)'
+  out="$(cli "$P" scene Board)"
+  has  "no Library/: Unity UI components are named"    "$out" "Board: Detector, Image"
+  has  "...and the outline names the deleted sprite"   "$out" 'a deleted asset (was `Assets/Game/Art Work/Frame (big).png`)'
+  # a field after [Header(...)] and one with [Tooltip(...), SerializeField]: renames are seen
+  perl -pi -e 's/\blimit\b/maxTime/g' "$P/Assets/Scripts/Detector.cs"
+  has  "a field after [Header(...)] is checked"        "$(cli "$P" fields check)" '`Detector.limit` was renamed to `maxTime`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/\bgrace\b/graceTime/g' "$P/Assets/Scripts/Detector.cs"
+  has  "...and one with [Tooltip(...), SerializeField]" "$(cli "$P" fields check)" '`Detector.grace` was renamed to `graceTime`'
+  ( cd "$P" && git checkout -q -- . )
+  # a class whose base list spans lines
+  has  "a class declared over several lines is read"   "$(cli "$P" refs Detector.OnPointerDown)" 'through `IPointerDownHandler`'
+  # a name in a string in vendor code isn't a use of a project asset
+  ( cd "$P" && git rm -q Assets/Game/Board.prefab Assets/Game/Board.prefab.meta )
+  hasnt "vendor code naming it in a string isn't a use" "$(cli "$P" guard)" 'Kit.cs'
+  ( cd "$P" && git reset -q --hard )
+  # a note left outside .ai/ during a turn: mentioned once
+  S='"session_id":"n1"'
+  echo "{$S,\"prompt\":\"x\"}" | cli "$P" start >/dev/null
+  printf '# Notes\n' > "$P/FEATURE_SUMMARY.md"
+  out="$(echo "{$S,\"stop_hook_active\":false}" | cli "$P" check)"
+  has  "a loose note written this turn is mentioned"   "$out" 'You wrote notes outside .ai/: `FEATURE_SUMMARY.md`'
+  equals "...only once"                                "$(echo "{$S,\"stop_hook_active\":true}" | cli "$P" check)" ""
+  rm -f "$P/FEATURE_SUMMARY.md"
+fi
+
+# ---------------------------------------------------------------- a PlayMaker game: state machines, vendor packs, UTF-16 code
+
+section "playmaker"
+if ! skip; then
+  P=$(new_project playmaker); mkdir -p "$P/Library/PackageCache" "$P/Assets/PM/Actions" "$P/Assets/Docs Pack" "$P/Assets/com.vendor.tool/Editor" "$P/Assets/Toolkit/Editor" "$P/Assets/Sounds Co/Examples" "$P/Assets/Game"
+  printf '  companyName: Our Studio\n' > "$P/ProjectSettings/ProjectSettings.asset"
+  printf 'pdf\n' > "$P/Assets/Docs Pack/Pack V1.2.3 Documentation.pdf"; printf 'using UnityEngine;\npublic class DocsPack : MonoBehaviour {}\n' > "$P/Assets/Docs Pack/DocsPack.cs"
+  printf 'using UnityEngine;\npublic class VendorTool : MonoBehaviour {}\n' > "$P/Assets/com.vendor.tool/Editor/VendorTool.cs"
+  printf 'readme\n' > "$P/Assets/Toolkit/Readme.txt"; printf 'using UnityEngine;\npublic class Toolkit : MonoBehaviour {}\n' > "$P/Assets/Toolkit/Editor/Toolkit.cs"
+  printf 'using UnityEngine;\npublic class Sample : MonoBehaviour {}\n' > "$P/Assets/Sounds Co/Examples/Sample.cs"
+  for n in 1 2 3 4; do printf '// (c) Copyright Other Games LLC. All rights reserved.\nusing HutongGames.PlayMaker;\npublic class Extra%s : FsmStateAction {}\n' $n > "$P/Assets/PM/Actions/Extra$n.cs"; done
+  for n in 1 2 3; do printf '// Copyright Our Studio\nusing UnityEngine;\npublic class Own%s : MonoBehaviour {}\n' $n > "$P/Assets/Game/Own$n.cs"; done
+  # a PlayMaker action saved as UTF-16 (as Visual Studio can on Windows)
+  python3 -c 'import sys; open(sys.argv[1],"wb").write("// action\nusing HutongGames.PlayMaker;\nnamespace HutongGames.PlayMaker.Actions {\n  public class SayHello : FsmStateAction {}\n}\n".encode("utf-16"))' "$P/Assets/Scripts/SayHello.cs"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000bb01\n' > "$P/Assets/Scripts/SayHello.cs.meta"
+  cat > "$P/Assets/Game/Menu.prefab" <<'YAML'
+%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+  m_Name: Menu
+  m_IsActive: 1
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Father: {fileID: 0}
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: PlayButton
+  m_IsActive: 1
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 2}
+--- !u!114 &3
+MonoBehaviour:
+  m_GameObject: {fileID: 1}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000bb02, type: 3}
+  fsm:
+    dataVersion: 2
+    name: Menu Logic
+    startState: Setup
+    states:
+    - name: Setup
+      transitions:
+      - fsmEvent:
+          name: FINISHED
+          isSystemEvent: 1
+        toState: Listen
+      actionData:
+        actionNames:
+        - HutongGames.PlayMaker.Actions.SayHello
+        - HutongGames.PlayMaker.Actions.FindChild
+        customNames:
+        - 
+        - 
+        fsmStringParams:
+        - useVariable: 0
+          value: PlayButton
+        stringParams:
+        - 'Hello
+
+'
+    - name: Listen
+      transitions: []
+      actionData:
+        actionNames:
+        - HutongGames.PlayMaker.Actions.SendEvent
+        fsmStringParams: []
+    events:
+    - name: Play Pressed
+      isSystemEvent: 0
+    globalTransitions: []
+    variables:
+      floatVariables:
+      - name: speed
+        value: 1
+YAML
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000bb03\n' > "$P/Assets/Game/Menu.prefab.meta"
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  # vendor packs found by more kinds of signs; the studio's own code isn't
+  c="$(grep '^THIRD_PARTY=' "$P/.ai/config")"
+  has  "vendor: one documentation PDF (two kinds of sign)" "$c" "Assets/Docs Pack"
+  has  "vendor: a reverse-domain folder"               "$c" "Assets/com.vendor.tool"
+  has  "vendor: a readme with its own Editor folder"   "$c" "Assets/Toolkit"
+  has  "vendor: nothing but an Examples folder"        "$c" "Assets/Sounds Co"
+  has  "vendor: someone else's copyright headers"      "$c" "Assets/PM"
+  hasnt "...but not the studio's own copyright"        "$c" "Assets/Game"
+  # re-install: new finds are suggested, the team's list is kept
+  printf 'readme\n' > "$P/Assets/Game2Readme.txt"; mkdir -p "$P/Assets/Later/Demo"; printf 'readme\n' > "$P/Assets/Later/README.md"
+  out="$("$ROOT/install.sh" "$P" 2>&1)"
+  has  "re-install suggests newly found packs"         "$out" "these also look like Asset Store packs or SDKs: Assets/Later"
+  equals "...without changing THIRD_PARTY="           "$(grep '^THIRD_PARTY=' "$P/.ai/config")" "$c"
+  rm -rf "$P/Assets/Later" "$P/Assets/Game2Readme.txt"
+  # the scene outline shows state machines: states, actions, the strings they use, transitions; YAML with empty
+  # list items and a quoted string that ends at column 0 is read whole
+  out="$(cli "$P" scene Menu)"
+  has  "outline: the state machine"                    "$out" 'PlayMakerFSM: state machine `Menu Logic`: starts in `Setup`, 2 state(s); events: `Play Pressed`; variables: speed (float)'
+  has  "outline: a state with its actions and transition" "$out" '◦ `Setup`: SayHello, FindChild ("PlayButton", "Hello") | `FINISHED` → `Listen`'
+  has  "...and the states after it (parsed past the odd YAML)" "$out" '◦ `Listen`: SendEvent'
+  # a UTF-16 C# file is read: refs knows the class and where state machines use it
+  out="$(cli "$P" refs SayHello)"
+  has  "refs: a UTF-16 action class"                   "$out" 'Base classes: `FsmStateAction`'
+  has  "...and the state machines that use it"         "$out" 'state machine `Menu Logic`, state `Setup`'
+  # renaming a PlayMaker action class that state machines use
+  python3 -c 'import sys; p=sys.argv[1]; t=open(p,"rb").read().decode("utf-16"); open(p,"wb").write(t.replace("class SayHello","class SayHi").encode("utf-16"))' "$P/Assets/Scripts/SayHello.cs"
+  has  "guard: a renamed action that state machines use (UTF-16 file)" "$(cli "$P" guard)" 'The PlayMaker action `SayHello` was renamed or removed'
+  ( cd "$P" && git checkout -q -- . )
+  # renaming an object that a state machine's FindChild action names
+  perl -0pi -e 's/m_Name: PlayButton\n/m_Name: StartButton\n/' "$P/Assets/Game/Menu.prefab"
+  has  "guard: an object that PlayMaker finds by name, renamed" "$(cli "$P" guard)" 'but PlayMaker actions find it by the old name'
+  ( cd "$P" && git checkout -q -- . )
+  # the facts list the state machines
+  python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null
+  has  "facts: a PlayMaker section"                    "$(cat "$P/.ai/generated/unity-facts.md")" '`Assets/Game/Menu.prefab` (1): `Menu` › `Menu Logic` (2 states)'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

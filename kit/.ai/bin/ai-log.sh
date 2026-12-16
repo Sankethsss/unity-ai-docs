@@ -78,7 +78,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs|guard|calls|fix-guid|edit|jobs|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|refs|guard|calls|anims|fix-guid|edit|jobs|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -90,7 +90,7 @@ HOOKS_DIR="$(cd "$(dirname "$0")" && pwd)"
 GENERATED_GLOBS="*.csproj *.sln"                # files Unity regenerates; agents shouldn't edit them
 # Third-party folders left out of coverage, matched in any case (keep in step with THIRD_PARTY_NAMES in
 # ai_unity_reader.py). More in .ai/config: THIRD_PARTY=Assets/Shared Audio,SomeSdk
-THIRD_PARTY_RE='^Assets/([^/]+/)?(plugins|third[ _-]?party[^/]*|vendors?|asset ?store[^/]*|samples|textmesh ?pro|googlemobileads|uniwebview|externaldependencymanager|levelplay|ironsource|maxsdk|unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer)/'
+THIRD_PARTY_RE='^Assets/([^/]+/)?(plugins|third[ _-]?party[^/]*|vendors?|asset ?store[^/]*|samples|textmesh ?pro|googlemobileads|uniwebview|externaldependencymanager|levelplay|ironsource|maxsdk|unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer|playmaker|dotween[^/]*|gleyplugins)/'
 MARKER="<!-- NEW ENTRIES BELOW -->"
 TAB="$(printf '\t')"
 
@@ -460,7 +460,7 @@ lint_names() {  # backticked code names (Class, Class.Member) in the map that ap
   mkdir -p "$AI/.state"
   # Known names: identifiers in the C# code, asset file names (scenes, prefabs, ...),
   # tags/layers (TagManager, text or binary) and package names.
-  { find "$ROOT/Assets" -name '*.cs' -print0 2>/dev/null | xargs -0 cat 2>/dev/null
+  { find "$ROOT/Assets" -name '*.cs' -print0 2>/dev/null | xargs -0 cat 2>/dev/null | LC_ALL=C tr -d '\000'   # (UTF-16 files too)
     find "$ROOT/Assets" -type f ! -name '*.meta' 2>/dev/null | sed 's#.*/##; s#\.[^.]*$##'
     cat "$ROOT/ProjectSettings/TagManager.asset" "$ROOT/Packages/manifest.json" 2>/dev/null
   } | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$ids"
@@ -668,6 +668,13 @@ warm_caches() {  # build the scan caches in the background (a new clone, or afte
   return 0
 }
 
+loose_notes() {  # Markdown files that aren't in git yet, outside the places docs belong (.ai/, docs/, READMEs, tool folders)
+  is_git || return 0
+  git -C "$ROOT" ls-files --others --exclude-standard -- '*.md' '*.MD' 2>/dev/null \
+    | grep -vE '^(\.ai|docs|Docs|Documentation|\.github|\.claude|\.cursor|\.gemini|\.agents|\.windsurf|Packages)/' \
+    | grep -viE '(^|/)(README|CHANGELOG|LICENSE|CONTRIBUTING|AGENTS|CLAUDE|GEMINI)[^/]*$' | sort
+}
+
 reason_tags() {  # short names for what a block message is about, for the statistics
   local t="" m="$1"
   case "$m" in *"did not log"*) t="$t,no-log" ;; esac
@@ -678,6 +685,7 @@ reason_tags() {  # short names for what a block message is about, for the statis
   case "$m" in *"compile errors"*) t="$t,compile" ;; esac
   case "$m" in *"map (.ai/) still lists"*|*"PROJECT_MAP.md (or .ai/features/) still lists"*|*"map still names"*|*"project map has problems"*) t="$t,map" ;; esac
   case "$m" in *"files that Unity generates"*) t="$t,generated" ;; esac
+  case "$m" in *"You wrote notes outside .ai/"*) t="$t,loose-notes" ;; esac
   case "$m" in *"line endings"*) t="$t,line-endings" ;; esac
   case "$m" in *".meta"*) case "$t" in *references*) ;; *) t="$t,meta" ;; esac ;; esac
   t="${t#,}"; printf '%s' "${t:-other}"
@@ -1393,6 +1401,7 @@ start)
     done > "$STATE/eol.base"
     # shellcheck disable=SC2086
     git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null > "$STATE/gen.base"
+    loose_notes > "$STATE/notes.base"
   fi
   emit_quiet; exit 0
   ;;
@@ -1464,7 +1473,18 @@ check)
     while IFS= read -r f; do GEN+=("$f"); done < <(git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null \
       | grep -Fvxf "$STATE/gen.base" | cut -c4- | sed 's/.* -> //' | from_repo_root)
   fi
-  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && { stop_passed; exit 0; }
+  # Notes the agent wrote outside .ai/ this turn (FEATURE_SUMMARY.md, ..._COMPLETE.md): the next agent won't find them
+  NOTES_MSG=""
+  if [ -f "$STATE/notes.base" ]; then
+    touch "$STATE/notes.told"
+    new_notes="$(loose_notes | grep -Fvxf "$STATE/notes.base" | grep -Fvxf "$STATE/notes.told" || true)"
+    if [ -n "$new_notes" ]; then
+      printf '%s\n' "$new_notes" >> "$STATE/notes.told"
+      NOTES_MSG="
+You wrote notes outside .ai/: $(printf '%s' "$new_notes" | sed 's/^/`/; s/$/`/' | paste -sd, - | sed 's/,/, /g'). The next agent reads the project map, not loose files: put what will stay true (how the feature works, where it lives, how to extend it, gotchas) in .ai/PROJECT_MAP.md or .ai/features/<name>.md, and what you changed in the changelog, then delete the note. If the user asked for this file, keep it and finish."
+    fi
+  fi
+  [ ${#FILES[@]} -eq 0 ] && [ ${#GEN[@]} -eq 0 ] && [ -z "$NOTES_MSG" ] && { stop_passed; exit 0; }
 
   # What did the agent add to the changelog this turn?
   NEWTEXT=""
@@ -1474,6 +1494,7 @@ check)
   AGENT_NAME="$AGENT_NAME${model:+ ($model)}"
   EVAL_CACHE=1 evaluate
 
+  PROBLEMS="$PROBLEMS$NOTES_MSG"
   [ -z "$PROBLEMS" ] && { record_stat "stop" pass "$SECONDS"; stop_passed; exit 0; }
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
   if [ "$count" -ge "$MAX_BLOCKS" ]; then
@@ -1512,7 +1533,7 @@ verify)
   verify || exit 1
   ;;
 
-scene|refs|guard|calls|fix-guid|edit|jobs)
+scene|refs|guard|calls|anims|fix-guid|edit|jobs)
   cmd="$MODE"; [ "$cmd" = scene ] && cmd=outline
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
@@ -1612,7 +1633,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

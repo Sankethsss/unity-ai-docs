@@ -31,6 +31,8 @@ Name the files it changed in your entry.
 ## Methods called from the Inspector
 Buttons and animation events call methods by name, so the compiler can't see them. After renaming or removing one, `bash .ai/bin/ai-log.sh calls apply` renames the saved calls (binary files through the Unity Editor). A rename it didn't detect: `bash .ai/bin/ai-log.sh calls rename <Class.Old> <New>` first.
 
+Animation clips address GameObjects by path from their Animator. After renaming or moving an object that clips animate, `bash .ai/bin/ai-log.sh anims apply` re-binds them (the guard names the clips). A renamed script field that clips animate is re-bound by `fields apply`. Strings in code aren't updated for you: method names in `Invoke`/`SendMessage`/`StartCoroutine`, `Find("name")`, `Resources.Load("path")` and Animator parameter names; the guard lists them.
+
 ## Assets and .meta files
 Every reference in scenes and prefabs goes through the guid in the asset's `.meta`. Move each file together with its `.meta` (`git mv` both), and never delete or rewrite a `.meta` whose asset stays.
 - `bash .ai/bin/ai-log.sh fix-guid <asset>` puts the old guid back.
@@ -59,4 +61,4 @@ They apply to every tool and person: commits that delete or move files the map s
 `Library/`, `Temp/`, `Logs/`, `UserSettings/`, `.meta`-only changes, and files listed in `IGNORE_CHANGES` in `.ai/config` (Unity rewrites those on its own). Old changelog entries are archived by the hook.
 
 ## Jobs for the Unity Editor
-`edit`, and `calls apply` / `fields apply` for binary files, queue jobs that the Unity Editor applies. A job waits if the branch, the commit or one of its files changed since it was queued, or if it is older than `JOB_MAX_DAYS`. `bash .ai/bin/ai-log.sh jobs` lists them and why they wait; `jobs retry <id>` re-queues one for the files as they are now (check the file first), `jobs drop <id>` removes it.
+`edit`, and `calls apply` / `fields apply` / `anims apply` for binary files, queue jobs that the Unity Editor applies. A job waits if the branch, the commit or one of its files changed since it was queued, or if it is older than `JOB_MAX_DAYS`. `bash .ai/bin/ai-log.sh jobs` lists them and why they wait; `jobs retry <id>` re-queues one for the files as they are now (check the file first), `jobs drop <id>` removes it.

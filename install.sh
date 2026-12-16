@@ -124,6 +124,10 @@ NEW_CONFIG=""; [ -e "$DEST/.ai/config" ] || NEW_CONFIG=1
 copy_if_missing ".ai/config"
 add_config_default REQUIRE_LOG_FOR
 add_config_default IGNORE_CHANGES
+# defaults added in later versions that an existing list lacks: mention them, don't change the team's list
+MISSING_IGN="$(grep -E '^IGNORE_CHANGES=' "$KIT/.ai/config" | cut -d= -f2- | tr ',' '\n' | while IFS= read -r g; do
+  grep -E '^IGNORE_CHANGES=' "$DEST/.ai/config" | tail -n1 | cut -d= -f2- | tr ',' '\n' | grep -qxF -- "$g" || printf '%s ' "$g"; done)"
+[ -n "$MISSING_IGN" ] && echo "  note     newer default IGNORE_CHANGES entries (files Unity rewrites itself) not in your .ai/config: $MISSING_IGN"
 add_config_default UNITY_BRIDGE
 add_config_default UNITY_COMPILE_WAIT
 add_config_default UNITY_START_WAIT
@@ -138,6 +142,9 @@ if [ -n "$NEW_CONFIG" ] || ! grep -q "^THIRD_PARTY=" "$DEST/.ai/config" 2>/dev/n
     echo "           $(printf '%s' "$VENDOR" | sed 's/,/, /g')"
     echo "           If one is your own code, take it out of THIRD_PARTY= in .ai/config."
   fi
+else   # already set (by you, or an earlier install): only suggest folders found now that it doesn't cover
+  VENDOR="$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); from ai_unity_reader import vendor_folders; print(", ".join(vendor_folders(sys.argv[2])))' "$KIT/.ai/bin" "$DEST" 2>/dev/null)"
+  [ -n "$VENDOR" ] && echo "  note     these also look like Asset Store packs or SDKs: $VENDOR. If they are, add them to THIRD_PARTY= in .ai/config."
 fi
 set_config AGENTS "$AGENTS"
 # Before 0.16.0, guard accept / fields rename / fields drop were kept per machine: move them into .ai/checks.json (committed)

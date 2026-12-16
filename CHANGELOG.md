@@ -6,6 +6,49 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.20.0 (2026-12-16)
+
+The faults found in the real projects had one thing in common: something names an asset, object or method in a way the kit didn't read, so a change that compiles breaks at runtime. This release looks for the other such names, measured on the three test projects first (they hold 25 `Resources.Load` paths, 20 `SendMessage`/`StartCoroutine` strings, 40 Animator parameters set by name, 50 `Find` calls and 600 animation clips).
+
+### Added
+- **Animation clips follow renames.** Clips address GameObjects by their path from the Animator, and script fields by name. The guard now finds a GameObject renamed or moved (in text and binary scenes and prefabs) while the clips of an Animator above it still address it, and names the clips; **`ai-log.sh anims apply`** re-binds them. A renamed script field that clips animate is reported by `fields`, and `fields apply` re-binds those curves too; a removed one is reported. Text clips are rewritten here, with the CRC32 path and field hashes Unity keeps (byte-identical to what Unity writes when it re-saves the clip); binary clips through a new Unity bridge job that re-binds the curves with `AnimationUtility`. Tested in Unity 6: the re-bound clip moves and animates the renamed object and field.
+- **Guard: names that code uses at runtime.**
+  - an asset under `Resources/` moved or renamed (its guid survives, so nothing else noticed) while code loads it by its old path, or builds paths from its old folder (`Resources.Load("Props/" + name)`);
+  - a method renamed while code calls it with `Invoke`, `InvokeRepeating`, `SendMessage`, `BroadcastMessage` or `StartCoroutine("…")`;
+  - an Animator parameter or state removed or renamed in a controller while code sets it by name (`SetTrigger`, `SetBool`, `Play`, `CrossFade`, …), and a note when new code uses a name no controller has;
+  - a GameObject renamed while code `Find`s it by the old name;
+  - a class renamed or moved to another namespace while `[SerializeReference]` data names it (the fix, `[MovedFrom(...)]`, is in the message);
+  - a new method one letter off a Unity message (`Udpate`, `start`, `OnEnabled`), which Unity would never call; and a note when a Unity message is removed from a class.
+
+### Added from a fourth project (Unity 6.3, never opened on this machine, so no `Library/`; a large Asset Store pack; 18 assembly definitions)
+- **Broken references without `Library/`.** Until Unity has opened a project, package assets can't be told from deleted ones, so the facts checked only empty script slots (also in CI). They now also report every reference to a project asset whose `.meta` was deleted in git history, naming the old path (`points to a deleted asset (was Assets/.../Frame.png)`); the outline and `refs` name it the same way. On this project it found a real one: a prefab still showing a sprite deleted months earlier.
+- **Unity's UI and TextMesh Pro components are named without `Library/`** (`Image`, `Button`, `TextMeshProUGUI`, …: their script guids never change), instead of `script <guid>`.
+- **Loose notes are caught.** Agents had left eight notes at the project root (`<FEATURE>_IMPLEMENTATION_COMPLETE.md`, setup guides: 63 KB) that the next agent never reads. The Stop hook now mentions, once, a notes file written during the turn outside `.ai/`, `docs/` and READMEs; the rules say to put lasting knowledge in the map; `/map-project` folds existing notes into the map and lists them so they can be deleted.
+
+### Added from a fifth project (Unity 2022.3, built almost entirely in PlayMaker: 275 state machines, 1,200 vendor scripts)
+- **PlayMaker support.** Projects whose logic lives in PlayMaker state machines instead of C#:
+  - the scene outline shows each state machine readably: its states with their actions, the strings they use and their transitions, its events and variables (before, only a component called `PlayMaker`); prefab-instance overrides of the state machine's internals are counted instead of listed;
+  - `unity-facts.md` gets a "PlayMaker state machines" section (look-alike prefabs grouped, as for content prefabs);
+  - `refs <action class>` lists the state machines and states that use a PlayMaker action;
+  - the guard blocks renaming or deleting an action class that state machines use (PlayMaker finds actions by class name, so they'd go missing), and renaming a GameObject that a state machine's `FindChild` / `GetChild` action names.
+- **More vendor packs are recognised on install:** signs are counted by kind anywhere in a name (a readme, license, changelog, documentation, a PDF, Demo/Examples/About folders, version numbers, DLLs), plus a readme or docs with its own `Editor` folder, a reverse-domain folder (`com.company.tool`), a folder holding nothing but examples, and scripts that mostly start with someone else's copyright line (not the company in Player Settings). PlayMaker, DOTween and Gley are known by name. On this project the scripts counted as the game's own went from 1,261 to 9.
+- **Re-installing** suggests vendor folders found since (without changing `THIRD_PARTY=`), and names default `IGNORE_CHANGES` entries a project's list lacks.
+- **`IGNORE_CHANGES` defaults** now include `Assets/AddressableAssetsData/link.xml` and `addressables_content_state.bin`, which Addressables rewrites (or deletes) on its own when Unity opens the project.
+
+### Fixed
+- **C# files saved as UTF-16** (Visual Studio on Windows can do this) were read as garbage: their classes, methods and fields were missing from `refs`, the guard, the fields check, `lint` and the facts. All C# is now decoded by its byte-order mark or layout.
+- **Text scenes and prefabs were cut short** at an empty string in a list (`- `) or at a quoted string with a line break (Unity writes its end at column 0): the rest of the object was lost, so outlines, `refs` and checks saw only part of it. On the PlayMaker project 164 of 297 text files were affected; on others, multi-line texts read as one line. Quoted strings now follow YAML folding (`More\nApps`).
+- **Private fields with an attribute before `[SerializeField]` were invisible to the field checks** (`[Header("…")] [SerializeField] private float limit;`, `[Tooltip("…")] [SerializeField] …`): several `[..]` in a row were read as one attribute. Renaming such a field didn't report its saved values. This affected 800 of the fields in one test project and 168 in another.
+- **A class whose base list spans lines** (`class X : MonoBehaviour,` then interfaces on the next line) wasn't read: its methods, base class and interfaces were missing from the guard, `refs` and the message checks.
+- **Paths with spaces in git history** (`Art Work/Frame (big).png`) were skipped when reading deleted files (git quotes them in diffs).
+- **A deleted asset's name in a string in vendor code** (`"Ads"` in an Asset Store pack) was listed as a use of it; only the project's own code counts now.
+- **Deleting any asset under `Resources/` was blocked**, even when nothing loaded it: the "loadable with Resources.Load" hint counted as a use. Only code that loads it by its path counts now.
+
+### Upgrade note
+- Re-run `install.sh`. The scan cache format changed, so the first check after upgrading reads the project again (install starts that in the background). Unity picks up the updated bridge on its next refresh.
+
+---
+
 ## 0.19.0 (2026-12-16)
 
 Found by installing the kit on two more real projects: a Unity 6.3 game with Addressables and a vendor folder named `Third Party Assets`, and a large Unity 6 app (2,700 prefabs, 80 scenes, 2 GB of assets, Git LFS, Asset Store packs).

@@ -110,6 +110,7 @@ It works out exactly what changed this turn (files edited with Edit/Write, plus 
 | The change renamed or removed code the map names | Which names, in which map file |
 | The change breaks references (`.meta` files, deleted assets in use, methods buttons still call) | What breaks, where, and the fix (feature 12) |
 | A generated file was edited (`*.csproj`, `*.sln`, `Library/`) | To revert it and change the real source |
+| The agent wrote a loose notes file this turn (`FEATURE_SUMMARY.md`, outside `.ai/`, `docs/` and READMEs) | Once: to put what stays true in the map and delete the note, unless the user asked for it |
 | A file's line endings were converted | To restore them |
 | Unity is open and reports compile errors | The errors (it first waits for the compile) |
 | A renamed or removed serialized field still has saved values | The `fields` command to run |
@@ -141,7 +142,7 @@ Part of the facts. Per project scene and prefab, with the object path and field:
 - fields that point to a deleted asset (`Background/Sky › SpriteRenderer.m_Sprite`), Addressables `AssetReference` fields included;
 - prefab instances whose prefab was deleted, or that override a field with a deleted asset.
 
-When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache` (in a git worktree without one, the main checkout's); Unity's built-in resources and the old UI DLL IDs aren't reported.
+When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache` (in a git worktree without one, the main checkout's). Without it (a project Unity never opened on this machine, or CI), references to project assets deleted in git history are still reported, with their old path, and Unity's UI and TextMesh Pro components are still named; Unity's built-in resources and the old UI DLL IDs aren't reported.
 
 ## 10. Scene outline: `scene`
 ```bash
@@ -176,6 +177,13 @@ Only files whose bytes contain the asset's guid are parsed, so it's quick even o
 
 # Safe changes and refactoring
 
+## 11b. PlayMaker state machines
+For projects built with PlayMaker (visual scripting), whose logic lives in state machines saved inside scenes and prefabs:
+- `scene <file>` shows each state machine: its states with their actions, the strings they use (scene names, events, object names) and transitions, plus its events and variables;
+- `unity-facts.md` lists the state machines per scene and prefab;
+- `refs <action class>` lists the state machines and states that use a PlayMaker action;
+- the guard blocks renaming or deleting an action class that state machines use, and renaming a GameObject that a `FindChild` / `GetChild` action names.
+
 ## 12. Guard: references a change breaks
 ```bash
 bash .ai/bin/ai-log.sh guard
@@ -188,8 +196,16 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A file moved without its `.meta`, or renamed by deleting it and writing a new file (paired by content) | `fix-guid <new path>` restores the old `.meta` there (next time: `git mv` both) |
 | A deleted asset whose `.meta` was left behind | Delete the `.meta` too (a note) |
 | A MonoBehaviour or ScriptableObject whose class name no longer matches its file name | Rename the class or the file (Unity can't load it otherwise) |
-| A deleted asset that scenes, prefabs, Addressables references or Build Settings still use | Restore it, remove the uses first, or `guard accept <path>` |
+| A deleted asset that scenes, prefabs, Addressables references, Build Settings or `Resources.Load` paths in code still use | Restore it, remove the uses first, or `guard accept <path>` |
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
+| A renamed method that code calls by name (`Invoke`, `SendMessage`, `StartCoroutine("…")`) | Change the strings (or use `nameof`) |
+| A misspelt Unity message (`Udpate`, `start`, `OnEnabled`): Unity never calls it | Fix the name, or `guard accept` if it's a normal method |
+| A GameObject renamed or moved while animation clips address it by path | `anims apply` re-binds the clips (text clips with their path hashes; binary clips through the Unity Editor) |
+| A GameObject renamed while code `Find`s it by the old name, or a PlayMaker `FindChild` / `GetChild` action names it | Change the name in the code or the action |
+| A PlayMaker action class renamed or deleted while state machines use it | Rename it back, or replace the action in PlayMaker |
+| An asset under `Resources/` moved or renamed (the guid survives, but `Resources.Load("old/path")` and paths built from the folder name don't) | Change the path in the code |
+| An Animator parameter or state removed or renamed while code sets it by name (`SetTrigger("…")`, `Play("…")`) | Rename it in the code too |
+| A class renamed or moved to another namespace while `[SerializeReference]` data names it | `[MovedFrom(...)]` on the class (the message gives it) |
 | A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
 
 `calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
@@ -213,6 +229,8 @@ When a `public` or `[SerializeField]` field disappears from a class (compared wi
 - **Removed but set somewhere:** reported until it's declared a rename or `fields drop`ped.
 
 No attribute is ever added to the code. The Stop hook, `verify` and the pre-commit check block until the values have moved and are staged. Not covered yet: fields of nested `[Serializable]` classes, and `AnimationCurve`, `Gradient` and `[SerializeReference]` values.
+
+Animation clips animate script fields by name too: a renamed field that clips animate is reported, and `fields apply` re-binds those curves (text clips directly, with the hash Unity keeps for the name; binary clips through the Unity Editor). A removed field that clips animate is reported, so those curves don't silently do nothing.
 
 ## 15. Unity Editor bridge
 **Package:** `Packages/com.ai-docs.bridge` (Unity 2019.4+, Editor only, nothing goes into builds). Leave it out with `install.sh --no-unity-bridge`.

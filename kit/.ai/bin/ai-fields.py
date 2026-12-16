@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import is_third_party, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
+from ai_unity_reader import is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -49,14 +49,15 @@ def git_file(spec):   # all files from git through one process
     return _git.get(spec)
 
 
-def base_file(path):   # the file at HEAD, or None
-    return git_file(f"{BASE}:{path}")
+def base_file(path):   # the file at HEAD, or None (C# as UTF-8, whatever its encoding)
+    d = git_file(f"{BASE}:{path}")
+    return to_utf8(d) if path.endswith(".cs") else d
 
 
 def target_file(path):   # the file being checked: working copy, or the index with --staged
-    if STAGED: return git_file(f":{path}")
-    try: return open(os.path.join(ROOT, path), "rb").read()
+    try: d = git_file(f":{path}") if STAGED else open(os.path.join(ROOT, path), "rb").read()
     except OSError: return None
+    return to_utf8(d) if path.endswith(".cs") else d
 
 
 def changed_paths(pattern):
@@ -161,7 +162,8 @@ def _field(stmt, strs):
     if not m: return None
     ftype, decls = re.sub(r"\s+", "", m.group(1)), m.group(2)
     a = " ".join(attrs)
-    names = [re.sub(r"\s", "", x) for x in re.split(r",(?![^(]*\))", a)]
+    # each [..] can hold several attributes ([Header("x"), SerializeField]); several [..] can come in a row
+    names = [re.sub(r"\s", "", x) for at in attrs for x in re.split(r",(?![^(]*\))", at)]
     serialized = ("public" in mods or any(re.search(r"(^|\.)Serialize(Field|Reference)(Attribute)?(\(|$)", x) for x in names))
     if not serialized or re.search(r"(^|[.,\s])NonSerialized", a): return None
     formerly = [strs[int(k)] for k in re.findall(r"FormerlySerializedAs\s*\(\s*__S(\d+)__", a)]
@@ -446,7 +448,7 @@ def partial_parts(paths, readers):
                 if not f.endswith(".cs"): continue
                 rp = os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/")
                 if rp in paths: continue
-                try: text = open(os.path.join(d, f), encoding="utf-8", errors="replace").read()
+                try: text = read_code(os.path.join(d, f))
                 except OSError: continue
                 if names & set(PARTIAL.findall(text)): out.append(rp)
     return out
@@ -548,7 +550,7 @@ def analyse():
                 all_cs[os.path.splitext(f)[0]] = p
     bases = {}
     for name, p in all_cs.items():
-        try: text = open(os.path.join(ROOT, p), errors="ignore").read()
+        try: text = read_code(os.path.join(ROOT, p))
         except OSError: continue
         for m in re.finditer(r"class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*([\w.]+)", text):
             bases[m.group(1)] = m.group(2).split(".")[-1]
@@ -570,6 +572,7 @@ def analyse():
     # the files that may hold them
     listing = (git("ls-tree", "-r", "-z", "--name-only", BASE, "--", "Assets") or "").split("\0")
     assets = [p for p in listing if p.endswith(ASSET_EXT) and not is_third_party(ROOT, p)]
+    anims = [p for p in listing if p.endswith(".anim") and not is_third_party(ROOT, p)]
     # files that differ from HEAD anywhere (index or working copy): their "before" values come from HEAD
     modified = {x for x in (git("diff", "--name-only", "-z", BASE, "--", "Assets") or "").split("\0") if x}
     def base_data(p):
@@ -594,7 +597,12 @@ def analyse():
         nd = default_of(new_init, nstrs, enums) if to else UNKNOWN
         guids = guids_for(cls)
         r = {"class": cls, "field": name, "type": ftype, "to": to, "reason": reason, "old_default": od,
-             "new_default": nd, "set": [], "defaults": [], "overrides": [], "unread": []}
+             "new_default": nd, "set": [], "defaults": [], "overrides": [], "unread": [], "guids": sorted(guids), "clips": []}
+        for p in anims:   # animation clips that animate the field by name (as the files are now)
+            data = target_file(p)
+            if not data or name.encode() not in data or not contains_guid(data, guids): continue
+            if any(cid == 114 and g in guids and (a == name or a.startswith(name + ".")) for _, a, cid, g in clip_bindings(data)):
+                r["clips"].append((p, data[:5] == b"%YAML"))
         for p in assets:
             if p not in cache: cache[p] = base_data(p)
             data = cache[p]
@@ -789,6 +797,21 @@ def check(apply=False):
             info.append(f"`{key}`: removed from a [Serializable] class, whose values are saved inside other components; "
                         "those aren't checked, so look at them in the Inspector")
             continue
+        clips = r.get("clips") or []
+        if clips:   # animation clips animate the field by name
+            names = ", ".join(f"`{c}`" for c, _ in clips[:8]) + (f" and {len(clips) - 8} more" if len(clips) > 8 else "")
+            if r["reason"] == "renamed":
+                text_c, bin_c = [c for c, t in clips if t], [c for c, t in clips if not t]
+                if apply: done.extend(apply_clips(r, text_c, bin_c))
+                elif text_c or (bin_c and not anims_pending_for(key)):
+                    action.append(f"`{key}` was renamed to `{r['to']}`, but animation clips animate it by the old name, so those curves "
+                                  f"now do nothing: {names}. Run `bash .ai/bin/ai-log.sh fields apply` to update them.")
+                else:
+                    unity.append(f"`{key}` → `{r['to']}`: {len(bin_c)} binary clip(s) wait for the Unity Editor to re-bind their curves.")
+            elif r["reason"] != "dropped":
+                action.append(f"`{key}` was removed, but animation clips animate it, so those curves now do nothing: {names}. If it was "
+                              f"renamed: `bash .ai/bin/ai-log.sh fields rename {key} <newName>` (that updates them too); otherwise "
+                              "remove those curves in the Animation window, or keep the field.")
         used = r["set"] or r["overrides"]
         if r["reason"] == "dropped" or not used:
             if r["reason"] != "renamed" or not used:
@@ -898,6 +921,32 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
                             "`<Scene>Settings.lighting` asset); say so in your changelog entry: " + ", ".join(olds))
         out.append(f".ai/.state/migrations/{name} (for Unity: {len(binary) + len(ov_bin)} value(s) in binary files"
                    + (f", {len(reserialize)} file(s) to re-save with the new default" if reserialize else "") + ")")
+    return out
+
+
+def anims_pending_for(key):
+    for f in pending_migrations():
+        m = migration_info(f)
+        if m.get("kind") == "anims" and any(f"{x['class']}.{x['from']}" == key for x in m.get("fields", [])): return True
+    return False
+
+
+def apply_clips(r, text_c, bin_c):
+    """Re-bind animation curves to the renamed field: text clips here, binary clips through the Unity bridge."""
+    out, key = [], f"{r['class']}.{r['field']}"
+    for p in text_c:
+        data = (target_file(p) or b"").decode("utf-8", "surrogateescape")
+        new, n = rebind_clip_text(data, fields=[(set(r["guids"]), r["field"], r["to"])])
+        if n:
+            open(os.path.join(ROOT, p), "wb").write(new.encode("utf-8", "surrogateescape")); out.append(p)
+    if bin_c and not anims_pending_for(key):
+        job = {"version": 1, "kind": "anims", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+               "summary": f"{key} → {r['to']} in {len(bin_c)} clip(s)", "files": bin_c, "paths": [],
+               "fields": [{"class": r["class"], "from": r["field"], "to": r["to"]}], **job_stamp(ROOT, bin_c)}
+        os.makedirs(migrations_dir(), exist_ok=True)
+        name = time.strftime("%Y%m%d-%H%M%S") + f"-anims-{r['class']}-{r['field']}.json"
+        json.dump(job, open(os.path.join(migrations_dir(), name), "w"), indent=1)
+        out.append(f".ai/.state/migrations/{name} (for Unity: {len(bin_c)} binary animation clip(s))")
     return out
 
 

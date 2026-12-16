@@ -265,6 +265,24 @@ BASE_KEYS = {"m_ObjectHideFlags", "m_PrefabParentObject", "m_PrefabInternal", "m
 BUILTIN_GUID = re.compile(r"^0{16}[0-9a-f]0{15}$")   # Unity's built-in resources (default sprites, shaders, ...)
 # The old UnityEngine.UI.dll (Unity 4.6 to 2019.1): Unity maps references to it onto the UI package when it loads them
 REMAPPED_GUIDS = {"f70555f144d8491a825f0804e09c671c", "f5f67c52d1564df4a8936ccd202a3bd8"}
+# Unity's UI and TextMesh Pro components keep these script guids in every version, so they can be named even when
+# Library/PackageCache isn't there (a project Unity hasn't opened on this machine, or CI)
+KNOWN_PACKAGE_SCRIPTS = {
+    "fe87c0e1cc204ed48ad3b37840f39efc": "Image", "1344c3c82d62a2a41a3576d8abb8e3ea": "RawImage",
+    "4e29b1a8efbd4b44bb3f3716e73f07ff": "Button", "5f7201a12d95ffc409449d95f23cf332": "Text",
+    "9085046f02f69544eb97fd06b6048fe2": "Toggle", "67db9e8f0e2ae9c40bc1e2b64352a6b4": "Slider",
+    "2a4db7a114972834c8e4117be1d82ba3": "Scrollbar", "1aa08ab6e0800fa44ae55d278d1423e3": "ScrollRect",
+    "d199490a83bb2b844b9695cbf13b01ef": "InputField", "0d0b652f32a2cc243917e4028fa0f046": "Dropdown",
+    "31a19414c41e5ae4aae2af33fee712f6": "Mask", "3312d7739989d2b4e91e6319e9a96d76": "RectMask2D",
+    "e19747de3f5aca642ab2be37e372fb86": "Outline", "cfabb0440166ab443bba8876756fdfa9": "Shadow",
+    "0cd44c1031e13a943bb63640046fad76": "CanvasScaler", "dc42784cf147c0c48a680349fa168899": "GraphicRaycaster",
+    "76c392e42b5098c458856cdf6ecaaaa1": "EventSystem", "4f231c4fb786f3946a6b90b886c48677": "StandaloneInputModule",
+    "30649d3a9faa99c48a7b1166b86bf2a0": "HorizontalLayoutGroup", "59f8146938fff824cb5fd77236b75775": "VerticalLayoutGroup",
+    "8a8695521f0d02e499659fee002a26c2": "GridLayoutGroup", "3245ec927659c4140ac4f8d17403cc18": "ContentSizeFitter",
+    "306cc8c2b49d7114eaa3623786fc2126": "LayoutElement", "86710e43de46f6f4bac7c8e50813a599": "AspectRatioFitter",
+    "f4688fdb7df04437aeb418b961361dc5": "TextMeshProUGUI", "9541d86e2fd84c1d9990edf0852d74ab": "TextMeshPro",
+    "2da0c512f12947e489f739169773d7ca": "TMP_InputField", "7b743370ac3e4ec2a1668f5455a8ef8a": "TMP_Dropdown",
+}
 OLD_UI = {-765806418: "Image", 708705254: "Text", 1392445389: "Button", -1862395651: "EventTrigger"}   # its class IDs
 
 
@@ -286,7 +304,7 @@ def _pptrs(v, path, out):  # every (field path, PPtr) inside a binary object's v
         for x in v: _pptrs(x, path, out)
 
 
-def component_fields(data, known=None):
+def component_fields(data, known=None, deleted=None):
     """-> (components [(object path, script guid, {field: simple value})], prefab overrides [(prefab guid, propertyPath, value)],
     problems [(where, kind, component, field, guid, saved field names)]: missing scripts (kind "script") and references
     to assets that no longer exist ("ref", "prefab", "override"). known: {guid: asset path} of every asset; None checks only for empty script slots."""
@@ -326,7 +344,8 @@ def component_fields(data, known=None):
                 if isinstance(m, dict) and m.get("propertyPath"):
                     overrides.append((src, m["propertyPath"], m.get("value", "")))
     problems = []   # (object path, kind, component, field, guid, saved field names)
-    gone = lambda g: known is not None and g not in known and not BUILTIN_GUID.match(g) and g not in REMAPPED_GUIDS
+    gone = lambda g: (known is not None and g not in known and not BUILTIN_GUID.match(g) and g not in REMAPPED_GUIDS) \
+        or bool(deleted and g in deleted)   # deleted: guids of project assets deleted in git history (known without Library/)
     bad = {i + 1 for i, g in enumerate(ext) if gone(g)}
     types = {pid: t for pid, cid, t, v in objs}
     def prefab_name(src):
@@ -431,7 +450,7 @@ def _block(lines, i, ind):
         return out, i
     d = {}
     while i < len(lines) and lines[i][0] == ind and not lines[i][1].startswith("- "):
-        m = re.match(r"^([^:]+?):(?: (.*))?$", lines[i][1])
+        m = re.match(r"^([^:]+?):(?: (.*))?$", lines[i][1], re.S)   # (a joined quoted value can hold line breaks)
         if not m: i += 1; continue
         k, rest = m.group(1).strip(), m.group(2)
         i += 1
@@ -448,6 +467,36 @@ def _block(lines, i, ind):
     return d, i
 
 
+def _open_quote(line):
+    """The quote character if the line's value starts a quoted string that doesn't end on this line, else None."""
+    t = line.strip()
+    if t.startswith("- "): t = t[2:]
+    m = re.match(r"^[^'\"{\[][^:]*?: (.*)$", t)
+    v = (m.group(1) if m else t).strip()
+    if not v or v[0] not in "'\"": return None
+    inner = v[1:].replace("''", "") if v[0] == "'" else re.sub(r'\\.', "", v[1:])
+    return None if v[0] in inner else v[0]
+
+
+def _join_quoted(rows):
+    """A quoted string that spans lines (a value with line breaks: Unity writes the rest at any indentation, even
+    column 0) is joined onto its first line, so indentation can't end the block early."""
+    out, buf, q, nl = [], None, None, False
+    for l in rows:
+        if buf is not None:   # YAML folding: a line break inside the string is a space, an empty line a line break
+            t2 = l.strip()
+            if not t2: buf += "\n"; nl = True; continue
+            buf += ("" if nl else " ") + t2; nl = False
+            t = l.replace("''", "") if q == "'" else re.sub(r'\\.', "", l)
+            if q in t: out.append(buf); buf = None
+            continue
+        q = _open_quote(l)
+        if q: buf, nl = l, False
+        else: out.append(l)
+    if buf is not None: out.append(buf)
+    return out
+
+
 _DOC_ALL = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n(.*?)(?=^--- !u!|\Z)", re.S | re.M)
 
 
@@ -459,7 +508,8 @@ def yaml_full(text):
     for cid, pid, stripped, body in _DOC_ALL.findall(text):
         rows = body.split("\n")
         typ = rows[0].strip().rstrip(":")
-        lines = [(len(l) - len(l.lstrip(" ")), l.strip()) for l in rows[1:] if l.strip()]
+        # "- " (an empty string in a list) must stay a list item once stripped
+        lines = [(len(l) - len(l.lstrip(" ")), "- " if l.strip() == "-" else l.strip()) for l in _join_quoted(rows[1:]) if l.strip()]
         try:
             d = _block(lines, 0, lines[0][0])[0] if lines else {}
         except Exception:
@@ -496,6 +546,58 @@ def is_pptr(v):
 _assets = {}
 
 
+_deleted = {}
+
+
+def deleted_assets(root):
+    """{guid: path} of project assets whose .meta was deleted in git history (one git log; cached per HEAD). Works
+    without Library/: a reference to one of these guids points to an asset that is gone, not to a package."""
+    if root in _deleted: return _deleted[root]
+    out = {}
+    try:
+        head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10).stdout.strip()
+        cache = os.path.join(root, ".ai", ".state", "deleted-guids.tsv")
+        try:
+            lines = open(cache, encoding="utf-8").read().split("\n")
+            if head and lines[0] == head:
+                out = dict(l.split("\t", 1) for l in lines[1:] if "\t" in l)
+                _deleted[root] = out; return out
+        except OSError:
+            pass
+        log = subprocess.run(["git", "-C", root, "log", "--diff-filter=D", "--no-renames", "--relative", "--format=", "-p",
+                              "--", "Assets/*.meta"], capture_output=True, text=True, timeout=60, errors="replace").stdout
+        cur = None
+        for line in log.split("\n"):
+            if line.startswith("--- "):   # "--- a/path" (a tab after a path with spaces; quoted with C escapes if unusual)
+                p = line[4:].rstrip("\t")
+                if p.startswith('"') and p.endswith('"'):
+                    p = p[1:-1].encode("latin-1", "backslashreplace").decode("unicode_escape").encode("latin-1").decode("utf-8", "replace")
+                cur = p[2:-5] if p.startswith("a/") and p.endswith(".meta") else None
+            elif cur and line.startswith("-guid: "): out.setdefault(line[7:].strip(), cur)
+        if head and os.path.isdir(os.path.join(root, ".ai")):
+            os.makedirs(os.path.dirname(cache), exist_ok=True)
+            open(cache, "w", encoding="utf-8").write(head + "\n" + "\n".join(f"{g}\t{p}" for g, p in out.items()))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _deleted[root] = out
+    return out
+
+
+def to_utf8(data):
+    """C# files can be saved as UTF-16 (Visual Studio does it on Windows): -> the same text as UTF-8 bytes."""
+    if not data: return data
+    if data[:3] == b"\xef\xbb\xbf": return data[3:]
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"): return data.decode("utf-16", "replace").encode("utf-8")
+    if len(data) > 3 and data[1:2] == b"\x00" and data[3:4] == b"\x00" and data[:1] != b"\x00":
+        return data.decode("utf-16-le", "replace").encode("utf-8")
+    return data
+
+
+def read_code(path):
+    """A C# file as text, whatever its encoding (UTF-8, UTF-8 with BOM, UTF-16)."""
+    with open(path, "rb") as fh: return to_utf8(fh.read()).decode("utf-8", "replace")
+
+
 def config_value(root, key, default=""):
     """KEY=value from .ai/config; the last line wins."""
     v = default
@@ -512,7 +614,7 @@ def config_value(root, key, default=""):
 # Keep in step with THIRD_PARTY_RE in ai-log.sh. Add more in .ai/config: THIRD_PARTY=Assets/Shared Audio,SomeSdk
 THIRD_PARTY_NAMES = (r"plugins|third[ _-]?party[^/]*|vendors?|asset ?store[^/]*|samples|textmesh ?pro|"
                      r"googlemobileads|uniwebview|externaldependencymanager|levelplay|ironsource|maxsdk|"
-                     r"unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer")
+                     r"unity-logs-viewer|demigiant|firebase|facebooksdk|applovin|appsflyer|playmaker|dotween[^/]*|gleyplugins")
 _TP = {}
 
 
@@ -530,28 +632,68 @@ def is_third_party(root, p):
     return bool(third_party_re(root).match(p))
 
 
-_VENDOR_SIGNS = re.compile(r"^(readme|license|licence|changelog|change ?log|release ?notes|third[ _-]?party[ _-]?notices)"
-                           r"(\.(txt|md|pdf|rtf|html?))?$|^.*documentation.*$|^.*\.pdf$|^(demo|demos|example|examples|samples?)$", re.I)
+_VENDOR_KINDS = [   # what an Asset Store pack or SDK ships with, as (kind, test on a lower-case file or folder name)
+    ("readme", lambda n: "readme" in n),
+    ("license", lambda n: re.search(r"licen[cs]e|eula|third[ _-]?party[ _-]?notices", n) is not None),
+    ("changelog", lambda n: re.search(r"change ?log|release ?notes|version ?history", n) is not None),
+    ("docs", lambda n: "documentation" in n or "manual" in n or n in ("docs", "doc")),
+    ("pdf", lambda n: n.endswith(".pdf")),
+    ("samples", lambda n: n in ("demo", "demos", "example", "examples", "sample", "samples", "demo scenes", "example scenes")),
+    ("about", lambda n: n == "about"),
+    ("version", lambda n: re.search(r"\bv?\d+\.\d+\.\d+\b", n) is not None),
+    ("dll", lambda n: n.endswith(".dll")),
+]
+
+
+def _company(root):
+    try:
+        m = re.search(r"^  companyName: (.+)$", open(os.path.join(root, "ProjectSettings", "ProjectSettings.asset"), errors="ignore").read(), re.M)
+        return m.group(1).strip().lower() if m else ""
+    except OSError:
+        return ""
+
+
+def _others_copyright(root, rel_dir, sample=20):
+    """Most scripts in the folder start with someone else's copyright line (not the project's company): vendor code."""
+    files = []
+    for d, _, fs in os.walk(os.path.join(root, rel_dir)):
+        files += [os.path.join(d, f) for f in fs if f.endswith(".cs")]
+        if len(files) >= sample: break
+    if len(files) < 3: return False
+    company, hits = _company(root), 0
+    generic = ("games", "game", "studio", "studios", "digital", "interactive", "entertainment", "the", "inc", "llc", "ltd", "gmbh")
+    words = [w for w in re.findall(r"[a-z]{3,}", company) if w not in generic] or ([company.strip()] if company.strip() else [])
+    for p in files[:sample]:
+        try: head = read_code(p)[:600].lower()
+        except OSError: continue
+        m = re.search(r"(?:copyright|\(c\)|©)[^\n]*", head)
+        if m and not any(w in m.group(0) for w in words): hits += 1
+    return hits >= 0.8 * min(len(files), sample)
 
 
 def vendor_folders(root):
-    """Folders right under Assets/ (or one level down) that look like Asset Store packs or SDKs: at least two signs
-    (a readme, license, changelog, documentation, a PDF, a Demo or Examples folder) in the folder itself, and not
-    already third-party. install.sh offers them for THIRD_PARTY= in .ai/config."""
+    """Folders right under Assets/ (or one level down) that look like Asset Store packs or SDKs, and aren't already
+    third-party: two kinds of signs in the folder itself (a readme, license, changelog, documentation, a PDF, a Demo,
+    Examples or About folder, a version number in a file name, a DLL), or a readme/docs with its own Editor folder, or
+    a reverse-domain name (com.company.tool). install.sh puts them in THIRD_PARTY= in .ai/config."""
     out = []
-    base = os.path.join(root, "Assets")
     def look(rel_dir, depth):
         full = os.path.join(root, rel_dir)
         try: names = [n for n in os.listdir(full) if not n.endswith(".meta") and not n.startswith(".")]
         except OSError: return
         if depth > 0 and not is_third_party(root, rel_dir + "/"):
-            if sum(1 for n in names if _VENDOR_SIGNS.match(n)) >= 2:
+            low = [n.lower() for n in names]
+            kinds = {k for k, test in _VENDOR_KINDS for n in low if test(n)}
+            base = os.path.basename(rel_dir)
+            if len(kinds) >= 2 or (kinds & {"readme", "docs", "pdf", "license"} and "editor" in low) \
+                    or re.fullmatch(r"[a-z][a-z0-9]*(\.[a-z0-9_-]+){1,3}", base) or _others_copyright(root, rel_dir) \
+                    or (kinds == {"samples"} and len(names) == 1):   # nothing but a pack's Examples / Demo folder
                 out.append(rel_dir); return
         if depth < 2:
             for n in sorted(names):
                 if os.path.isdir(os.path.join(full, n)) and not is_third_party(root, f"{rel_dir}/{n}/"):
                     look(f"{rel_dir}/{n}", depth + 1)
-    if os.path.isdir(base): look("Assets", 0)
+    if os.path.isdir(os.path.join(root, "Assets")): look("Assets", 0)
     return out
 
 
@@ -701,10 +843,12 @@ class GitFiles:
 
 
 # ---------------------------------------------------------------- what each scene, prefab and asset refers to
-SCAN_VERSION = 1
+SCAN_VERSION = 3
 _GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")
 _CALL_TXT = re.compile(rb"(?:m_MethodName|functionName): *([A-Za-z_][A-Za-z0-9_]*)")
 _TYPE_TXT = re.compile(rb"m_TargetAssemblyTypeName: *([^,\r\n]+)")
+_FSM_ACTIONS = re.compile(rb"actionNames:\n((?:[ \t]+- [\w.+`]+\n)+)")   # PlayMaker state machines: action classes
+_MREF_TXT = re.compile(rb"type: \{class: ([\w`]+), ns: ([\w.]*), asm: ")   # [SerializeReference] data: its class
 _scans = {}
 
 
@@ -715,11 +859,13 @@ def _short_type(t):
 def summarize(data, is_meta=False):
     """-> {"o": own guid (.meta), "g": [guids it refers to], "m": [methods it calls by name (UnityEvents,
     animation events)], "t": [classes those calls name]}, or {"x": 1} if the file can't be read here."""
-    g, m, t, own = set(), set(), set(), None
+    g, m, t, r, pm, own = set(), set(), set(), set(), set(), None
     if is_meta or data[:1] == b"%":
         g = {x.decode() for x in _GUID_TXT.findall(data)}
         m = {x.decode() for x in _CALL_TXT.findall(data)}
         t = {_short_type(x.decode("utf-8", "replace")) for x in _TYPE_TXT.findall(data)}
+        r = {(ns.decode() + "." if ns else "") + c.decode() for c, ns in _MREF_TXT.findall(data)}
+        pm = {re.split(r"[.+]", x.strip()[2:])[-1] for blk in _FSM_ACTIONS.findall(data) for x in blk.decode().splitlines() if x.strip()}
         if is_meta:
             mm = re.search(rb"guid: ([0-9a-f]{32})", data[:512])
             own = mm.group(1).decode() if mm else None
@@ -742,7 +888,7 @@ def summarize(data, is_meta=False):
                 for x in v:
                     if isinstance(x, (dict, list)): walk(x)
         for pid, cid, typ, v in objs: walk(v)
-    out = {k: sorted(v) for k, v in (("g", g), ("m", m), ("t", t)) if v}
+    out = {k: sorted(v) for k, v in (("g", g), ("m", m), ("t", t), ("r", r), ("p", pm)) if v}
     if own: out["o"] = own
     return out
 
@@ -877,3 +1023,84 @@ def job_stamp(root, files):
     out = repo_stamp(root)
     out["hashes"] = {f: h for f in sorted(set(files)) for h in [file_sha1(root, f)] if h}
     return out
+
+
+# ---------------------------------------------------------------- animation clip bindings
+# A clip names what it animates by path (from the Animator's GameObject) and by property (a field name for scripts).
+# Text clips also keep CRC32 hashes of the path and of script field names; Unity uses them at runtime, so a rename
+# has to update them too (checked against what Unity writes when it re-saves the clip).
+_CURVE = re.compile(r"^(    attribute: )(.*)\n(    path: )(.*)\n(    classID: )(\d+)\n(    script: )(\{[^}\n]*\})$", re.M)
+_PATH_LINE = re.compile(r"^(    path: )(.*)$", re.M)   # every curve's path (position, rotation and scale curves have no attribute line)
+_GENERIC = re.compile(r"^(      path: )(\d+)\n(      attribute: )(\d+)\n(      script: )(\{[^}\n]*\})$", re.M)
+_SCRIPT_GUID = re.compile(r"guid: ([0-9a-f]{32})")
+
+
+def clip_bindings(data):
+    """[(path, attribute, classID, script guid or None)] of every curve in a clip, text or binary."""
+    if not data: return []
+    if data[:5] == b"%YAML":
+        out = []
+        for m in _CURVE.finditer(data.decode("utf-8", "replace")):
+            g = _SCRIPT_GUID.search(m.group(8))
+            out.append((m.group(4).strip(), m.group(2).strip(), int(m.group(6)), g.group(1) if g else None))
+        listed = {o[0] for o in out}
+        for m in _PATH_LINE.finditer(data.decode("utf-8", "replace")):
+            if m.group(2).strip() not in listed: out.append((m.group(2).strip(), "m_LocalPosition", 4, None))   # transform curves
+        return list(dict.fromkeys(out))
+    res = None
+    try: res = objects(data)
+    except Exception: pass
+    if not res: return []
+    ext, objs = res
+    out = []
+    def walk(v):
+        if isinstance(v, dict):
+            if "attribute" in v and "path" in v and "classID" in v and isinstance(v.get("path"), str):
+                sc = v.get("script") or {}
+                fid = sc.get("m_FileID", 0) if isinstance(sc, dict) else 0
+                out.append((v["path"], str(v["attribute"]), int(v.get("classID") or 0),
+                            ext[fid - 1] if isinstance(fid, int) and 0 < fid <= len(ext) else None))
+                return
+            for x in v.values(): walk(x)
+        elif isinstance(v, list):
+            for x in v: walk(x)
+    for pid, cid, t, v in objs:
+        if cid == 74: walk(v)   # AnimationClip
+    return list(dict.fromkeys(out))
+
+
+def rebind_clip_text(text, paths=(), fields=()):
+    """A text clip with its bindings renamed: paths [(old, new)] (a GameObject renamed or moved; children follow),
+    fields [(script guids, old, new)] (a script field renamed; sub-fields like old.x follow). -> (new text, changes)."""
+    import zlib
+    crc = lambda s: zlib.crc32(s.encode("utf-8"))
+    path_hash, attr_hash, n = {}, {}, [0]
+    def new_path(p):
+        for o, nw in paths:
+            if o and (p == o or p.startswith(o + "/")): return nw + p[len(o):]
+        return None
+    def curve(m):
+        attr, path, cid, script = m.group(2), m.group(4), m.group(6), m.group(8)
+        np_, na = new_path(path.strip()), None
+        g = _SCRIPT_GUID.search(script)
+        if cid == "114" and g:
+            for guids, o, nw in fields:
+                if g.group(1) in guids and (attr == o or attr.startswith(o + ".")):
+                    na = nw + attr[len(o):]; attr_hash[(g.group(1), crc(attr))] = crc(na)
+        if na is None: return m.group(0)
+        n[0] += 1
+        return m.group(1) + na + "\n" + m.group(3) + path + "\n" + m.group(5) + cid + "\n" + m.group(7) + script
+    def path_line(m):
+        np_ = new_path(m.group(2).strip())
+        if np_ is None: return m.group(0)
+        path_hash[crc(m.group(2).strip())] = crc(np_); n[0] += 1
+        return m.group(1) + np_
+    text = _CURVE.sub(curve, text)
+    if paths: text = _PATH_LINE.sub(path_line, text)
+    def generic(m):
+        p, a, script = int(m.group(2)), int(m.group(4)), m.group(6)
+        g = _SCRIPT_GUID.search(script)
+        p2 = path_hash.get(p, p); a2 = attr_hash.get((g.group(1), a), a) if g else a
+        return m.group(1) + str(p2) + "\n" + m.group(3) + str(a2) + "\n" + m.group(5) + script
+    if path_hash or attr_hash: text = _GENERIC.sub(generic, text)
+    return text, n[0]

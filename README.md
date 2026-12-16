@@ -108,7 +108,7 @@ Because Bash-based detection only runs when the agent used Bash, files the Unity
 | A tracked text file's line endings were converted (CRLF ↔ LF) | To restore them, so the diff shows only real edits. |
 | Unity is open and reports compile errors after the agent's script changes | The errors, from `.ai/generated/unity-console.md`. The hook asks Unity to compile the change and waits for it (up to `UNITY_COMPILE_WAIT`, 40 s; it stops after `UNITY_START_WAIT`, 12 s, if Unity doesn't start, and doesn't wait again for the same scripts). |
 | A renamed or removed serialized field still has values saved in scenes/prefabs/assets | To run `fields apply` (rename), or `fields rename` / `fields drop` (removal), and not to add `[FormerlySerializedAs]`. |
-| The change breaks references (see "Guard" below): a `.meta` deleted or given a new guid, a file moved without its `.meta`, a deleted asset still in use, a renamed or removed method that buttons or animation events still call | What breaks and where, with the fix (`fix-guid`, `calls apply`, restoring the file) or `guard accept` if it should break. |
+| The change breaks references (see "Guard" below): a `.meta` deleted or given a new guid, a file moved without its `.meta`, a deleted asset still in use, a renamed or removed method that buttons or animation events still call, names that code uses at runtime (`Invoke`/`SendMessage` methods, `Resources.Load` paths, `Find` names, Animator parameters, `[SerializeReference]` classes), a renamed object that animation clips address, a misspelt Unity message | What breaks and where, with the fix (`fix-guid`, `calls apply`, restoring the file) or `guard accept` if it should break. |
 
 When it blocks for any reason, it also lists **new** files that aren't in the map yet, as a suggestion only (edits to existing unmapped files aren't nagged about). After 2 reminders in one turn it lets the agent stop, so it can never loop.
 
@@ -145,6 +145,7 @@ bash .ai/bin/ai-log.sh guard                      # what the current change brea
 ```
 ```bash
 bash .ai/bin/ai-log.sh calls apply                # rename the saved button / animation-event calls of renamed methods
+bash .ai/bin/ai-log.sh anims apply                # re-bind animation clips to renamed or moved GameObjects
 ```
 ```bash
 bash .ai/bin/ai-log.sh fix-guid                   # list missing scripts and the script each one probably is; fix-guid <asset> restores a guid
@@ -206,6 +207,8 @@ Unity connects assets by the guid in each `.meta` file, and buttons and animatio
 - **`.meta` files:** a `.meta` deleted while its asset stays, a guid that changed, an asset moved without its `.meta` (the old guid disappears and a new one appears for a file of the same name). `fix-guid <asset>` writes the old guid back, or restores the old `.meta` at the new path. At commit time a new file whose `.meta` exists but isn't staged (or a new folder's) is blocked; a file Unity hasn't made a `.meta` for yet only gets a warning.
 - **Deleted assets that are still used:** the `refs` search for the deleted file's guid: objects it's attached to, prefab instances, fields, Build Settings. `guard accept <path>` if they should break.
 - **Renamed or removed methods that saved data still calls:** UnityEvent calls (buttons) into the class or its subclasses, and animation events when no other class has a method of that name. It also finds calls into a changed class that name a method it doesn't have (e.g. renamed twice since the commit). A rename is detected when one method went and one public method came (or one with the same parameters); `calls rename <Class.Old> <New>` says it otherwise. `calls apply` renames the calls: text files at once, binary scenes, prefabs and animation clips in the Unity Editor once the new code compiles (logged in the changelog). Calls that were already broken before the change are listed as notes and don't block. A method moved into a base class is fine (Unity finds inherited methods).
+- **Names used at runtime:** a renamed method that code calls with `Invoke`/`SendMessage`/`StartCoroutine("…")`; an asset under `Resources/` moved or renamed while `Resources.Load("old/path")` (or a path built from its folder) still names it; an Animator parameter or state removed while code sets it by name; a GameObject renamed while code `Find`s it; a class renamed while `[SerializeReference]` data names it (fix: `[MovedFrom]`); a new method one letter off a Unity message (`Udpate`), which Unity would never call.
+- **Animation clips:** a GameObject renamed or moved while the clips of an Animator above it address it by path; `anims apply` re-binds them (text clips with the CRC32 path hashes Unity keeps, binary clips in the Editor through `AnimationUtility`). Renamed script fields that clips animate are re-bound by `fields apply`.
 
 The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on the test project it takes about 2 s.
 
