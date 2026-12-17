@@ -42,7 +42,7 @@ namespace AiDocs.Bridge
                 try
                 {
                     var e = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
-                    var why = Jobs.Blocked(e);
+                    var why = Jobs.Blocked(e, file);
                     if (why != null) { Jobs.WarnOnce(file, "Edit " + id, why); continue; }
                     // Unity stopped while applying it last time: an edit that adds something (an object, a component, a
                     // button call) may already be there, so it isn't repeated

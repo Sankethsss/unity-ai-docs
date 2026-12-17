@@ -66,7 +66,7 @@ watch_bin = {swapped(g): v for g, v in watch.items()}
 # ---- what each scene and prefab holds, read once per file and cached in .ai/.state/facts-cache.json (keyed by the
 # file's size and modification time), so a later run reads only the files that changed. A cached result that depends
 # on other assets (missing scripts, broken references) is reused only if those still resolve the same way.
-FACTS_CACHE_VERSION = 3
+FACTS_CACHE_VERSION = 4
 _cache_path = os.path.join(root, ".ai", ".state", "facts-cache.json")
 _can_cache = os.path.isdir(os.path.join(root, ".ai")) and out_path == os.path.join(root, ".ai", "generated", "unity-facts.md")
 try:
@@ -91,8 +91,9 @@ def _tup(x): return tuple(_tup(i) for i in x) if isinstance(x, list) else x
 
 
 def fsm_list(data):
-    """[(object name, state machine name, number of states)] of the PlayMaker state machines in a text scene or prefab."""
-    if data[:5] != b"%YAML" or b"  fsm:" not in data: return []
+    """[(object name, state machine name, number of states)] of the PlayMaker state machines in a scene or prefab
+    (text or binary)."""
+    if b"actionNames" not in data: return []
     try: objs = read_objects(data)[1]
     except Exception: return []
     names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
@@ -270,12 +271,36 @@ for p, text in sorted(code_src.items()):
 script_name = {g: os.path.basename(p)[:-3] for g, p in scripts.items()}
 field_rows, overrides, unread = [], [], []   # (container, object path, script, fields); (container, prefab, path, value)
 problems = {}   # container -> [(object path, component, field or None, guid or None)]
-for c in scenes + sorted(proj_prefabs.values()):
+
+
+def so_assets():   # project ScriptableObject assets (.asset files whose first object is a MonoBehaviour)
+    out = []
+    for d, dirs, files in os.walk(os.path.join(root, "Assets")):
+        dirs[:] = [x for x in dirs if not (x.startswith(".") or x.endswith("~"))]
+        for f in files:
+            if not f.endswith(".asset") or f.startswith("."): continue
+            full = os.path.join(d, f); p = rel(full)
+            if is_third_party(root, p): continue
+            try:
+                with open(full, "rb") as fh: head = fh.read(512)
+                big = os.path.getsize(full) > 2_000_000
+            except OSError: continue
+            if head[:5] == b"%YAML": ok = b"--- !u!114 " in head
+            else: ok = not big   # binary: read it (small ones only; big binary assets are terrain, lighting, ...)
+            if ok: out.append(p)
+    return sorted(out)
+for c in scenes + sorted(proj_prefabs.values()) + so_assets():
+    so = c.endswith(".asset")
     res = file_info(c)["cf"]
     if res is not None: res = tuple(_tup(x) for x in res)
     if res is None:
-        unread.append(c); continue
+        if not so: unread.append(c)
+        continue
     comps, ovs, probs = res
+    if so:   # a ScriptableObject asset: only its own script is checked here
+        probs = tuple(x for x in probs if x[1] == "script")
+        if probs: problems[c] = probs
+        continue
     if probs: problems[c] = probs
     for opath, g, f in comps:
         if g in proj_scripts: field_rows.append((c, opath, script_name[g], f))
@@ -423,7 +448,7 @@ if unread:
 w("\n## Missing scripts and broken references\n")
 w("Components whose script file no longer exists (\"Missing (Mono Script)\" in the Inspector) and fields that point to "
   "an asset that was deleted. Unity loads these without an error: the component does nothing and the field is empty "
-  "at runtime. Checked in project scenes and prefabs.\n")
+  "at runtime. Checked in project scenes and prefabs, and the scripts of ScriptableObject assets.\n")
 def same_fields(saved):   # the project script that declares most of the fields a missing script saved
     if len(saved) < 2: return []
     score = {p: sum(1 for k in saved if re.search(r"\b%s\b" % re.escape(k), t)) for p, t in src.items()}
@@ -439,7 +464,10 @@ for c in sorted(problems, key=lambda x: natural(x)):
             match = same_fields(saved)
             hint = (f"; `{match[0]}` declares the fields it saved, so that script's `.meta` guid probably changed"
                     if len(match) == 1 else "")
-            w(f"  - {where} has a missing script{gtxt}{hint}")
+            if c.endswith(".asset"):
+                w(f"  - the asset has a missing script{gtxt}" + ("; it is in a Resources folder, so it ships in every build "
+                  "(delete it if its package was removed on purpose)" if "/Resources/" in c else ""))
+            else: w(f"  - {where} has a missing script{gtxt}{hint}")
         elif kind == "prefab": w(f"  - {where}: its prefab was deleted{gtxt}")
         elif kind == "override": w(f"  - {where} overrides a field with a deleted asset{gtxt}")
         elif where: w(f"  - {where} \u203a `{comp}.{f}` points to a deleted asset{gtxt}")

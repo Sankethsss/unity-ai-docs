@@ -306,7 +306,7 @@ bash tests/run.sh check    # only sections whose name contains "check"
 - When the bridge saves a binary scene or prefab last saved by an older Unity (for `calls apply`, field migrations or `edit`), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. `edit` refuses such a file unless you add `--allow-upgrade`; `calls apply` and `fields apply` (which must update it) name the files that will be upgraded. The bridge names any new file; commit both. Text scenes don't record the Unity version, so they aren't checked.
 
 ## Measuring whether it helps (the R&D part)
-`bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has the first, manual run (subagents).
+`bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has two earlier manual runs with subagents (benchmark 1: an early kit with Opus; benchmark 2: kit v0.8.2 with Haiku). They predate most of the current kit and are too small to generalise from.
 
 Manual method:
 1. Pick about 5 realistic feature tasks.

@@ -140,7 +140,8 @@ A script with both `next…` and `prev…` scene fields gets a **page-order tabl
 Part of the facts. Per project scene and prefab, with the object path and field:
 - components whose script no longer exists ("Missing (Mono Script)", including empty script slots);
 - fields that point to a deleted asset (`Background/Sky › SpriteRenderer.m_Sprite`), Addressables `AssetReference` fields included;
-- prefab instances whose prefab was deleted, or that override a field with a deleted asset.
+- prefab instances whose prefab was deleted, or that override a field with a deleted asset;
+- ScriptableObject assets (`.asset`) whose script no longer exists, such as a vendor's settings asset left behind when its package was removed; one in a `Resources` folder is flagged, since it ships in every build.
 
 When a missing script saved fields that an existing script declares, it names that script: its `.meta` guid probably changed. `fix-guid` repoints them (feature 12). Package assets are recognised from `Library/PackageCache` (in a git worktree without one, the main checkout's). Without it (a project Unity never opened on this machine, or CI), references to project assets deleted in git history are still reported, with their old path, and Unity's UI and TextMesh Pro components are still named; Unity's built-in resources and the old UI DLL IDs aren't reported.
 
@@ -178,7 +179,7 @@ Only files whose bytes contain the asset's guid are parsed, so it's quick even o
 # Safe changes and refactoring
 
 ## 11b. PlayMaker state machines
-For projects built with PlayMaker (visual scripting), whose logic lives in state machines saved inside scenes and prefabs:
+For projects built with PlayMaker (visual scripting), whose logic lives in state machines saved inside scenes and prefabs (text or binary):
 - `scene <file>` shows each state machine: its states with their actions, the strings they use (scene names, events, object names) and transitions, plus its events and variables;
 - `unity-facts.md` lists the state machines per scene and prefab;
 - `refs <action class>` lists the state machines and states that use a PlayMaker action;
@@ -198,15 +199,21 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A MonoBehaviour or ScriptableObject whose class name no longer matches its file name | Rename the class or the file (Unity can't load it otherwise) |
 | A deleted asset that scenes, prefabs, Addressables references, Build Settings or `Resources.Load` paths in code still use | Restore it, remove the uses first, or `guard accept <path>` |
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
-| A renamed method that code calls by name (`Invoke`, `SendMessage`, `StartCoroutine("…")`) | Change the strings (or use `nameof`) |
+| A renamed method that code calls by name (`Invoke`, `InvokeRepeating`, `SendMessage`, `SendMessageUpwards`, `BroadcastMessage`, `StartCoroutine("…")`), directly or through a string constant | Change the strings (or use `nameof`) |
 | A misspelt Unity message (`Udpate`, `start`, `OnEnabled`): Unity never calls it | Fix the name, or `guard accept` if it's a normal method |
-| A GameObject renamed or moved while animation clips address it by path | `anims apply` re-binds the clips (text clips with their path hashes; binary clips through the Unity Editor) |
+| A GameObject renamed or moved while animation clips address it by path, including clips of the scenes and prefabs that nest its prefab | `anims apply` re-binds the clips (text clips with their path hashes; binary clips through the Unity Editor) |
 | A GameObject renamed while code `Find`s it by the old name, or a PlayMaker `FindChild` / `GetChild` action names it | Change the name in the code or the action |
 | A PlayMaker action class renamed or deleted while state machines use it | Rename it back, or replace the action in PlayMaker |
 | An asset under `Resources/` moved or renamed (the guid survives, but `Resources.Load("old/path")` and paths built from the folder name don't) | Change the path in the code |
-| An Animator parameter or state removed or renamed while code sets it by name (`SetTrigger("…")`, `Play("…")`) | Rename it in the code too |
-| A class renamed or moved to another namespace while `[SerializeReference]` data names it | `[MovedFrom(...)]` on the class (the message gives it) |
+| An Animator parameter, layer or state removed or renamed (text or binary controller, sub-state machines and full paths included) while code uses it by name (`SetTrigger("…")`, `Play("Base Layer.Idle")`, `StringToHash`, a string constant) | Rename it in the code too |
+| A class renamed or moved to another namespace while `[SerializeReference]` data names it (text or binary; nested classes, several or file-scoped namespaces) | `[MovedFrom(...)]` on the class (the message gives it) |
 | A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
+
+Names that code builds at runtime (`Play("Hit" + side)`) can't be checked exactly: when a removed state or renamed method starts with such a prefix, the guard shows the line as a note.
+
+A guid that nothing uses can change without breaking anything, so a lost or changed `.meta` whose old guid no scene, prefab, asset or assembly definition refers to is a note, not a block. Paths inside plug-in folders Unity treats as one asset (`.bundle`, `.framework`, `.xcframework`, `.plugin`, `.androidlib`) and folders it ignores (`.hidden`, `Samples~`) have no `.meta` and aren't checked. Calls from a vendor's own demo scenes to a vendor method it removed are not listed.
+
+**Writing files safely:** `anims apply`, `calls apply`, `fields apply` and `fix-guid` write each file to a temporary file and swap it in, so a failure (full disk, a killed process) leaves the asset whole; they name what was already updated, and running them again finishes the job (a temporary file left by a killed run is removed then, and the guard ignores it meanwhile). They refuse read-only files. The Unity bridge saves only the files a job changes (Unity 2021.2 and later), never other assets with unsaved changes.
 
 `calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
 
@@ -239,7 +246,7 @@ While Unity is open it:
 - writes **compile errors and warnings**, and errors and exceptions logged in the Editor (with file and line), to `.ai/generated/unity-console.md`;
 - **refreshes the project when scripts change on disk while an agent works** (and when a hook asks), so an agent's changes compile without Unity having focus, while teammates without an agent keep Unity's refresh-on-focus (Tools › AI Docs › Refresh Scripts In Background);
 - **applies a queued job only to the state it was made for** (branch, commit, and the content of each file); otherwise it waits;
-- **manages the job queue:** running marks (no double `create` after a crash), a retry limit, an age limit (`JOB_MAX_DAYS`), a job log, and `ai-log.sh jobs` / `jobs retry` / `jobs drop`;
+- **manages the job queue:** running marks (no double `create` after a crash: `jobs` says Unity stopped mid-way, and `jobs retry` of such an edit needs `--force`), a retry limit, an age limit (`JOB_MAX_DAYS`), a job log, and `ai-log.sh jobs` / `jobs retry` / `jobs drop`;
 - **reports saves that rewrote far more than the change** (a Unity version upgrade, or most of a text file);
 - writes a **heartbeat** (`.ai/.state/unity-bridge.json`) so the Stop hook and `verify` know Unity is open, ask Unity to compile changed scripts and wait for it (up to `UNITY_COMPILE_WAIT`, 40 s; `UNITY_START_WAIT`, 12 s, if Unity doesn't start compiling) and block on errors. With Unity closed or in play mode nothing is waited for;
 - **applies queued field migrations** (feature 14) and **renamed-method calls** (feature 12), and logs them in the changelog;

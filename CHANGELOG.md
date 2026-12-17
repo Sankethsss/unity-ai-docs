@@ -6,6 +6,50 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.21.0 (2026-12-17)
+
+A review listed ten gaps; each was checked against the code first. Nine held, and one turned up a gap of its own (clips of nested prefabs). Binary files are now read as fully as text ones, without the Unity Editor.
+
+**Binary files**
+- **Animator controllers saved in binary** are read for their parameters, layers and states. The checks on names that code passes to the Animator used to see text controllers only. States inside sub-state machines count, and so do full paths (`Base Layer.Combat.Attack`, as `Animator.Play` takes them).
+- **PlayMaker state machines in binary scenes and prefabs** appear in the facts, `refs` and the guard (a renamed action class they use). The outline already showed them.
+- **`[SerializeReference]` data in binary files** is read. Before, the reader skipped any component holding such data (its layout is stored in a separate table of the file), so the outline, `refs` and the guard saw nothing of it.
+
+**Names in code**
+- **C# files with several namespaces**, nested namespace blocks, file-scoped namespaces (`namespace X;`), nested classes (`Outer/Inner`) and generic classes are read correctly for `[SerializeReference]` renames. Before, the first namespace applied to every class in the file.
+- **String constants:** `anim.SetTrigger(AnimNames.Jump)`, `Invoke(Methods.Dash, 1f)` and other calls that pass a `const string` or `static readonly string` count as uses of that name, in every check that looks for names in strings (Animator, method calls, `Find`, `Resources.Load`).
+- **Names built at runtime** (`anim.Play("Hit" + side)`, `Invoke($"Combo{n}", 0f)`) can't be checked exactly. When a removed state or renamed method starts with such a prefix, the guard notes the line to check.
+- `GetLayerIndex("Upper Body")` counts as a use of a layer name.
+
+**Nested prefabs**
+- **An object renamed or moved inside a prefab** re-binds the clips of the scenes and prefabs that hold that prefab too (up to three levels), not only the prefab's own clips. Instances that give the object their own name are left alone. Other clips and prefab overrides are untouched.
+
+**Fixes**
+- The note "code uses an Animator name no controller has" listed every name in a changed file, real ones included (it compared Python tuples with names). It now lists only names that no controller has.
+- The check that a MonoBehaviour's file carries its class name no longer flags the rest of a `partial` class kept in another file (`Player.Movement.cs`).
+
+**Docs**
+- The Setup Guide no longer quotes the first benchmark as a general result: it shows both benchmarks side by side, with their kit versions, models and limits. `BENCHMARK.md` says the same at the top.
+
+**Tests:** a new `coverage` section (76 checks) with binary files saved by Unity 2022.3 (`tests/fixtures/binary/`): every Animator call form, layers, sub-state machines, constants and runtime-built names; `Invoke`, `InvokeRepeating`, `SendMessageUpwards`, `BroadcastMessage`, `StartCoroutine` and a constant; binary PlayMaker and `[SerializeReference]`; file-scoped and multiple namespaces; partial classes; renames and moves in nested prefabs, checking that unrelated clips and overrides stay byte-identical. The new reader gives identical results to the old one on 1,039 binary files from two real projects.
+
+**Stabilization (this version is feature-frozen for one cycle).** The kit was checked against three questions, not test counts: does it catch real breaking changes, does it leave unrelated assets alone, and does it fail safely. Each problem below has a reproduction, a regression test that fails on the old code, and a fix.
+- **Catching real breaks, without false alarms:** 118 recent real commits from four game projects were replayed through the guard. Before the fixes it blocked 17 commits, 8 of them wrongly. After them it blocks 9, all real (buttons calling removed methods, deleted scripts and sprites still in use, a vendor's settings asset left in `Resources/`), and it still catches an older commit known to have broken six sprites. The false alarms, now fixed:
+  - `.meta` files inside plug-in folders Unity treats as one asset (`.bundle`, `.framework`, `.xcframework`, `.plugin`, `.androidlib`) and inside folders it ignores (`.hidden`, `Samples~`). Unity makes no `.meta` there, so their removal by a plug-in update was blocked for nothing.
+  - A file "moved or renamed without its .meta", a changed guid, or a deleted `.meta` is now a block only when something still uses the old guid. Otherwise it's a note. Vendor updates that swap one `link.xml` or DLL for another, and Firebase regenerating a JSON's `.meta` on each build, were blocked before.
+  - When a vendor class loses a method, calls from the vendor's own demo scenes are not listed; calls from the game's scenes still block.
+- **Leaving unrelated assets alone:** the Unity bridge saved every unsaved asset in the Editor (`AssetDatabase.SaveAssets()`) after a job. A material changed in the Inspector, for example, was written to disk by a job for one animation clip (reproduced in Unity 2022.3). It now saves only the job's own files on Unity 2021.2 and later. Older versions have no way to save a single asset. Checked by compiling in Unity 2022.3 and 6.0.
+- **Failing safely:** `anims apply`, `calls apply`, `fields apply` and `fix-guid` emptied each file before writing it. A failed write (full disk, a size limit, the process killed) left the asset cut short, and the command still reported success because the error was swallowed when the file closed. Files are now written to a temporary file next to the asset, flushed to disk and swapped in. A failure leaves the file whole and names what was already updated; running the command again finishes the job. A read-only file (not checked out in a locking workflow) is refused as before, and a symlinked asset stays a link. The changelog append and the git-hook update keep the old file when the new one comes out short.
+- **A process killed mid-way** (SIGKILL, so no cleanup runs), tested at the swap of each command's first file, before and after it:
+  - killed before the swap, the asset stayed whole but a hidden temporary file was left next to it, and the guard then asked to commit it as a new asset. The next write now removes such leftovers, and the guard skips every name Unity ignores (starting with `.`, ending with `~` or `.tmp`, or `cvs`), files as well as folders;
+  - killed after one of two files, running `anims apply`, `calls apply` or `fix-guid` again finishes the other. `fields apply` didn't: once the values were moved, the rerun said "Nothing to move" and left the old-default value in the second file and never queued its re-save for Unity. It now finishes both;
+  - in the Unity bridge, a job interrupted after saving one of its files waited for good, with a message blaming "a checkout, stash, revert or save". Both the bridge and `jobs` now say that Unity stopped mid-way. Jobs that are safe to repeat (field moves, call renames, clip re-binds, edits like `set`) point to `jobs retry`, which finishes them. An interrupted `create`, `add-component` or `wire` asks you to look first, and a plain `jobs retry` refuses it (`--force` to retry anyway), because it would run twice.
+- **A vendor's settings asset left in `Resources/`:** the guard blocked the commit that removed the pack, but once that was accepted, nothing listed the leftover asset (its script is gone, and `Resources/` ships in every build). The facts list missing scripts of ScriptableObject assets now, and say when one is in a `Resources` folder.
+
+**Upgrade note:** the scan index and facts cache change format and are rebuilt once on first use.
+
+---
+
 ## 0.20.0 (2026-12-16)
 
 The faults found in the real projects had one thing in common: something names an asset, object or method in a way the kit didn't read, so a change that compiles breaks at runtime. This release looks for the other such names, measured on the three test projects first (they hold 25 `Resources.Load` paths, 20 `SendMessage`/`StartCoroutine` strings, 40 Animator parameters set by name, 50 `Find` calls and 600 animation clips).

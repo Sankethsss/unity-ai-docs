@@ -77,6 +77,26 @@ open(p, "w").write(s.replace(m, m + "\n\n" + e + "\n", 1))
 EOF
 }
 reset_tree() { ( cd "$1" && git checkout -q -- . && git clean -qfd Assets && rm -rf .ai/.state ); }
+# killed <project> <N> <before|after> <ai-log command...>: run it and SIGKILL it (no cleanup runs) at the swap of the
+# Nth file under Assets/, just before or just after the swap
+KILLPY="$TMP/killpy"; mkdir -p "$KILLPY"
+cat > "$KILLPY/sitecustomize.py" <<'PY'
+import os, signal
+_n, _when = int(os.environ.get("AI_KILL_AT", "0")), os.environ.get("AI_KILL_WHEN", "before")
+if _n:
+    _real, _c = os.replace, [0]
+    def _replace(a, b, *k, **kw):
+        mine = "/Assets/" in str(b)
+        if mine: _c[0] += 1
+        if mine and _c[0] == _n and _when == "before": os.kill(os.getpid(), signal.SIGKILL)
+        r = _real(a, b, *k, **kw)
+        if mine and _c[0] == _n and _when == "after": os.kill(os.getpid(), signal.SIGKILL)
+        return r
+    os.replace = _replace
+PY
+killed() {
+  ( cd "$1" && PYTHONPATH="$KILLPY" AI_KILL_AT="$2" AI_KILL_WHEN="$3" CLAUDE_PROJECT_DIR="$PWD" bash .ai/bin/ai-log.sh "${@:4}" ) > /dev/null 2>&1
+}
 
 scene_fixture() {  # $1 = project: a text scene with a button, a subclass, a prefab instance, an animation event
   local P="$1"
@@ -591,6 +611,16 @@ EOF
   out="$(cd "$P" && git commit -qm rename 2>&1)"; rc=$?
   equals "pre-commit blocks an unmigrated rename"  "$rc" "1"
   has  "pre-commit says why"                       "$out" "renames or removes serialized fields whose values are still saved"
+  # killed after the first of the two files it rewrites: running it again finishes the other
+  killed "$P" 1 after fields apply
+  equals "fields apply killed after one file: one done" "$(git -C "$P" status --porcelain -- Assets/Scenes | wc -l | tr -d ' ')" "1"
+  out="$(cli "$P" fields apply)"
+  has  "...running it again does the other"        "$out" "Assets/Scenes/Boss.prefab"
+  equals "...its old default taken out"            "$(grep -c 'speed' "$P/Assets/Scenes/Boss.prefab")" "0"
+  has  "...the done one stays right"               "$(cat "$P/Assets/Scenes/Main.unity")" "  moveSpeed: 12.5"
+  equals "...and one Unity job is queued"          "$(ls "$P"/.ai/.state/migrations/*.json | wc -l | tr -d ' ')" "1"
+  equals "...a third run has nothing to do"        "$(cli "$P" fields apply | head -n1)" "Nothing to move."
+  ( cd "$P" && git checkout -q -- Assets/Scenes ); rm -rf "$P/.ai/.state/migrations"
   # apply: text files rewritten
   out="$(cli "$P" fields apply)"
   has  "apply lists the rewritten files"           "$out" "Assets/Scenes/Main.unity"
@@ -751,6 +781,14 @@ if ! skip; then
   has  "...the button now calls the new name"        "$(cli "$P" scene Level1)" "Button.onClick → MainMenu.Show(\"go\")"
   has  "...the event too"                            "$(cat "$P/Assets/Anim/Open.anim")" "functionName: Show"
   equals "then the guard is OK"                      "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- Assets/Scenes Assets/Anim )
+  # killed after the first of its two files: running it again finishes the other, and the guard is satisfied
+  killed "$P" 1 after calls apply
+  equals "calls apply killed after one file: one done" "$(cat "$P/Assets/Scenes/Level1.unity" "$P/Assets/Anim/Open.anim" | grep -c 'Show')" "1"
+  cli "$P" calls apply >/dev/null
+  has  "...running it again does the other"          "$(cli "$P" scene Level1)" "Button.onClick → MainMenu.Show(\"go\")"
+  has  "...both"                                     "$(cat "$P/Assets/Anim/Open.anim")" "functionName: Show"
+  equals "...and the guard is OK"                    "$(cli "$P" guard | head -n1)" "OK"
   ( cd "$P" && git reset -q --hard )
   # removed, renamed in a way it can't tell
   printf 'using UnityEngine;\npublic class Menu : MonoBehaviour { public string title; public GameObject panel; public void A() {} public void B(int x) {} }\n' > "$P/Assets/Scripts/Menu.cs"
@@ -785,6 +823,13 @@ if ! skip; then
   has  "...and suggests the script by its fields"    "$out" "fix-guid eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee Assets/Scripts/Menu.cs"
   has  "fix-guid repoints them"                      "$(cli "$P" fix-guid eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee MainMenu)" "in 1 file(s)"
   has  "...the component is back"                    "$(cli "$P" scene Level1)" "  - Start: Button, MainMenu"
+  # two files to repoint, killed after the first: running it again repoints the other
+  ( cd "$P" && git checkout -q -- Assets/Scenes )
+  for n in 1 2; do sed -i.bak 's/[0-9a-f]\{32\}, type: 3}/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, type: 3}/' "$P/Assets/Scenes/Level$n.unity" && rm "$P/Assets/Scenes/Level$n.unity.bak"; done
+  killed "$P" 1 after fix-guid eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee MainMenu
+  equals "fix-guid killed after one file: one done"  "$(grep -l eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee "$P"/Assets/Scenes/Level[12].unity | wc -l | tr -d ' ')" "1"
+  has  "...running it again repoints the other"      "$(cli "$P" fix-guid eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee MainMenu)" "in 1 file(s)"
+  equals "...none left"                              "$(grep -l eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee "$P"/Assets/Scenes/Level[12].unity | wc -l | tr -d ' ')" "0"
 fi
 
 section "agentsnote"
@@ -1614,6 +1659,29 @@ PY
   cli "$P" jobs drop "$id" >/dev/null
   [ ! -f "$j" ] && ok "jobs drop removes it" || bad "jobs drop removes it"
   has  "...and the log records it"                   "$(cat "$P/.ai/.state/jobs.log")" "dropped by hand"
+  # Unity stopped part-way through a job (crash or quit): its file changed, most likely by the job itself
+  cli "$P" edit Level1 create "Canvas" "Extra" >/dev/null 2>&1
+  j="$(ls "$P/.ai/.state/edits/"*.json | head -n1)"; id="$(basename "$j" .json)"
+  equals "the edit (create) is queued"                "$([ -f "$j" ] && echo yes)" "yes"
+  [ -f "$j" ] && touch "$j.running"; printf '\n' >> "$P/Assets/Scenes/Level1.unity"
+  out="$(cli "$P" jobs)"
+  has  "interrupted, file changed: says Unity stopped" "$out" "Unity stopped while applying it"
+  has  "...an add isn't safe to repeat: look first"  "$out" "may already have it; look first"
+  out="$(cli "$P" jobs retry "$id")"
+  has  "...so a plain retry refuses"                 "$out" "a retry would do it twice"
+  [ -f "$j.running" ] && ok "...and keeps the interrupted mark" || bad "...and keeps the interrupted mark"
+  cli "$P" jobs retry "$id" --force >/dev/null
+  has  "retry --force queues it again"               "$(cli "$P" jobs)" "waits for the Unity Editor"
+  cli "$P" jobs drop "$id" >/dev/null; ( cd "$P" && git checkout -q -- Assets )
+  cli "$P" edit Level1 active "Canvas" true >/dev/null 2>&1
+  j="$(ls "$P/.ai/.state/edits/"*.json | head -n1)"; id="$(basename "$j" .json)"
+  equals "the edit (active) is queued"                "$([ -f "$j" ] && echo yes)" "yes"
+  [ -f "$j" ] && touch "$j.running"; printf '\n' >> "$P/Assets/Scenes/Level1.unity"
+  has  "an interrupted repeatable job: retry finishes it" "$(cli "$P" jobs)" "safe to repeat: \`bash .ai/bin/ai-log.sh jobs retry $id\`"
+  cli "$P" jobs retry "$id" >/dev/null
+  [ ! -f "$j.running" ] && ok "...and a plain retry queues it" || bad "...and a plain retry queues it"
+  grep -q 'WasInterrupted(jobFile)' "$ROOT/kit/unity/com.ai-docs.bridge/Editor/Jobs.cs" && ok "the bridge names the interruption too" || bad "the bridge names the interruption too"
+  cli "$P" jobs drop "$id" >/dev/null; ( cd "$P" && git checkout -q -- Assets )
 fi
 
 # ---------------------------------------------------------------- second real project: Addressables, vendor folders, renames
@@ -2128,6 +2196,421 @@ YAML
   # the facts list the state machines
   python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null
   has  "facts: a PlayMaker section"                    "$(cat "$P/.ai/generated/unity-facts.md")" '`Assets/Game/Menu.prefab` (1): `Menu` › `Menu Logic` (2 states)'
+fi
+
+# ---------------------------------------------------------------- coverage: binary controllers, PlayMaker and [SerializeReference];
+# every Animator and string-call form; constants and names built at runtime; namespaces; partial classes; nested prefabs
+
+section "coverage"
+if ! skip; then
+  P=$(new_project coverage); FX="$HERE/fixtures/binary"
+  mkdir -p "$P/Library/PackageCache" "$P/Assets/Anim" "$P/Assets/Prefabs" "$P/Assets/PM" "$P/Assets/Data"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  cp "$FX/Nested.controller" "$P/Assets/Anim/"; meta Assets/Anim/Nested.controller 0000000000000000000000000000ca01
+  cp "$FX/Door.prefab" "$P/Assets/PM/"; meta Assets/PM/Door.prefab 0000000000000000000000000000ca02
+  cp "$FX/RefHolder.prefab" "$P/Assets/Data/"; meta Assets/Data/RefHolder.prefab 0000000000000000000000000000ca03
+  printf 'using HutongGames.PlayMaker;\npublic class OpenDoor : FsmStateAction { public FsmString hinge; }\n' > "$P/Assets/PM/OpenDoor.cs"
+  meta Assets/PM/OpenDoor.cs c4e36e32a43fa43e1960ce680f9c7912
+  cat > "$P/Assets/Scripts/RefHolder.cs" <<'CS'
+using UnityEngine;
+namespace Game.Data {
+    public class RefHolder : MonoBehaviour {
+        [SerializeReference] public Outer.Inner item = new Outer.Inner();
+        [SerializeReference] public Other.Thing other = new Other.Thing();
+    }
+    public class Outer { [System.Serializable] public class Inner { public int x = 3; } }
+}
+namespace Game.Other2 { }
+namespace Other { [System.Serializable] public class Thing { public string s = "hi"; } }
+CS
+  meta Assets/Scripts/RefHolder.cs 3a477692eac1a49ee99e4f187e29725f
+  # a file-scoped namespace, and [SerializeReference] data in a text asset that names its class
+  printf 'namespace Game.Shapes;\n[System.Serializable] public class Star { public int points; }\n' > "$P/Assets/Scripts/Star.cs"
+  meta Assets/Scripts/Star.cs 0000000000000000000000000000cb01
+  printf '%%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Sky\n  references:\n    version: 2\n    RefIds:\n    - rid: 1\n      type: {class: Star, ns: Game.Shapes, asm: Assembly-CSharp}\n      data:\n        points: 5\n' > "$P/Assets/Data/Sky.asset"
+  meta Assets/Data/Sky.asset 0000000000000000000000000000cb02
+  # a text controller with states that code picks by building the name at runtime ("Hit" + side)
+  printf '%%YAML 1.1\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: Hits\n  m_AnimatorParameters: []\n--- !u!1102 &1\nAnimatorState:\n  m_Name: HitLeft\n--- !u!1102 &2\nAnimatorState:\n  m_Name: HitRight\n' > "$P/Assets/Anim/Hits.controller"
+  meta Assets/Anim/Hits.controller 0000000000000000000000000000cb03
+  cat > "$P/Assets/Scripts/Fighter.cs" <<'CS'
+using System.Collections;
+using UnityEngine;
+public static class AnimNames { public const string Jump = "Jump"; }
+public static class Methods { public const string Dash = "Dash"; }
+public class Fighter : MonoBehaviour {
+  public Animator anim; int side;
+  static readonly int SpeedHash = Animator.StringToHash("Speed");
+  void Start() {
+    anim.SetTrigger(AnimNames.Jump);
+    anim.Play("Base Layer.Combat.Attack");
+    anim.CrossFade("Idle", 0.2f);
+    anim.CrossFadeInFixedTime("Wave", 0.1f, 1);
+    anim.Play("Hit" + side);
+    Invoke("Fire", 1f); InvokeRepeating("Tick", 1f, 1f);
+    SendMessageUpwards("OnHurt"); BroadcastMessage("Flash");
+    StartCoroutine("Reload"); Invoke(Methods.Dash, 2f); Invoke("Combo" + side, 0f);
+  }
+  void Fire() {}
+  void Tick() {}
+  void OnHurt() {}
+  void Flash() {}
+  IEnumerator Reload() { yield break; }
+  void Dash() {}
+  void Combo1() {}
+}
+CS
+  meta Assets/Scripts/Fighter.cs 0000000000000000000000000000cb04
+  # nested prefabs: Robot (its clip moves Body/Arm), Squad holds a Robot with an override, and Squad's own clip
+  # animates the Robot inside it; an unrelated clip animates Body/Leg
+  printf 'using UnityEngine;\npublic class Mover : MonoBehaviour { public float speed; }\n' > "$P/Assets/Scripts/Mover.cs"
+  meta Assets/Scripts/Mover.cs 0000000000000000000000000000cc01
+  python3 - "$P/Assets/Anim" <<'PY'
+import sys, zlib
+c = lambda s: zlib.crc32(s.encode())
+def clip(name, path):
+    return f"""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Name: {name}
+  m_PositionCurves:
+  - curve:
+      serializedVersion: 2
+      m_Curve: []
+    path: {path}
+  m_ClipBindingConstant:
+    genericBindings:
+    - serializedVersion: 2
+      path: {c(path)}
+      attribute: 1
+      script: {{fileID: 0}}
+      typeID: 4
+"""
+for f, n, p in (("Wave.anim", "Wave", "Body/Arm"), ("Kick.anim", "Kick", "Body/Leg"), ("March.anim", "March", "Robot/Body/Arm")):
+    open(f"{sys.argv[1]}/{f}", "w").write(clip(n, p))
+PY
+  meta Assets/Anim/Wave.anim 0000000000000000000000000000cc02; meta Assets/Anim/Kick.anim 0000000000000000000000000000cc03
+  meta Assets/Anim/March.anim 0000000000000000000000000000cc04
+  printf '%%YAML 1.1\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: Rig\n  m_AnimatorParameters: []\n--- !u!1102 &1\nAnimatorState:\n  m_Name: Waving\n  m_Motion: {fileID: 7400000, guid: 0000000000000000000000000000cc02, type: 2}\n--- !u!1102 &2\nAnimatorState:\n  m_Name: Kicking\n  m_Motion: {fileID: 7400000, guid: 0000000000000000000000000000cc03, type: 2}\n' > "$P/Assets/Anim/Rig.controller"
+  meta Assets/Anim/Rig.controller 0000000000000000000000000000cc05
+  printf '%%YAML 1.1\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: SquadRig\n  m_AnimatorParameters: []\n--- !u!1102 &1\nAnimatorState:\n  m_Name: Marching\n  m_Motion: {fileID: 7400000, guid: 0000000000000000000000000000cc04, type: 2}\n' > "$P/Assets/Anim/SquadRig.controller"
+  meta Assets/Anim/SquadRig.controller 0000000000000000000000000000cc06
+  cat > "$P/Assets/Prefabs/Robot.prefab" <<'YAML'
+%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+  m_Name: Robot
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Father: {fileID: 0}
+--- !u!95 &3
+Animator:
+  m_GameObject: {fileID: 1}
+  m_Controller: {fileID: 9100000, guid: 0000000000000000000000000000cc05, type: 2}
+--- !u!1 &10
+GameObject:
+  m_Component:
+  - component: {fileID: 11}
+  m_Name: Body
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 2}
+--- !u!1 &20
+GameObject:
+  m_Component:
+  - component: {fileID: 21}
+  - component: {fileID: 22}
+  m_Name: Arm
+--- !u!4 &21
+Transform:
+  m_GameObject: {fileID: 20}
+  m_Father: {fileID: 11}
+--- !u!114 &22
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000cc01, type: 3}
+  speed: 0
+--- !u!1 &30
+GameObject:
+  m_Component:
+  - component: {fileID: 31}
+  m_Name: Leg
+--- !u!4 &31
+Transform:
+  m_GameObject: {fileID: 30}
+  m_Father: {fileID: 11}
+YAML
+  meta Assets/Prefabs/Robot.prefab 0000000000000000000000000000cc07
+  cat > "$P/Assets/Prefabs/Squad.prefab" <<'YAML'
+%YAML 1.1
+--- !u!1 &1
+GameObject:
+  m_Component:
+  - component: {fileID: 2}
+  - component: {fileID: 3}
+  m_Name: Squad
+--- !u!4 &2
+Transform:
+  m_GameObject: {fileID: 1}
+  m_Father: {fileID: 0}
+--- !u!95 &3
+Animator:
+  m_GameObject: {fileID: 1}
+  m_Controller: {fileID: 9100000, guid: 0000000000000000000000000000cc06, type: 2}
+--- !u!1001 &100
+PrefabInstance:
+  m_Modification:
+    m_TransformParent: {fileID: 2}
+    m_Modifications:
+    - target: {fileID: 22, guid: 0000000000000000000000000000cc07, type: 3}
+      propertyPath: speed
+      value: 5
+      objectReference: {fileID: 0}
+    - target: {fileID: 1, guid: 0000000000000000000000000000cc07, type: 3}
+      propertyPath: m_Name
+      value: Robot
+      objectReference: {fileID: 0}
+  m_SourcePrefab: {fileID: 100100000, guid: 0000000000000000000000000000cc07, type: 3}
+YAML
+  meta Assets/Prefabs/Squad.prefab 0000000000000000000000000000cc08
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  equals "control: the project starts clean"           "$(cli "$P" guard | head -n1)" "OK"
+
+  # ---- binary files: controllers, PlayMaker state machines and [SerializeReference] data are read like text ones
+  out="$(cli "$P" scene Assets/PM/Door.prefab)"
+  has  "binary PlayMaker: states, actions and strings"  "$out" '`Closed`: OpenDoor ("Hinge") | `OPEN` → `Opened`'
+  has  "...events and variables"                        "$out" 'events: `OPEN`; variables: Label (string)'
+  has  "binary PlayMaker: listed in the facts"          "$(cat "$P/.ai/generated/unity-facts.md")" '`Assets/PM/Door.prefab` (1): `Door` › `Door Logic` (2 states)'
+  has  "binary PlayMaker: refs finds the state machine" "$(cli "$P" refs OpenDoor)" 'Assets/PM/Door.prefab'
+  perl -pi -e 's/class OpenDoor /class OpenTheDoor /' "$P/Assets/PM/OpenDoor.cs"
+  has  "binary PlayMaker: a used action class renamed"  "$(cli "$P" guard)" 'The PlayMaker action `OpenDoor` was renamed or removed'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/class Inner /class Inside /' "$P/Assets/Scripts/RefHolder.cs"
+  has  "binary [SerializeReference]: a nested class renamed" "$(cli "$P" guard)" '`Game.Data.Outer/Inner` was renamed or moved'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^namespace Other /namespace Others /' "$P/Assets/Scripts/RefHolder.cs"
+  has  "...a class in a file's second namespace, moved"  "$(cli "$P" guard)" '`Other.Thing` was renamed or moved'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^namespace Game.Other2 \{ \}/namespace Game.Other2 { class Extra {} }/' "$P/Assets/Scripts/RefHolder.cs"
+  equals "...adding a class to another namespace passes" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^namespace Game.Shapes;/namespace Game.Space;/' "$P/Assets/Scripts/Star.cs"
+  has  "a file-scoped namespace renamed"                "$(cli "$P" guard)" '`Game.Shapes.Star` was renamed or moved'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- Animator names: parameters, layers, states in sub-state machines, full paths, constants, every call form
+  printf '// touched\n' >> "$P/Assets/Scripts/Fighter.cs"
+  perl -pi -e 's/(anim\.Play\("Hit" \+ side\);)/$1 anim.Play("Base Layer.Idle"); anim.Play("Upper Body.Wave"); anim.SetBool("Jmup", true); anim.GetLayerIndex("Upper Body");/' "$P/Assets/Scripts/Fighter.cs"
+  out="$(cli "$P" guard)"
+  has  "a typo in a new Animator name is noted"         "$out" 'Animator parameter or state `Jmup`'
+  hasnt "...full state paths are known"                 "$out" '`Base Layer.Idle`'
+  hasnt "...in other layers too"                        "$out" '`Upper Body.Wave`'
+  ( cd "$P" && git checkout -q -- . )
+  ( cd "$P" && git rm -q Assets/Anim/Nested.controller Assets/Anim/Nested.controller.meta )
+  out="$(cli "$P" guard)"
+  has  "binary controller removed: a parameter set through a constant" "$out" '`Jump` is no longer a parameter or state'
+  has  "...StringToHash"                                "$out" '`Speed` is no longer'
+  has  "...a state in a sub-state machine, by full path" "$out" '`Base Layer.Combat.Attack` is no longer'
+  has  "...CrossFade"                                   "$out" '`Idle` is no longer'
+  has  "...CrossFadeInFixedTime, another layer"         "$out" '`Wave` is no longer'
+  ( cd "$P" && git reset -q --hard )
+  perl -0pi -e 's/--- !u!1102 &1\nAnimatorState:\n  m_Name: HitLeft\n//' "$P/Assets/Anim/Hits.controller"
+  out="$(cli "$P" guard)"
+  has  "a state code builds the name of at runtime is noted" "$out" 'code builds Animator names at runtime'
+  has  "...naming the line"                             "$out" 'anim.Play("Hit" + side)'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- methods called by name: every form, through a constant, and built at runtime
+  for m in Fire Tick OnHurt Flash Reload Dash; do
+    perl -pi -e "s/ $m\\(\\)/ ${m}Renamed()/" "$P/Assets/Scripts/Fighter.cs"
+    has  "a method called by name, renamed: $m"        "$(cli "$P" guard)" 'code still calls it by name'
+    ( cd "$P" && git checkout -q -- . )
+  done
+  perl -pi -e 's/ Combo1\(\)/ ComboOne()/' "$P/Assets/Scripts/Fighter.cs"
+  has  "a method a name built at runtime may call, renamed: noted" "$(cli "$P" guard)" 'code builds method names at runtime'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- partial classes: the rest of a MonoBehaviour in another file is fine
+  perl -pi -e 's/public class Player /public partial class Player /' "$P/Assets/Scripts/Player/Player.cs"
+  printf 'public partial class Player {\n  void Jump() {}\n}\n' > "$P/Assets/Scripts/Player/Player.Movement.cs"
+  meta Assets/Scripts/Player/Player.Movement.cs 0000000000000000000000000000cd01
+  hasnt "a partial class split over two files passes"   "$(cli "$P" guard)" 'but the file is named'
+  ( cd "$P" && git checkout -q -- . && git clean -qfd Assets )
+
+  # ---- nested prefabs: a renamed or moved object re-binds only the clips that animate it; prefab overrides stay
+  cp "$P/Assets/Prefabs/Squad.prefab" "$P/squad.before"; cp "$P/Assets/Anim/Kick.anim" "$P/kick.before"
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"
+  out="$(cli "$P" guard)"
+  has  "nested: a renamed object that clips animate"   "$out" 'animation clips still address it by its old path'
+  has  "...the prefab's own clip"                       "$out" 'Assets/Anim/Wave.anim'
+  has  "...and the clip of a prefab it is nested in"    "$out" 'Assets/Anim/March.anim'
+  hasnt "...not a clip of another object"               "$out" 'Kick.anim'
+  cli "$P" anims apply >/dev/null
+  has  "anims apply: the prefab's clip"                 "$(cat "$P/Assets/Anim/Wave.anim")" "path: Body/Hand"
+  has  "anims apply: the outer prefab's clip"           "$(cat "$P/Assets/Anim/March.anim")" "path: Robot/Body/Hand"
+  has  "...and its path hash"                           "$(cat "$P/Assets/Anim/March.anim")" "path: $(python3 -c 'import zlib;print(zlib.crc32(b"Robot/Body/Hand"))')"
+  equals "anims apply leaves other clips alone"         "$(cmp -s "$P/Assets/Anim/Kick.anim" "$P/kick.before" && echo same)" "same"
+  equals "...and the outer prefab's overrides"          "$(cmp -s "$P/Assets/Prefabs/Squad.prefab" "$P/squad.before" && echo same)" "same"
+  hasnt "after that nothing is reported"                "$(cli "$P" guard)" 'still address it'
+  ( cd "$P" && git checkout -q -- . )
+  perl -0pi -e 's/(--- !u!4 &21\nTransform:\n  m_GameObject: \{fileID: 20\}\n  m_Father: \{fileID: )11\}/${1}2}/' "$P/Assets/Prefabs/Robot.prefab"
+  has  "nested: an object moved to another parent"      "$(cli "$P" guard)" 'animation clips still address it by its old path'
+  cli "$P" anims apply >/dev/null
+  has  "anims apply: the new path"                      "$(cat "$P/Assets/Anim/Wave.anim")" "path: Arm"
+  has  "...in the outer prefab's clip too"              "$(cat "$P/Assets/Anim/March.anim")" "path: Robot/Arm"
+  ( cd "$P" && git checkout -q -- . ); rm -f "$P/squad.before" "$P/kick.before"
+
+  # ---- a write that fails part-way leaves the developer's files whole, and says so (repro: a file-size limit)
+  cli "$P" guard >/dev/null   # caches built first, so only the clip writes meet the limit
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"
+  printf '  m_Comment: %s\n' "$(head -c 1500 /dev/zero | tr '\0' x)" >> "$P/Assets/Anim/Wave.anim"
+  before="$(cksum < "$P/Assets/Anim/Wave.anim")"
+  out="$(cd "$P" && bash -c 'trap "" XFSZ; ulimit -f 1; CLAUDE_PROJECT_DIR="$PWD" bash .ai/bin/ai-log.sh anims apply' 2>&1)"
+  has  "failed write: reported"                         "$out" 'Stopped: could not write `Assets/Anim/Wave.anim`'
+  has  "...naming what was already updated"             "$out" 'Already updated: `Assets/Anim/March.anim`'
+  hasnt "...and not reported as done"                   "$out" 'Re-bound the curves in'
+  equals "...the clip is whole"                         "$(cksum < "$P/Assets/Anim/Wave.anim")" "$before"
+  equals "...no temporary file is left"                 "$(ls -a "$P/Assets/Anim" | grep -c '\.tmp$')" "0"
+  cli "$P" anims apply >/dev/null
+  has  "...and running it again finishes the job"       "$(cat "$P/Assets/Anim/Wave.anim")" "path: Body/Hand"
+  ( cd "$P" && git checkout -q -- . )
+  # a read-only asset (not checked out in a locking workflow) is left alone, as before
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"; chmod a-w "$P/Assets/Anim/Wave.anim"
+  out="$(cli "$P" anims apply)"
+  has  "a read-only clip is not overwritten"            "$out" 'could not write `Assets/Anim/Wave.anim` (the file is read-only)'
+  has  "...and stays as it was"                         "$(cat "$P/Assets/Anim/Wave.anim")" "path: Body/Arm"
+  chmod u+w "$P/Assets/Anim/Wave.anim"; ( cd "$P" && git checkout -q -- . )
+  # a symlinked clip is updated where it lives, and stays a link
+  mv "$P/Assets/Anim/Wave.anim" "$P/wave-real.anim"; ln -s ../../wave-real.anim "$P/Assets/Anim/Wave.anim"
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"; cli "$P" anims apply >/dev/null
+  equals "a symlinked clip stays a link"                "$([ -L "$P/Assets/Anim/Wave.anim" ] && echo link)" "link"
+  has  "...and its target is updated"                   "$(cat "$P/wave-real.anim")" "path: Body/Hand"
+  rm "$P/Assets/Anim/Wave.anim" "$P/wave-real.anim"; ( cd "$P" && git checkout -q -- . )
+  # ---- the process killed (SIGKILL: no cleanup runs) at the swap of the Nth project file, before or after it
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"
+  wave="$(cksum < "$P/Assets/Anim/Wave.anim")"; march="$(cksum < "$P/Assets/Anim/March.anim")"
+  killed "$P" 1 before anims apply
+  equals "killed before the first swap: clips unchanged" "$(cksum < "$P/Assets/Anim/Wave.anim") $(cksum < "$P/Assets/Anim/March.anim")" "$wave $march"
+  hasnt "...the guard doesn't take the leftover for an asset" "$(cli "$P" guard)" '.tmp'
+  cli "$P" anims apply >/dev/null
+  has  "...running it again finishes the job"           "$(cat "$P/Assets/Anim/Wave.anim")" "path: Body/Hand"
+  has  "...both clips"                                  "$(cat "$P/Assets/Anim/March.anim")" "path: Robot/Body/Hand"
+  equals "...and no temporary file is left"             "$(find "$P/Assets" -name '*.tmp' | wc -l | tr -d ' ')" "0"
+  ( cd "$P" && git checkout -q -- . && git clean -qf Assets )
+  perl -0pi -e 's/m_Name: Arm\n/m_Name: Hand\n/' "$P/Assets/Prefabs/Robot.prefab"
+  killed "$P" 1 after anims apply
+  done1="$(grep -l 'Body/Hand' "$P/Assets/Anim/Wave.anim" "$P/Assets/Anim/March.anim" | wc -l | tr -d ' ')"
+  equals "killed after one of two clips: one is done"   "$done1" "1"
+  cli "$P" anims apply >/dev/null
+  has  "...running it again does the other"             "$(cat "$P/Assets/Anim/Wave.anim")" "path: Body/Hand"
+  has  "...and leaves the done one right"               "$(cat "$P/Assets/Anim/March.anim")" "path: Robot/Body/Hand"
+  hasnt "...not rebound twice"                          "$(cat "$P/Assets/Anim/March.anim" "$P/Assets/Anim/Wave.anim")" "Robot/Robot"
+  hasnt "...and the guard is satisfied"                 "$(cli "$P" guard)" 'still address it'
+  ( cd "$P" && git checkout -q -- . && git clean -qf Assets )
+  # the changelog only grows: a cut-off write keeps the old one
+  for i in $(seq 40); do printf '<!-- padding line %s to make the log bigger than the limit below -->\n' "$i" >> "$P/.ai/AI_CHANGELOG.md"; done
+  before="$(cksum < "$P/.ai/AI_CHANGELOG.md")"; lim=$(( $(wc -c < "$P/.ai/AI_CHANGELOG.md") / 1024 + 1 ))
+  out="$(cd "$P" && bash -c "trap '' XFSZ; ulimit -f $lim; CLAUDE_PROJECT_DIR=\"\$PWD\" bash .ai/bin/ai-log.sh log 'Big entry' 'Assets/Anim/Wave.anim - $(head -c 3000 /dev/zero | tr '\0' y)'" 2>&1)"
+  has  "a cut-off changelog write is reported"          "$out" 'nothing was logged'
+  equals "...and the changelog is whole"                "$(cksum < "$P/.ai/AI_CHANGELOG.md")" "$before"
+  ( cd "$P" && git checkout -q -- . )
+  # ---- false alarms found by replaying real commits
+  mkdir -p "$P/Assets/Plugins/Web.bundle/Contents" "$P/Assets/Plugins/Web.framework" "$P/Assets/VendorA"
+  meta Assets/Plugins 0000000000000000000000000000ce00; meta Assets/Plugins/Web.bundle 0000000000000000000000000000ce01
+  meta Assets/Plugins/Web.framework 0000000000000000000000000000ce02; meta Assets/VendorA 0000000000000000000000000000ce03
+  printf 'plist' > "$P/Assets/Plugins/Web.bundle/Contents/Info.plist"; meta Assets/Plugins/Web.bundle/Contents/Info.plist 0000000000000000000000000000ce04
+  printf '<linker/>' > "$P/Assets/VendorA/link.xml"; meta Assets/VendorA/link.xml 0000000000000000000000000000ce05
+  ( cd "$P" && git add -A && git commit -qm plugins --no-verify )
+  # a plug-in update drops the .meta files a vendor once shipped inside its .bundle (Unity makes none there)
+  ( cd "$P" && git rm -q --cached Assets/Plugins/Web.bundle/Contents/Info.plist.meta && rm Assets/Plugins/Web.bundle/Contents/Info.plist.meta )
+  printf 'bin' > "$P/Assets/Plugins/Web.framework/Web"
+  out="$(cli "$P" guard)"
+  equals "no .meta checks inside a .bundle or .framework" "$(printf '%s\n' "$out" | head -n1)" "OK"
+  hasnt "...not even a note"                            "$out" 'Web.framework/Web'
+  ( cd "$P" && git reset -q --hard && git clean -qfd Assets )
+  # one vendor pack removed and another added that has a file of the same name: not a move, nothing used the old guid
+  mkdir -p "$P/Assets/VendorB"; meta Assets/VendorB 0000000000000000000000000000ce06
+  ( cd "$P" && git rm -rq Assets/VendorA Assets/VendorA.meta )
+  printf '<linker other="1"/>' > "$P/Assets/VendorB/link.xml"; meta Assets/VendorB/link.xml 0000000000000000000000000000ce07
+  out="$(cli "$P" guard)"
+  hasnt "an unused file replaced by another of the same name: no block" "$out" 'without its .meta file'
+  has  "...just a note"                                 "$out" 'nothing used the old one'
+  ( cd "$P" && git reset -q --hard && git clean -qfd Assets )
+  # a guid changed, or a vendor update moved files without their .meta, but nothing used the old guid: a note
+  printf '{}' > "$P/Assets/Data/services.json"; meta Assets/Data/services.json 0000000000000000000000000000cf01
+  ( cd "$P" && git add -A && git commit -qm json --no-verify ); meta Assets/Data/services.json 0000000000000000000000000000cf02
+  out="$(cli "$P" guard)"
+  equals "an unused asset's guid changed: no block"      "$(printf '%s\n' "$out" | head -n1)" "OK"
+  has  "...a note"                                       "$out" 'nothing used the old one'
+  ( cd "$P" && git checkout -q -- . )
+  # a vendor update removes a method its own demo scene calls: the vendor's business; a game scene calling it: a block
+  mkdir -p "$P/Assets/VendorKit/Demo"; printf 'THIRD_PARTY=Assets/VendorKit\n' >> "$P/.ai/config"
+  printf 'using UnityEngine;\npublic class DemoPanel : MonoBehaviour {\n  public void Toggle() {}\n}\n' > "$P/Assets/VendorKit/DemoPanel.cs"
+  meta Assets/VendorKit/DemoPanel.cs 0000000000000000000000000000cf03
+  for f in Assets/VendorKit/Demo/Demo.unity Assets/Scenes/Menu.unity; do cat > "$P/$f" <<'YAML'
+%YAML 1.1
+--- !u!1 &20
+GameObject:
+  m_Name: Switch
+  m_Component:
+  - component: {fileID: 21}
+  - component: {fileID: 22}
+  - component: {fileID: 23}
+  m_IsActive: 1
+--- !u!4 &21
+Transform:
+  m_GameObject: {fileID: 20}
+  m_Father: {fileID: 0}
+--- !u!114 &22
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 4e29b1a8efbd4b44bb3f3716e73f07ff, type: 3}
+  m_OnClick:
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 23}
+        m_MethodName: Toggle
+        m_Mode: 1
+--- !u!114 &23
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000cf03, type: 3}
+YAML
+  done
+  meta Assets/VendorKit/Demo/Demo.unity 0000000000000000000000000000cf04; meta Assets/Scenes/Menu.unity 0000000000000000000000000000cf05
+  ( cd "$P" && git add -A && git commit -qm vendor --no-verify )
+  perl -pi -e 's/public void Toggle\(\) \{\}//' "$P/Assets/VendorKit/DemoPanel.cs"
+  out="$(cli "$P" guard)"
+  has  "a vendor method removed: the game scene's call blocks" "$out" 'Assets/Scenes/Menu.unity'
+  hasnt "...the vendor's own demo scene isn't listed"    "$out" 'Assets/VendorKit/Demo/Demo.unity'
+  ( cd "$P" && git rm -q Assets/Scenes/Menu.unity Assets/Scenes/Menu.unity.meta && git commit -qm "no menu" --no-verify )
+  perl -pi -e 's/public void Toggle\(\) \{\}//' "$P/Assets/VendorKit/DemoPanel.cs"
+  equals "...with only the demo scene calling it: no block" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  # a ScriptableObject asset whose script was deleted (a vendor pack removed, its settings asset left in Resources/,
+  # which ships in every build): listed with the other missing scripts
+  mkdir -p "$P/Assets/Resources" "$P/Assets/Data"
+  printf '%%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000ad01, type: 3}\n  m_Name: KitSettings\n  level: 3\n' > "$P/Assets/Resources/KitSettings.asset"
+  meta Assets/Resources/KitSettings.asset 0000000000000000000000000000ad02
+  printf '%%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000ad03, type: 3}\n  m_Name: Tuning\n' > "$P/Assets/Data/Tuning.asset"
+  meta Assets/Data/Tuning.asset 0000000000000000000000000000ad04
+  printf 'using UnityEngine;\npublic class Tuning : ScriptableObject {}\n' > "$P/Assets/Scripts/Tuning.cs"; meta Assets/Scripts/Tuning.cs 0000000000000000000000000000ad03
+  cli "$P" unity-facts >/dev/null; facts="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "a ScriptableObject asset with a missing script is listed" "$facts" '`Assets/Resources/KitSettings.asset`'
+  has  "...saying it ships in every build"           "$facts" "in a Resources folder, so it ships in every build"
+  hasnt "...one whose script exists is not"          "$facts" '`Assets/Data/Tuning.asset`'
+  rm -rf "$P/Assets/Resources" "$P/Assets/Data/Tuning.asset"* "$P/Assets/Scripts/Tuning.cs"*
+  # the bridge saves only the files a job changes: AssetDatabase.SaveAssets() would also write assets the developer
+  # changed in the Inspector and hasn't saved (reproduced in Unity 2022.3 with an unsaved material)
+  equals "the bridge never saves every unsaved asset"   "$(grep -n 'AssetDatabase.SaveAssets()' "$ROOT"/kit/unity/com.ai-docs.bridge/Editor/*.cs | grep -v '// no way to save one asset before Unity 2021.2' | grep -v '^[^:]*:[0-9]*: *//')" ""
 fi
 
 # ---------------------------------------------------------------- summary

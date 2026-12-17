@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -634,17 +634,64 @@ def strip_comments(t):
     return re.sub(r"//[^\n]*", "", t)
 
 
+CONST_DECL = re.compile(r'\b(?:const|static\s+readonly|readonly\s+static)\s+string\s+(\w+)\s*=\s*"((?:[^"\\\n]|\\.)*)"\s*;')
+CONSTS = {}   # string constant name -> its value, when every constant of that name in the project has the same value
+_ARG = re.compile(r'([(,]\s*)((?:[A-Za-z_]\w*\.)*([A-Za-z_]\w*))(?=\s*[,)])')
+
+
+def with_consts(line):
+    """The line with string constants passed as arguments replaced by their values: `SetTrigger(Anim.Jump)` reads as
+    `SetTrigger("Jump")`, so the checks that look for names in strings find it."""
+    if not CONSTS or "(" not in line: return line
+    return _ARG.sub(lambda m: m.group(1) + '"' + CONSTS[m.group(3)] + '"' if m.group(3) in CONSTS else m.group(0), line)
+
+
+_RESOLVED = {}   # file -> {line number: the line with constants replaced}, only for lines that have one
+
+
+def _resolved(f, clean):
+    if f not in _RESOLVED:
+        _RESOLVED[f] = {}
+        if CONSTS:
+            for n, line in enumerate(clean, 1):
+                r = with_consts(line)
+                if r != line: _RESOLVED[f][n] = r
+    return _RESOLVED[f]
+
+
+BUILT = r'\$?@?"([^"{\n]*)(?:\{|"\s*\+)'   # a string built at runtime: "Level" + n, $"Level{n}"
+
+
+def built_hits(src, call, name, limit=10):
+    """Code that builds a name at runtime with a prefix `name` starts with: `call` is ANIM_CALL or STRING_CALL. These
+    can't be checked exactly, so they are reported as notes."""
+    rx = re.compile(call.replace('"(%s)"', BUILT).replace('"%s"', BUILT))
+    out = []
+    for f, t in src.items():
+        if third_party(f): continue
+        for n, line in enumerate(strip_comments(t).split("\n"), 1):
+            m = rx.search(line)
+            if m and len(m.group(1)) >= 2 and name.startswith(m.group(1)) and name != m.group(1):
+                out.append(f"`{f}:{n}`: `{short(line.strip(), 100)}`")
+                if len(out) >= limit: return out
+    return out
+
+
 def code_index(files):
     src, decl, bases = {}, {}, {}
+    vals = {}
     for f in files:
         if not f.endswith(".cs"): continue
         try: src[f] = read_code(os.path.join(ROOT, f))
         except OSError: continue
+        if "string" in src[f]:
+            for m in CONST_DECL.finditer(src[f]): vals.setdefault(m.group(1), set()).add(m.group(2))
         for m in CLASS_DECL.finditer(strip_comments(src[f])):
             decl.setdefault(m.group(1), f)
             if m.group(2):
                 first = m.group(2).split(",")[0].strip().split("<")[0].split(".")[-1]
                 bases[m.group(1)] = first
+    _RESOLVED.clear(); CONSTS.clear(); CONSTS.update({k: next(iter(v)) for k, v in vals.items() if len(v) == 1})
     return src, decl, bases
 
 
@@ -679,7 +726,7 @@ def code_hits(src, pattern, skip_file=None, only=None, limit=40, strings=True):
         clean = strip_comments(t).split("\n")
         look = clean if strings else no_strings(t).split("\n")
         for n, line in enumerate(look, 1):
-            if rx.search(line): out.append(f"`{f}:{n}`: `{short(clean[n - 1].strip() if n <= len(clean) else line.strip(), 100)}`")
+            if rx.search(line) or (strings and n in _resolved(f, clean) and rx.search(_RESOLVED[f][n])): out.append(f"`{f}:{n}`: `{short(clean[n - 1].strip() if n <= len(clean) else line.strip(), 100)}`")
     return out
 
 
@@ -1146,29 +1193,68 @@ def res_key(p):   # Assets/.../Resources/UI/Icon.png -> "UI/Icon" (the path Reso
 
 # Code that names an Animator parameter or state, or a method, in a string
 ANIM_CALL = (r'\b(?:SetTrigger|ResetTrigger|SetBool|GetBool|SetFloat|GetFloat|SetInteger|GetInteger|StringToHash|Play|'
-             r'PlayInFixedTime|CrossFade|CrossFadeInFixedTime)\s*\(\s*"(%s)"')
+             r'PlayInFixedTime|CrossFade|CrossFadeInFixedTime|GetLayerIndex)\s*\(\s*"(%s)"')
 STRING_CALL = (r'\b(?:Invoke|InvokeRepeating|CancelInvoke|IsInvoking|SendMessage|SendMessageUpwards|BroadcastMessage|'
                r'StartCoroutine|StopCoroutine)\s*\(\s*"%s"')
 
 
 def controller_names(data):
-    """Parameter and state names in a text Animator controller (empty for binary or missing files)."""
-    if not data or data[:5] != b"%YAML": return set()
-    t = data.decode("utf-8", "replace")
-    names = set()
-    for m in re.finditer(r"^  m_AnimatorParameters:\n((?:  - .*\n|    .*\n)*)", t, re.M):
-        names |= set(re.findall(r"^  - m_Name: (.+)$", m.group(1), re.M))
-    for m in re.finditer(r"^--- !u!1102 &-?\d+\nAnimatorState:\n(?:  .*\n)*?  m_Name: (.+)$", t, re.M):
-        names.add(m.group(1))
-    return {n.strip() for n in names}
+    """Parameter, layer and state names in an Animator controller, text or binary (empty for missing or unreadable
+    files). States in sub-state machines count; so do their full paths ("Base Layer.Combat.Attack")."""
+    if not data: return set()
+    try: objs = read_objects(data)
+    except Exception: objs = None
+    if not objs: return set()
+    names, states, machines = set(), {}, {}
+    for pid, cid, t, v in objs[1]:
+        if not isinstance(v, dict): continue
+        if cid == 91:
+            names |= {p.get("m_Name") for p in v.get("m_AnimatorParameters") or [] if isinstance(p, dict)}
+            for l in v.get("m_AnimatorLayers") or []:
+                if isinstance(l, dict) and l.get("m_Name"):
+                    names.add(l["m_Name"]); machines.setdefault(local_id(l.get("m_StateMachine")), [l["m_Name"], []])
+        elif cid == 1102: states[pid] = v.get("m_Name")
+        elif cid == 1107:
+            kids = [local_id(c.get("m_State")) for c in v.get("m_ChildStates") or [] if isinstance(c, dict)]
+            subs = [local_id(c.get("m_StateMachine")) for c in v.get("m_ChildStateMachines") or [] if isinstance(c, dict)]
+            machines.setdefault(pid, [v.get("m_Name"), []])[1].extend([("s", k) for k in kids] + [("m", k) for k in subs])
+    names |= {n for n in states.values()}
+    seen = set()
+    def walk(mid, prefix):   # full paths, as Animator.Play and StringToHash accept them
+        if mid in seen or mid not in machines: return
+        seen.add(mid)
+        for kind, k in machines[mid][1]:
+            if kind == "s" and states.get(k): names.add(prefix + "." + states[k])
+            elif kind == "m" and k in machines:
+                names.add(machines[k][0]); walk(k, prefix + "." + str(machines[k][0]))
+    for p, cid, t, v in objs[1]:
+        if cid == 91 and isinstance(v, dict):
+            for l in v.get("m_AnimatorLayers") or []:
+                if isinstance(l, dict): walk(local_id(l.get("m_StateMachine")), str(l.get("m_Name")))
+    return {str(n).strip() for n in names if n}
 
 
 def qualified_classes(text):
-    """namespace.Class for each class in a C# file (the first namespace applies to all of them)."""
-    t = strip_comments(text)
-    ns = re.search(r"^\s*namespace\s+([\w.]+)", t, re.M)
-    pre = ns.group(1) + "." if ns else ""
-    return {pre + m.group(1) for m in re.finditer(r"\bclass\s+(\w+)", t)}
+    """The names [SerializeReference] data saves for each class in a C# file: "Namespace.Class", "Namespace.Outer/Inner"
+    for nested classes, "Class`1" for generic ones. Handles several namespaces in one file, nested namespace blocks and
+    file-scoped namespaces (`namespace X;`)."""
+    t = re.sub(r"'(?:[^'\\\n]|\\.)'", "''", no_strings(text))
+    out, stack, file_ns = set(), [], ""
+    tok = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])"
+                     r"|\b(?:class|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\s*(<[^>{;]*>)?[^;{}]*\{|[{}]")
+    for m in tok.finditer(t):
+        if m.group(1):
+            if m.group(2) == ";": file_ns = m.group(1)
+            else: stack.append(("ns", m.group(1)))
+        elif m.group(3):
+            name = m.group(3) + (f"`{m.group(4).count(',') + 1}" if m.group(4) else "")
+            ns = ".".join(([file_ns] if file_ns else []) + [x for k, x in stack if k == "ns"])
+            outer = [x for k, x in stack if k == "cls"]
+            out.add((ns + "." if ns else "") + "/".join(outer + [name]))
+            stack.append(("cls", name))
+        elif m.group(0) == "{": stack.append(("", ""))
+        elif stack: stack.pop()
+    return out
 
 
 def dl1(a, b):   # one edit apart: a letter added, removed, changed, or two neighbours swapped
@@ -1330,6 +1416,37 @@ def animators_above(doc, node):
     return out
 
 
+def nested_clip_moves(p, sub_old, sub_new, files, obj_id, depth=0):
+    """Animation clips in the scenes and prefabs that nest prefab `p` (up to 3 levels), which animate an object of `p`
+    that moved from `sub_old` to `sub_new` (paths below the prefab's root; sub_new None: no longer under it).
+    -> [(file, animator path, clip, path in the clip before, after or None)]."""
+    if depth > 2 or not sub_old: return []
+    g = next((k for k, v in index().items() if v == p), None)
+    if not g: return []
+    out = []
+    for u, sm in sorted(scanned(files).items()):
+        if g not in sm.get("g", ()) or not u.endswith((".unity", ".prefab")) or third_party(u): continue
+        try: doc = Doc.from_bytes(u, read_bytes(u))
+        except Exception: continue
+        for pi in doc.instances():
+            if doc.prefab_of(pi) != g: continue
+            if any(m.get("propertyPath") == "m_Name" and local_id(m.get("target") or {}) == obj_id for m in doc.mods(pi)):
+                continue   # this instance gives the object its own name: the rename doesn't reach it
+            ip = doc.path(("pi", pi))
+            o, n = ip + "/" + sub_old, (ip + "/" + sub_new) if sub_new is not None else None
+            for anode, clips in animators_above(doc, ("pi", pi)):
+                ap = doc.path(anode)
+                ro, rn = o[len(ap) + 1:], (n[len(ap) + 1:] if n else None)
+                for clip in clips:
+                    if any(b[0] == ro or b[0].startswith(ro + "/") for b in clip_binds(clip)):
+                        out.append((u, ap, clip, ro, rn))
+            if u.endswith(".prefab") and "/" in ip:   # and the scenes and prefabs that nest this one
+                inner = ip.split("/", 1)[1]
+                out += nested_clip_moves(u, inner + "/" + sub_old, inner + "/" + sub_new if sub_new is not None else None,
+                                         files, None, depth + 1)
+    return out
+
+
 def object_moves(old, new):
     """[(node, old path, new path)] of GameObjects and prefab instances renamed or moved to another parent; only the
     topmost one when a whole branch moved."""
@@ -1381,14 +1498,14 @@ def anims(args):
         if data[:5] == b"%YAML":
             new, n = rebind_clip_text(data.decode("utf-8", "surrogateescape"), paths=paths)
             if n:
-                open(os.path.join(ROOT, clip), "wb").write(new.encode("utf-8", "surrogateescape")); changed.append(clip)
+                write_atomic(os.path.join(ROOT, clip), new.encode("utf-8", "surrogateescape"), ROOT); changed.append(clip)
         else:
             d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
             job = {"version": 1, "kind": "anims", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                    "summary": f"{clip}: " + ", ".join(f"{a} → {b}" for a, b in paths), "files": [clip],
                    "paths": [{"from": a, "to": b} for a, b in paths], **job_stamp(ROOT, [clip])}
             name = time.strftime("%Y%m%d-%H%M%S") + "-anims-" + re.sub(r"\W+", "_", stem(clip)) + ".json"
-            json.dump(job, open(os.path.join(d, name), "w"), indent=1); queued.append(clip)
+            write_atomic(os.path.join(d, name), json.dumps(job, indent=1).encode()); queued.append(clip)
     if changed: print("Re-bound the curves in: " + ", ".join(f"`{c}`" for c in changed))
     if queued: print("Queued for the Unity Editor (binary clips): " + ", ".join(f"`{c}`" for c in queued))
     for f in manual:
@@ -1409,6 +1526,29 @@ def calls_pending():
             except (OSError, ValueError):
                 pass
     return out
+
+
+FOLDER_ASSETS = (".bundle", ".framework", ".xcframework", ".plugin", ".androidlib")
+
+
+def no_meta_inside(p):
+    """True for a path Unity gives no .meta: inside a plug-in folder it treats as one asset (Foo.bundle/, Foo.framework/,
+    ...), or a file or folder it ignores (a name starting with "." or ending with "~", like Samples~, named cvs, or
+    ending in .tmp)."""
+    segs = p.split("/")
+    if any(seg.endswith(FOLDER_ASSETS) for seg in segs[:-1]): return True
+    return any(seg.startswith(".") or seg.endswith(("~", ".tmp")) or seg.lower() == "cvs" for seg in segs)
+
+
+def guid_used(g, files):
+    """Whether any scene, prefab, asset or assembly definition still refers to the guid."""
+    if any(g in sm.get("g", ()) for sm in scanned(files).values()): return True
+    for f in files:
+        if f.endswith((".asmdef", ".asmref")):
+            try:
+                if g in open(os.path.join(ROOT, f), encoding="utf-8", errors="replace").read(): return True
+            except OSError: pass
+    return False
 
 
 def analyse_guard(staged=False):
@@ -1443,6 +1583,9 @@ def analyse_guard(staged=False):
         if f"{old} (moved)" in accepted or new in accepted: continue
         cur = meta_guid_of(target_file(new + ".meta", staged))
         verb = "moved" if os.path.basename(old) == os.path.basename(new) else "renamed"
+        if not guid_used(head_guid[old], files):   # nothing used the old guid: it may not even be the same file
+            notes.append(f"`{old}` looks {verb} to `{new}` without its .meta, so it has a new guid; nothing used the old one, so no reference breaks.")
+            continue
         problems.append(f"`{old}` was {verb} to `{new}` without its .meta file, so it " +
                         ("has no .meta yet: Unity will give it a new guid" if not cur else f"got a new guid (`{cur}` instead of `{head_guid[old]}`)") +
                         " and every scene, prefab and asset that used it loses the reference. "
@@ -1450,16 +1593,22 @@ def analyse_guard(staged=False):
     for x, c in sorted(st.items()):
         if not x.endswith(".meta"): continue
         asset = x[:-5]
+        if no_meta_inside(x): continue
         if c == "D" and exists(asset) and asset not in moved_from.values() and asset not in accepted:
+            if asset in head_guid and not guid_used(head_guid[asset], files):
+                notes.append(f"`{x}` was deleted but `{asset}` is still there, so Unity gives it a new guid; nothing used the old one, so no reference breaks (restoring it keeps history tidy: `git checkout HEAD -- \"{x}\"`).")
+                continue
             problems.append(f"`{x}` was deleted but `{asset}` is still there. Unity will make a new .meta with a new guid, "
                             f"and everything that used `{asset}` loses the reference. Restore it: `git checkout HEAD -- \"{x}\"`.")
         elif c == "M" and asset in head_guid and asset not in accepted:
             cur = meta_guid_of(target_file(x, staged))
-            if cur and cur != head_guid[asset]:
+            if cur and cur != head_guid[asset] and not guid_used(head_guid[asset], files):
+                notes.append(f"The guid of `{asset}` changed (`{head_guid[asset]}` → `{cur}`); nothing used the old one, so no reference breaks.")
+            elif cur and cur != head_guid[asset]:
                 problems.append(f"The guid of `{asset}` changed (`{head_guid[asset]}` → `{cur}`), so every scene, prefab and asset "
                                 f"that used it loses the reference. Fix: `bash .ai/bin/ai-log.sh fix-guid {asset}` (puts the old guid back).")
     for a in sorted(added):
-        if a in moved_from or not a.startswith("Assets/"): continue
+        if a in moved_from or not a.startswith("Assets/") or no_meta_inside(a): continue
         if staged:
             if st.get(a + ".meta") == "A" or git_out("ls-files", "--error-unmatch", "--", a + ".meta") is not None: continue
             if os.path.exists(os.path.join(ROOT, a + ".meta")):
@@ -1475,7 +1624,7 @@ def analyse_guard(staged=False):
         for f in (git_out("ls-tree", "-r", "--name-only", BASE, "--", "Assets") or "").splitlines():
             d = os.path.dirname(f)
             while d and d not in head_dirs: head_dirs.add(d); d = os.path.dirname(d)
-        for d in sorted({os.path.dirname(a) for a in added}):
+        for d in sorted({os.path.dirname(a) for a in added if not no_meta_inside(a)}):
             while d and d != "Assets" and d not in head_dirs:
                 if st.get(d + ".meta") != "A" and git_out("ls-files", "--error-unmatch", "--", d + ".meta") is None:
                     if os.path.exists(os.path.join(ROOT, d + ".meta")):
@@ -1572,6 +1721,13 @@ def analyse_guard(staged=False):
                             waiting.append(f"`{clip}`: curves for `{rel_old}` → `{rel_new}` wait for the Unity Editor."); continue
                         ANIM_FIXES.append({"clip": clip, "from": rel_old, "to": rel_new, "file": p})
                         hits.append(f"    - `{clip}` (played by the Animator on `{ap_old}`) animates `{rel_old}`")
+                if node[0] == "go" and "/" in op and p.endswith(".prefab"):   # clips of scenes and prefabs this one is nested in
+                    sub_new = np_.split("/", 1)[1] if "/" in np_ and np_.split("/", 1)[0] == op.split("/", 1)[0] else None
+                    for u, ap, clip, ro, rn in nested_clip_moves(p, op.split("/", 1)[1], sub_new, files, node[1]):
+                        if (clip, ro, rn) in pend:
+                            waiting.append(f"`{clip}`: curves for `{ro}` → `{rn}` wait for the Unity Editor."); continue
+                        ANIM_FIXES.append({"clip": clip, "from": ro, "to": rn, "file": p})
+                        hits.append(f"    - `{clip}` (played by the Animator on `{ap}` in `{u}`, which holds this prefab) animates `{ro}`")
                 if hits:
                     fix = ("Update them: `bash .ai/bin/ai-log.sh anims apply`." if all(f["to"] for f in ANIM_FIXES if f["file"] == p)
                            else "It's no longer under that Animator: move it back, or re-record the curves in the Animation window.")
@@ -1623,12 +1779,17 @@ def analyse_guard(staged=False):
                     problems.append(f"`{n}` is no longer a parameter or state of `{p}` (or any other controller), but code still uses it by name "
                                     "(Unity only logs a warning when it runs):\n" + "\n".join(f"    - {h}" for h in hits[:10])
                                     + f"\n  Rename it in the code too, or put it back. If intended: `bash .ai/bin/ai-log.sh guard accept {p}:{n}`.")
+                elif "." not in n:
+                    built = built_hits(s_, ANIM_CALL, n)
+                    if built:
+                        notes.append(f"`{n}` is no longer a parameter or state of `{p}`; code builds Animator names at runtime "
+                                     "that may produce it (check these):\n" + "\n".join(f"    - {h}" for h in built))
     cs_touched = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
     if cs_touched:
         names_all = None
         for p in sorted(cs_touched):
-            newl = set(re.findall(ANIM_CALL % r'([A-Za-z_][\w .-]*)', strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
-            oldl = set(re.findall(ANIM_CALL % r'([A-Za-z_][\w .-]*)', strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
+            newl = set(re.findall(ANIM_CALL % r'[A-Za-z_][\w .-]*', strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
+            oldl = set(re.findall(ANIM_CALL % r'[A-Za-z_][\w .-]*', strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
             fresh_l = newl - oldl
             if not fresh_l: continue
             if names_all is None:
@@ -1697,7 +1858,8 @@ def analyse_guard(staged=False):
             bad = [(c, next(b for b in ancestry(c, b_) if b in UNITY_BASES)) for c in classes
                    if UNITY_BASES & set(ancestry(c, b_))
                    and not re.search(r"\babstract\s+(?:\w+\s+)*class\s+" + c + r"\b", text)
-                   and not re.search(r"\bclass\s+" + c + r"\s*<", text)]
+                   and not re.search(r"\bclass\s+" + c + r"\s*<", text)
+                   and not (re.search(r"\bpartial\s+class\s+" + c + r"\b", text) and any(stem(f) == c for f in s_))]   # the rest of a partial class
             if not bad: continue
             c, b = bad[0]
             problems.append(f"`{p}` declares `{c}` (a {b}), but the file is named `{stem(p)}.cs`. Unity needs the file "
@@ -1781,6 +1943,13 @@ def analyse_guard(staged=False):
                         own_files = {d_[c] for c, _ in fam if c in d_}
                         by_name = [h for h in by_name if re.match(r"`([^`:]+):", h).group(1) in own_files]
                     if by_name: keep["Code that calls it by name (Invoke, SendMessage, StartCoroutine)"] = by_name
+                    else:
+                        built = built_hits(s_, STRING_CALL, n)
+                        if built: notes.append(f"`{key}` was renamed or removed; code builds method names at runtime that may "
+                                               "produce it (check these):\n" + "\n".join(f"    - {h}" for h in built))
+                    if third_party(f):   # a vendor class: its own demo scenes and prefabs calling it are the vendor's business
+                        site = lambda h: (re.match(r"`([^`:]+)", h) or re.match(r"()", ""))[1]
+                        keep = {k: [h for h in v if not third_party(site(h))] for k, v in keep.items()}
                     if not any(keep.values()): continue
                     renames.append((cls, n, to, detected))
                     lines = [f"    - {t}" for k in keep for t, _ in group(list(dict.fromkeys(keep[k])))]
@@ -1882,13 +2051,13 @@ def calls(args):
             text = data.decode("utf-8", "surrogateescape")
             t2 = rename_calls_text(f, text, old, new, names, anim_ok)
             if t2 != text:
-                open(os.path.join(ROOT, f), "wb").write(t2.encode("utf-8", "surrogateescape")); changed.append(f)
+                write_atomic(os.path.join(ROOT, f), t2.encode("utf-8", "surrogateescape"), ROOT); changed.append(f)
         if bin_files:
             d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
             m = {"version": 1, "kind": "calls", "created": time.strftime("%Y-%m-%d %H:%M"), "summary": f"{cls}.{old} → {new}",
                  "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files,
                  **job_stamp(ROOT, bin_files)}
-            json.dump(m, open(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), "w"), indent=1)
+            write_atomic(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), json.dumps(m, indent=1).encode())
             queued += bin_files
         st.get("renames", {}).pop(f"{cls}.{old}", None)
     save_guard_state(st)
@@ -1961,11 +2130,11 @@ def restore_guid(path):
         print(f"No earlier guid for `{path}` in the last commit (not there, and no deleted file of the same name)."); return 1
     cur = open(meta, "rb").read() if os.path.exists(meta) else None
     if cur is None:
-        open(meta, "wb").write(head_file(source + ".meta")); print(f"Restored `{path}.meta` from `{source}.meta` (guid `{want}`).")
+        write_atomic(meta, head_file(source + ".meta"), ROOT); print(f"Restored `{path}.meta` from `{source}.meta` (guid `{want}`).")
     elif meta_guid_of(cur) == want:
         print(f"`{path}.meta` already has guid `{want}`."); return 0
     else:
-        open(meta, "wb").write(re.sub(rb"guid: [0-9a-f]{32}", b"guid: " + want.encode(), cur, count=1))
+        write_atomic(meta, re.sub(rb"guid: [0-9a-f]{32}", b"guid: " + want.encode(), cur, count=1), ROOT)
         print(f"Put guid `{want}` back into `{path}.meta` (it had `{meta_guid_of(cur)}`).")
     if bridge_live(): print("Unity is open: it picks the change up on its next refresh.")
     return 0
@@ -2004,7 +2173,7 @@ def repoint(old, target):
         data = open(full, "rb").read()
         if data[:1] == b"%":
             if old.encode() not in data: continue
-            open(full, "wb").write(data.replace(b"guid: " + old.encode(), b"guid: " + new.encode())); changed.append(f)
+            write_atomic(full, data.replace(b"guid: " + old.encode(), b"guid: " + new.encode()), ROOT); changed.append(f)
         else:
             sw = swapped(old)
             n = data.count(sw)
@@ -2013,7 +2182,7 @@ def repoint(old, target):
             ext = res[0] if res else []
             if ext.count(old) != n:   # the bytes must be exactly the file's reference-table entries
                 skipped.append(f); continue
-            open(full, "wb").write(data.replace(sw, swapped(new))); changed.append(f)
+            write_atomic(full, data.replace(sw, swapped(new)), ROOT); changed.append(f)
     print(f"Repointed guid `{old}` to `{p}` (`{new}`) in {len(changed)} file(s):")
     for f in changed: print(f"- `{f}`")
     if skipped: print("Not changed (the guid's bytes appear outside the reference table): " + ", ".join(f"`{f}`" for f in skipped))
@@ -2133,7 +2302,7 @@ def edit(args):
     eid = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-{os.getpid() % 1000:03d}"
     q = {"version": 1, "id": eid, "file": f, "op": op, "path": rest[0].strip("/"), "args": rest[1:],
          "created": time.strftime("%Y-%m-%d %H:%M:%S"), **job_stamp(ROOT, [f])}
-    json.dump(q, open(os.path.join(edits_dir(), eid + ".json"), "w"), indent=1)
+    write_atomic(os.path.join(edits_dir(), eid + ".json"), json.dumps(q, indent=1).encode())
     desc = f"{op} {' '.join(json.dumps(a) if ' ' in a else a for a in rest)} in `{f}`"
     if not bridge_live():
         print(f"Queued: {desc}. Unity isn't open: the edit is applied when the project is next opened in the Unity Editor "
@@ -2224,8 +2393,23 @@ def job_state(path, failed):
         pass
     for f, h in (j.get("hashes") or {}).items():
         now = file_sha1(ROOT, f)
+        if now != h and note and now is not None:   # most likely Unity's own half-done work, not someone else's change
+            if repeat_safe(j):
+                return j, (f"Unity stopped while applying it (a crash or quit), so `{f}` may already hold part of it; its steps "
+                           f"are safe to repeat: `bash .ai/bin/ai-log.sh jobs retry {job_id(path)}` finishes it")
+            return j, (f"Unity stopped while applying it (a crash or quit), so `{f}` may already have it; look first "
+                       f"(`bash .ai/bin/ai-log.sh scene {f}`): if it's there, `jobs drop {job_id(path)}`; if not, "
+                       f"`jobs retry {job_id(path)} --force` (a retry adds it again)")
         if now != h: return j, note + f"`{f}` " + ("is missing" if now is None else "changed") + " since it was queued"
     return j, note.rstrip("; ")
+
+
+REPEAT_SAFE_OPS = {"set", "active", "rename", "unwire", "remove-component", "delete"}   # as Edits.cs `Again`
+
+
+def repeat_safe(j):
+    """Field migrations, call renames and clip re-binds are safe to run twice; an edit only if its op is."""
+    return "op" not in j or j.get("op") in REPEAT_SAFE_OPS
 
 
 def job_label(j, path):
@@ -2250,6 +2434,14 @@ def jobs(args):
         found = [x for x in job_files() if job_id(x[0]) == args[1]]
         if not found: print(f"No queued job `{args[1]}`. `bash .ai/bin/ai-log.sh jobs` lists them."); return 1
         path, kind, failed = found[0]
+        if args[0] == "retry" and os.path.exists(path + ".running") and "--force" not in args:
+            try: j = json.load(open(path))
+            except (OSError, ValueError): j = {}
+            if not repeat_safe(j):
+                print(f"Not queued again: Unity stopped while applying {args[1]} ({job_label(j, path)}), so it may already be "
+                      f"done, and a retry would do it twice. Look first (`bash .ai/bin/ai-log.sh scene {j.get('file', '<file>')}`); "
+                      f"then `jobs drop {args[1]}` if it's there, or `jobs retry {args[1]} --force` if it isn't.")
+                return 1
         for side in (".running", ".failures"):
             try: os.remove(path + side)
             except OSError: pass
@@ -2316,7 +2508,7 @@ def checks(args):
     return 0
 
 
-if __name__ == "__main__":
+def _main():
     cmd = sys.argv[2] if len(sys.argv) > 2 else ""
     rest = sys.argv[3:]
     if cmd == "outline": sys.exit(outline(rest))
@@ -2331,3 +2523,9 @@ if __name__ == "__main__":
     if cmd == "fix-guid": sys.exit(fix_guid(rest))
     if cmd == "edit": sys.exit(edit(rest))
     print(__doc__.strip()); sys.exit(2)
+
+
+if __name__ == "__main__":
+    try: _main()
+    except WriteFailed as e:
+        print(write_failed_message(e)); sys.exit(1)

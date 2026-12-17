@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
+from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -702,6 +702,20 @@ def remaining(r):
     return out
 
 
+def remaining_defaults(r):
+    """Text files where a renamed field still saves its old default under the old name, when the default changed: the
+    rename takes them out (so they load with the new default). Left by a run of `fields apply` that was stopped part-way."""
+    if same_default(r["old_default"], r["new_default"]): return []
+    out = []
+    for p, pid, v in r["defaults"]:
+        data = target_file(p)
+        if not data or data[:5] != b"%YAML": continue
+        try: sv = Saved(data, set(GUIDS_OF_FILE(data)))
+        except Exception: continue
+        if sv.value(pid, r["field"])[0]: out.append(p)
+    return out
+
+
 def equal_saved(a, b, old, new):
     """Two saved values (from the same kind of file) are equal; text blocks are compared without their key."""
     if isinstance(a, dict) and "__block" in a or isinstance(b, dict) and "__block" in b:
@@ -774,7 +788,7 @@ def rewrite_text(path, renames):
                 if body2 != body: body = body2; changed = True
         out.append(body)
     out.append(data[pos:])
-    if changed: open(full, "wb").write(b"".join(out))
+    if changed: write_atomic(full, b"".join(out), ROOT)
     return changed
 
 
@@ -833,6 +847,7 @@ def check(apply=False):
         # renamed: are the values in the target files yet?
         rest, rest_ov = remaining(r), remaining_overrides(r)
         if not rest and not rest_ov and not pending_for(key):
+            if apply and remaining_defaults(r): done.extend(apply_rename(r, [], [], [], []))   # a stopped run, finished
             continue
         if STAGED:   # done in the working copy, just not staged?
             globals()["STAGED"] = False
@@ -914,7 +929,7 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
                **job_stamp(ROOT, [p for p, *_ in binary] + [x[0] for x in ov_bin] + list(reserialize))}
         os.makedirs(migrations_dir(), exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + f"-{r['class']}-{r['field']}.json"
-        json.dump(mig, open(os.path.join(migrations_dir(), name), "w"), indent=1)
+        write_atomic(os.path.join(migrations_dir(), name), json.dumps(mig, indent=1).encode())
         olds = sorted({p for p, *_ in binary} | {x[0] for x in ov_bin} | set(reserialize))
         olds = [f"`{p}` (Unity {v})" for p in olds for v in [upgrades(ROOT, (open(os.path.join(ROOT, p), "rb").read(4096) if os.path.exists(os.path.join(ROOT, p)) else b""))] if v]
         if olds: out.append("Note: Unity re-saves these in its current version, so their diff is large (old scenes also gain a "
@@ -938,14 +953,14 @@ def apply_clips(r, text_c, bin_c):
         data = (target_file(p) or b"").decode("utf-8", "surrogateescape")
         new, n = rebind_clip_text(data, fields=[(set(r["guids"]), r["field"], r["to"])])
         if n:
-            open(os.path.join(ROOT, p), "wb").write(new.encode("utf-8", "surrogateescape")); out.append(p)
+            write_atomic(os.path.join(ROOT, p), new.encode("utf-8", "surrogateescape"), ROOT); out.append(p)
     if bin_c and not anims_pending_for(key):
         job = {"version": 1, "kind": "anims", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                "summary": f"{key} → {r['to']} in {len(bin_c)} clip(s)", "files": bin_c, "paths": [],
                "fields": [{"class": r["class"], "from": r["field"], "to": r["to"]}], **job_stamp(ROOT, bin_c)}
         os.makedirs(migrations_dir(), exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + f"-anims-{r['class']}-{r['field']}.json"
-        json.dump(job, open(os.path.join(migrations_dir(), name), "w"), indent=1)
+        write_atomic(os.path.join(migrations_dir(), name), json.dumps(job, indent=1).encode())
         out.append(f".ai/.state/migrations/{name} (for Unity: {len(bin_c)} binary animation clip(s))")
     return out
 
@@ -1004,4 +1019,6 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try: main()
+    except WriteFailed as e:
+        print(write_failed_message(e)); sys.exit(1)

@@ -73,7 +73,7 @@ namespace AiDocs.Bridge
         }
 
         // null if the job may run now, else why it waits
-        internal static string Blocked(Dictionary<string, object> job)
+        internal static string Blocked(Dictionary<string, object> job, string jobFile)
         {
             var why = Bridge.WrongRepoState(job);
             if (why != null) return why;
@@ -85,6 +85,9 @@ namespace AiDocs.Bridge
             foreach (var kv in Hashes(job))
             {
                 var now = Sha1(kv.Key);
+                if (now != kv.Value && now != null && WasInterrupted(jobFile))   // most likely its own half-done work
+                    return "Unity stopped while applying it (a crash or quit), so `" + kv.Key + "` may already hold part of it; " +
+                           "`bash .ai/bin/ai-log.sh jobs` says whether it is safe to repeat (`jobs retry <id>`)";
                 if (now != kv.Value)
                     return "`" + kv.Key + "` " + (now == null ? "is missing" : "changed") + " since the job was queued (a checkout, stash, revert or save), so it " +
                            "would apply to a different file than the agent saw; `jobs retry <id>` applies it anyway, `jobs drop <id>` removes it";

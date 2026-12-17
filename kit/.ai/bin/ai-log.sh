@@ -524,6 +524,10 @@ entry_commit() {  # short hash of the commit that added a changelog heading line
   return 0
 }
 
+# A rewritten hook keeps every line of the old one (ours is replaced or added): fewer lines means the write was cut off,
+# and a shared hook (Git LFS) must never lose its own lines.
+same_or_longer() { [ "$(wc -l < "$1")" -ge "$(wc -l < "$2")" ] && grep -q "# ai-docs" "$1"; }
+
 install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line, keeping any existing hook
   local name="$1" dir hook line pre arg=""
   dir="$(git -C "$ROOT" rev-parse --git-path hooks)"; case "$dir" in /*) ;; *) dir="$ROOT/$dir" ;; esac
@@ -535,14 +539,14 @@ install_git_hook() {  # $1 = hook name (pre-commit / commit-msg); adds one line,
   # Runs from the repo root; the project may be a subfolder. If the kit is removed, the line does nothing.
   line='d="$(git rev-parse --show-toplevel)/'"$pre"'"; if [ -f "$d/.ai/bin/ai-log.sh" ]; then CLAUDE_PROJECT_DIR="$d" bash "$d/.ai/bin/ai-log.sh" '"$name$arg"' || '"$fail"'; fi  # ai-docs'
   if [ -f "$hook" ] && grep -q "# ai-docs" "$hook"; then   # replace an older line
-    awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
+    awk -v l="$line" '/# ai-docs/ { print l; next } { print }' "$hook" > "$hook.tmp" && same_or_longer "$hook.tmp" "$hook" && cat "$hook.tmp" > "$hook"; rm -f "$hook.tmp"
     echo "git $name check is installed."; return 0
   fi
   if [ ! -f "$hook" ]; then
     printf '#!/usr/bin/env bash\n%s\n' "$line" > "$hook"; chmod +x "$hook"
   elif head -n1 "$hook" | grep -qE '^#!.*(/|env )(ba|z|da)?sh([[:space:]]|$)'; then
     # shell hook: run our check first, right after the shebang, so an "exit 0" later can't skip it
-    awk -v l="$line" 'NR == 1 { print; print l; next } { print }' "$hook" > "$hook.tmp" && cat "$hook.tmp" > "$hook" && rm -f "$hook.tmp"
+    awk -v l="$line" 'NR == 1 { print; print l; next } { print }' "$hook" > "$hook.tmp" && same_or_longer "$hook.tmp" "$hook" && cat "$hook.tmp" > "$hook"; rm -f "$hook.tmp"
   else
     echo "An existing $name hook ($hook) isn't a shell script, so it was left alone."
     echo "  To add the check, run this from it:  $(printf '%s' "$line" | sed 's/  # ai-docs$//')"
@@ -1286,9 +1290,12 @@ log_entry() {
     { print }
     !done && index($0, m) == 1 {
       cr = crlf ? "\r" : ""
-      print cr; while ((getline l < ef) > 0) print l cr; done = 1 }' "$CHANGELOG" > "$tmp.new" \
-    && cat "$tmp.new" > "$CHANGELOG"
-  rm -f "$tmp" "$tmp.new"
+      print cr; while ((getline l < ef) > 0) print l cr; done = 1 }' "$CHANGELOG" > "$tmp.new" || { rm -f "$tmp" "$tmp.new"; echo "Could not write the new changelog (disk full?): nothing was logged, .ai/AI_CHANGELOG.md is unchanged." >&2; exit 1; }
+  # the log only grows: a shorter result means the write above was cut off, so keep the old file
+  if [ "$(wc -c < "$tmp.new")" -le "$(wc -c < "$CHANGELOG")" ] || ! mv -f "$tmp.new" "$CHANGELOG"; then
+    rm -f "$tmp" "$tmp.new"; echo "Could not write the new changelog (disk full?): nothing was logged, .ai/AI_CHANGELOG.md is unchanged." >&2; exit 1
+  fi
+  rm -f "$tmp"
   echo "Logged in .ai/AI_CHANGELOG.md: ## $when - $title"
 }
 

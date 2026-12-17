@@ -4,6 +4,9 @@ Both benchmarks ran on a real, mid-size mobile Unity project (37 scenes, about 1
 on a test branch. The project, its task prompts and rubrics, and what the agents found in it are not published here;
 the task format is shown in `bench/tasks-example/`.
 
+Both are small (5 tasks, 1–2 runs each, one project) and used kit versions long before the current one: read them as
+early evidence, not as a performance claim for the kit today.
+
 - [Benchmark 2](#benchmark-2-kit-v082-haiku-2-runs-2026-12-11): kit v0.8.2, Haiku, 2 runs per task
 - [Benchmark 1](#benchmark-1-kit-before-v04-opus-1-run-2026-12-10): early kit, Opus, 1 run per task
 

@@ -17,7 +17,14 @@ AI coding agents forget everything between sessions, and they spend much of thei
 - **A Unity Editor bridge** (`Packages/com.ai-docs.bridge`): while Unity is open it compiles an agent's script changes in the background and tells the agent about compile errors before it finishes, and it writes exact Editor settings to `.ai/generated/unity-editor-facts.md`.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
-In a benchmark on a real project, agents with the docs used 56% fewer tokens (above the fixed per-session overhead), made 57% fewer tool calls and finished 2.5× faster, at the same answer quality. See [BENCHMARK.md](../BENCHMARK.md).
+Two small benchmarks on one real project (5 tasks each, subagents rather than real sessions, kit versions well before this one) are in [BENCHMARK.md](../BENCHMARK.md). They are early evidence, not a general performance claim:
+
+| | Kit | Model, runs | Tokens | Time | Answer quality (blind) |
+|---|---|---|---|---|---|
+| Benchmark 1 | before v0.4 | Opus, 1 run per task | −18% (−56% above the fixed overhead) | 2.5× faster | equal (25/27 each) |
+| Benchmark 2 | v0.8.2 | Haiku, 2 runs per task | +3% (code tasks cost more: the agent keeps the docs current) | 21% faster | higher (52/56 vs 47/56) |
+
+Both are too small to generalise from, and neither covers the current kit. Run `bench/` on your own project to measure it there.
 
 ---
 

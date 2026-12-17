@@ -2,7 +2,7 @@
 
 Shared by ai-unity-facts.py and ai-fields.py.
 """
-import json, os, re, struct, subprocess
+import json, os, re, struct, subprocess, tempfile
 
 
 # ================================================================ reading serialized Unity files
@@ -26,6 +26,51 @@ class R:
 
     def align(s):
         s.p = (s.p + 3) & ~3
+
+
+# ---------------------------------------------------------------- writing project files safely
+WRITTEN = []   # project files written by this run, in order (named when a later write fails)
+
+
+class WriteFailed(Exception):
+    def __init__(s, path, err):
+        super().__init__(f"{path}: {err}"); s.path, s.err = path, err
+
+
+def write_atomic(path, data, root=None):
+    """Write bytes so that a failure (full disk, a size limit, the process killed) leaves the old file whole: write a
+    temporary file next to it, flush it to disk, then swap it in. Keeps the file's permissions, and a symlink keeps
+    pointing to the same file. Raises WriteFailed (the file is then unchanged)."""
+    real = os.path.realpath(path)
+    tmp = None
+    if os.path.exists(real) and not os.access(real, os.W_OK):   # read-only (e.g. not checked out): leave it alone
+        raise WriteFailed(os.path.relpath(path, root) if root else path, "the file is read-only")
+    stale = re.compile(r"\.%s\.[A-Za-z0-9_]{8}\.tmp$" % re.escape(os.path.basename(real)))
+    try:
+        for f in os.listdir(os.path.dirname(real) or "."):   # left by an earlier run that was killed before its swap
+            if stale.match(f):
+                try: os.remove(os.path.join(os.path.dirname(real), f))
+                except OSError: pass
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(real), prefix="." + os.path.basename(real) + ".", suffix=".tmp")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data); fh.flush(); os.fsync(fh.fileno())
+        if os.path.exists(real): os.chmod(tmp, os.stat(real).st_mode & 0o7777)
+        else:
+            um = os.umask(0); os.umask(um); os.chmod(tmp, 0o666 & ~um)
+        os.replace(tmp, real)
+    except (OSError, ValueError) as e:
+        if tmp:
+            try: os.remove(tmp)
+            except OSError: pass
+        raise WriteFailed(os.path.relpath(path, root) if root else path, e.strerror if isinstance(e, OSError) and e.strerror else e)
+    WRITTEN.append(os.path.relpath(path, root) if root else path)
+
+
+def write_failed_message(e):
+    done = [w for w in WRITTEN if w != e.path]
+    return (f"Stopped: could not write `{e.path}` ({e.err}). That file is unchanged."
+            + (" Already updated: " + ", ".join(f"`{w}`" for w in done) + "." if done else " Nothing else was changed.")
+            + " Fix the cause (disk space, permissions) and run the command again: it only redoes what's still needed.")
 
 
 # Unity's shared type-tree strings, in table order (a name offset with the high bit set points into this table)
@@ -55,10 +100,10 @@ def _name(buf, off):
 
 
 class Node:
-    __slots__ = ("type", "name", "size", "flags", "kids", "array")
+    __slots__ = ("type", "name", "size", "flags", "kids", "array", "refs")
 
     def __init__(s, t, n, size, flags, array):
-        s.type, s.name, s.size, s.flags, s.kids, s.array = t, n, size, flags, [], array
+        s.type, s.name, s.size, s.flags, s.kids, s.array, s.refs = t, n, size, flags, [], array, None
 
 
 def _read_tree(r, v):
@@ -104,6 +149,12 @@ def read_value(r, node):
         else:
             v = [read_value(r, item) for _ in range(n)]
         if arr is not node and arr.flags & 0x4000: r.align()
+    elif node.type == "ReferencedObject" and getattr(r, "refs", None) is not None:   # [SerializeReference] entry
+        v = {k.name: read_value(r, k) for k in node.kids if k.name != "data"}
+        t = v.get("type") or {}
+        tree = r.refs.get((t.get("class", ""), t.get("ns", ""), t.get("asm", "")))
+        if tree is None and t.get("class"): raise ValueError("unknown [SerializeReference] class")
+        v["data"] = read_value(r, tree) if tree is not None else {}
     elif node.type == "TypelessData":
         n = r.u("i"); v = r.b[r.p:r.p + n]; r.p += n
     else:
@@ -157,6 +208,17 @@ def parse(data):
     for _ in range(r.u("i")):
         r.cstr(); g = r.b[r.p:r.p + 16]; r.p += 16; r.u("i"); r.cstr()
         ext.append(guid_hex(g))
+    if v >= 20:   # [SerializeReference] data: the layout of each class it holds
+        try:
+            refs = {}
+            for _ in range(r.u("i")):
+                r.u("i"); r.u("B"); r.u("h")
+                r.p += 32   # script id and type hash (a reference type always has both)
+                tree = _read_tree(r, v)
+                if v >= 21: refs[(r.cstr(), r.cstr(), r.cstr())] = tree
+            for _, t in types: t.refs = refs   # the file's own trees: read_value finds them there
+        except Exception:
+            pass
     return ext, objs, le
 
 
@@ -168,7 +230,8 @@ def objects(data):
     out = []
     for pid, cid, tree, b in objs:
         try:
-            out.append((pid, cid, tree.type, read_value(R(b, le), tree)))
+            rd = R(b, le); rd.refs = tree.refs
+            out.append((pid, cid, tree.type, read_value(rd, tree)))
         except Exception:
             out.append((pid, cid, tree.type, None))
     return ext, out
@@ -843,12 +906,12 @@ class GitFiles:
 
 
 # ---------------------------------------------------------------- what each scene, prefab and asset refers to
-SCAN_VERSION = 3
+SCAN_VERSION = 4
 _GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")
 _CALL_TXT = re.compile(rb"(?:m_MethodName|functionName): *([A-Za-z_][A-Za-z0-9_]*)")
 _TYPE_TXT = re.compile(rb"m_TargetAssemblyTypeName: *([^,\r\n]+)")
 _FSM_ACTIONS = re.compile(rb"actionNames:\n((?:[ \t]+- [\w.+`]+\n)+)")   # PlayMaker state machines: action classes
-_MREF_TXT = re.compile(rb"type: \{class: ([\w`]+), ns: ([\w.]*), asm: ")   # [SerializeReference] data: its class
+_MREF_TXT = re.compile(rb"type: \{class: ([\w`/]+), ns: ([\w.]*), asm: ")   # [SerializeReference] data: its class
 _scans = {}
 
 
@@ -879,10 +942,14 @@ def summarize(data, is_meta=False):
 
         def walk(v):
             if isinstance(v, dict):
+                if isinstance(v.get("class"), str) and "asm" in v and v["class"]:   # [SerializeReference] type
+                    r.add((v["ns"] + "." if v.get("ns") else "") + v["class"])
                 for k, x in v.items():
                     if isinstance(x, str):
                         if k in ("m_MethodName", "functionName") and x: m.add(x)
                         elif k == "m_TargetAssemblyTypeName" and x: t.add(_short_type(x))
+                    elif k == "actionNames" and isinstance(x, list):   # PlayMaker state machine actions
+                        pm.update(re.split(r"[.+]", a)[-1] for a in x if isinstance(a, str) and a)
                     elif isinstance(x, (dict, list)): walk(x)
             elif isinstance(v, list):
                 for x in v:

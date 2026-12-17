@@ -46,9 +46,10 @@ namespace AiDocs.Bridge
                 try
                 {
                     m = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
-                    var why = Jobs.Blocked(m);
+                    var why = Jobs.Blocked(m, file);
                     if (why != null) { Jobs.WarnOnce(file, "Queued change " + Str(m, "summary") + " (" + Path.GetFileName(file) + ")", why); continue; }
-                    // renaming calls and moving values are safe to repeat, so an interrupted attempt is simply run again
+                    // renaming calls and moving values are safe to repeat, so an interrupted attempt that changed no file yet runs
+                    // again here; one that did waits above (its files changed), until `jobs retry` queues it for them as they are
                     if (Jobs.WasInterrupted(file)) Jobs.Log(file, "running again after an interrupted attempt");
                     var before = Jobs.Take(Jobs.Files(m));
                     List<string> changed, notes;
@@ -145,8 +146,20 @@ namespace AiDocs.Bridge
                 AssetDatabase.ForceReserializeAssets(rest);
                 foreach (var p in rest) if (!changed.Contains(p)) changed.Add(p);
             }
-            AssetDatabase.SaveAssets();
+            foreach (var p in changed) SaveFile(p);
             return true;
+        }
+
+        // Save one file, not every unsaved asset in the Editor: AssetDatabase.SaveAssets() would also write assets the
+        // developer changed in the Inspector and hasn't saved (they'd show up as changes nobody made on purpose).
+        internal static void SaveFile(string path)
+        {
+#if UNITY_2021_2_OR_NEWER   // SaveAssetIfDirty arrived during 2021.1
+            var g = AssetDatabase.AssetPathToGUID(path);
+            if (!string.IsNullOrEmpty(g)) AssetDatabase.SaveAssetIfDirty(new GUID(g));
+#else
+            AssetDatabase.SaveAssets();   // no way to save one asset before Unity 2021.2
+#endif
         }
 
         static Type FindType(string name)
@@ -215,7 +228,7 @@ namespace AiDocs.Bridge
                     if (o != null && AssetDatabase.TryGetGUIDAndLocalFileIdentifier(o, out g, out lid)) local[lid] = o;
                 }
                 SetValues(path, values, local, notes);
-                AssetDatabase.SaveAssets();
+                SaveFile(path);
             }
             if (overrides.Count > 0 && path.EndsWith(".prefab"))
             {
@@ -457,7 +470,7 @@ namespace AiDocs.Bridge
                         }
                         else if (o != null) n += RenameCalls(o, from, to, isTarget);
                     }
-                    if (n > 0) AssetDatabase.SaveAssets();
+                    if (n > 0) SaveFile(path);
                 }
                 if (n > 0) changed.Add(path);
                 created.AddRange(Bridge.Created(before, path));
@@ -508,7 +521,7 @@ namespace AiDocs.Bridge
                     }
                     if (k > 0) { EditorUtility.SetDirty(clip); n += k; }
                 }
-                if (n > 0) { AssetDatabase.SaveAssets(); changed.Add(path); }
+                if (n > 0) { SaveFile(path); changed.Add(path); }
                 else notes.Add(path + ": no curve used the old name any more");
             }
             return true;
