@@ -16,8 +16,9 @@ python3 bench/bench.py report --out ~/bench-out
 - `--only T1,T3` runs a subset; `--parallel 4` sets how many sessions run at once. Re-running `run` or `grade`
   skips what is already done, so an interrupted benchmark can be resumed.
 - Each session works in its own code-only copy of the project (no Library, art, audio or git history), so the
-  real project is never touched. Sessions may edit files (`--permission-mode acceptEdits`); nothing else is pre-approved.
-- Grading is blind: a separate session sees the two answers as A/B in random order, with lines that mention the
+  real project is never touched. "Without" copies have none of the kit's files (docs, rules for other tools, the
+  Unity bridge). Sessions may edit files (`--permission-mode acceptEdits`); nothing else is pre-approved.
+- Grading is blind: a separate session sees the two answers as A/B in random order, with sentences that mention the
   docs removed, plus the rubric and `facts.md`.
 - Needs the `claude` CLI logged in (`CLAUDE_BIN` picks a specific binary), git, rsync and python3.
 

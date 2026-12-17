@@ -17,14 +17,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 - **A Unity Editor bridge** (`Packages/com.ai-docs.bridge`): while Unity is open it compiles an agent's script changes in the background and tells the agent about compile errors before it finishes, and it writes exact Editor settings to `.ai/generated/unity-editor-facts.md`.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
-Two small benchmarks on one real project (5 tasks each, subagents rather than real sessions, kit versions well before this one) are in [BENCHMARK.md](../BENCHMARK.md). They are early evidence, not a general performance claim:
-
-| | Kit | Model, runs | Tokens | Time | Answer quality (blind) |
-|---|---|---|---|---|---|
-| Benchmark 1 | before v0.4 | Opus, 1 run per task | −18% (−56% above the fixed overhead) | 2.5× faster | equal (25/27 each) |
-| Benchmark 2 | v0.8.2 | Haiku, 2 runs per task | +3% (code tasks cost more: the agent keeps the docs current) | 21% faster | higher (52/56 vs 47/56) |
-
-Both are too small to generalise from, and neither covers the current kit. Run `bench/` on your own project to measure it there.
+A small benchmark on one real project (kit v0.21.0, Sonnet, 5 tasks x 3 runs, subagents rather than real sessions) is in [BENCHMARK.md](../BENCHMARK.md). With the docs, agents used 17% fewer tokens (about 45% fewer on the large planning and diagnosis tasks; small code tasks cost more, because the agent keeps the docs current), finished 12% faster and scored 82/84 vs 77/84 on a blind rubric. It is evidence from one project, not a general performance claim: run `bench/` on your own project to measure it there.
 
 ---
 

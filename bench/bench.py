@@ -23,8 +23,10 @@ EXCLUDES = ["/Library", "/Temp", "/Logs", "/obj", "/UserSettings", "/.git", "/.i
             "*.png", "*.jpg", "*.jpeg", "*.psd", "*.tga", "*.tif", "*.wav", "*.mp3", "*.ogg", "*.mp4", "*.mov",
             "*.fbx", "*.exr", "*.hdr", "*.aar", "*.jar", "*.a", "*.so", "*.dylib", "*.framework", "*.bundle",
             "/.ai/.state"]
-DOCS = ["/.ai", "/AGENTS.md", "/CLAUDE.md", "/.claude"]
-DOC_LINE = re.compile(r"\.ai/|AI_CHANGELOG|changelog entry|PROJECT_MAP|unity-facts|project notes|project docs", re.I)
+DOCS = ["/.ai", "/AGENTS.md", "/CLAUDE.md", "/.claude",   # the docs, and every other file the kit installs:
+        "/GEMINI.md", "/.gemini", "/.cursor/rules/ai-docs.mdc", "/.cursor/commands", "/.cursor/hooks.json", "/.windsurf",
+        "/.agents", "/.github/copilot-instructions.md", "/.github/prompts", "/.aider.conf.yml", "/Packages/com.ai-docs.bridge", "/AiDocs.Bridge.Editor.csproj"]
+DOC_LINE = re.compile(r"\.ai/|ai-log|AI_CHANGELOG|AGENTS\.md|changelog entry|PROJECT_MAP|project map|unity-facts|project notes|project docs|own notes|feature page|log command|--why", re.I)
 DESKTOP_CLI = os.path.expanduser("~/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude")
 
 
@@ -102,7 +104,16 @@ def run(a):
 
 
 def blind(text):
-    return "\n".join(l for l in text.splitlines() if not DOC_LINE.search(l))
+    """The answer without what gives the condition away: sentences that mention the docs are removed, not whole lines
+    (a line often holds the finding too, so dropping it would cost the "with" answer points it earned)."""
+    out = []
+    for line in text.splitlines():
+        if not DOC_LINE.search(line): out.append(line); continue
+        line = re.sub(r"\s*\([^()]*\)", lambda m: "" if DOC_LINE.search(m.group(0)) else m.group(0), line)
+        kept = [s for s in re.split(r"(?<=[.!?])\s+", line) if not DOC_LINE.search(s)]
+        rest = " ".join(kept).strip()
+        if rest and rest not in ("-", "*") and not re.fullmatch(r"(?:[-*]\s*)?\*\*[^*]+\*\*:?", rest): out.append(rest)
+    return "\n".join(out)
 
 
 def grade(a):
