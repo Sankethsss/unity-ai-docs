@@ -373,6 +373,8 @@ Run from the project folder:
 | `bash .ai/bin/ai-log.sh fields` | Serialized fields renamed or removed since the last commit, and what happens to their saved values |
 | `bash .ai/bin/ai-log.sh fields apply` | Move saved values to renamed fields (text files now, binary files through the Unity Editor) |
 | `bash .ai/bin/ai-log.sh fields rename <Class.old> <new>` / `fields drop <Class.field>` | Say a removed field was renamed, or that its saved values can go |
+| `bash .ai/bin/ai-log.sh find <word> [<word> ...]` | Everything about a feature in one output: the map sections and feature pages that mention it, matching Unity facts lines, files whose name matches, code lines (third-party folders left out) and changelog entries |
+| `bash .ai/bin/ai-log.sh facts [<section>]` | One section of `.ai/generated/unity-facts.md` by name, or the list of sections |
 | `bash .ai/bin/ai-log.sh scene <scene or prefab> [--find <text>] [--path <GameObject path>] [--depth <n>]` | The GameObject tree of a scene or prefab (text or binary): components, script field values, button `onClick` calls, asset references, prefab instances and their overrides |
 | `bash .ai/bin/ai-log.sh refs <path, name, Class or Class.Method>` | Everything that uses it: where it's attached, fields and button calls in scenes and prefabs, prefab instances, Build Settings, Addressables, animation events, other assets and code |
 | `bash .ai/bin/ai-log.sh guard` | What the current change breaks: `.meta` files deleted or given a new guid, files moved without their `.meta`, deleted assets still in use, renamed or removed methods still called by buttons or animation events. `guard accept <path or Class.Method>` if they should break |

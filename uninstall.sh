@@ -12,7 +12,7 @@ JSONPY="$(cd "$(dirname "$0")" && pwd)/kit/.ai/bin/ai-json.py"
 PY=""; for c in python3 python; do command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(sys.version_info[0] < 3)' 2>/dev/null && { PY="$c"; break; }; done
 echo "Removing the Agentic Documentation kit from $DEST"
 
-for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-scene.py ai-merge-changelog.py ai-docs.version; do   # current location
+for f in ai-log.sh ai-unity-facts.py ai_unity_reader.py ai-fields.py ai-scene.py ai-merge-changelog.py ai-find.py ai-docs.version; do   # current location
   [ -f "$DEST/.ai/bin/$f" ] && rm "$DEST/.ai/bin/$f" && echo "  removed  .ai/bin/$f"
 done
 rmdir "$DEST/.ai/bin" 2>/dev/null

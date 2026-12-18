@@ -72,9 +72,10 @@ _can_cache = os.path.isdir(os.path.join(root, ".ai")) and out_path == os.path.jo
 try:
     _j = json.load(open(_cache_path, encoding="utf-8")) if _can_cache else {}
     _old = _j.get("files", {}) if _j.get("v") == FACTS_CACHE_VERSION else {}
+    _so_old = _j.get("so", {}) if _j.get("v") == FACTS_CACHE_VERSION else {}
 except (OSError, ValueError):
-    _old = {}
-_new = {}
+    _old, _so_old = {}, {}
+_new, _so_new = {}, {}   # _so: which .asset files are ScriptableObjects, {path: [size:mtime, yes]}
 
 
 gone_before = {g: p for g, p in deleted_assets(root).items() if g not in assets}   # deleted project assets (git history)
@@ -148,12 +149,12 @@ def _cf(path, data):
 
 def save_facts_cache():
     if not _can_cache: return
-    if _new.keys() == _old.keys() and all(_old[k] == v for k, v in _new.items()): return
+    if _new.keys() == _old.keys() and all(_old[k] == v for k, v in _new.items()) and _so_new == _so_old: return
     try:
         os.makedirs(os.path.dirname(_cache_path), exist_ok=True)
         tmp = _cache_path + f".{os.getpid()}"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"v": FACTS_CACHE_VERSION, "files": _new}, fh, separators=(",", ":"))
+            json.dump({"v": FACTS_CACHE_VERSION, "files": _new, "so": _so_new}, fh, separators=(",", ":"))
         os.replace(tmp, _cache_path)
     except OSError:
         pass
@@ -281,12 +282,18 @@ def so_assets():   # project ScriptableObject assets (.asset files whose first o
             if not f.endswith(".asset") or f.startswith("."): continue
             full = os.path.join(d, f); p = rel(full)
             if is_third_party(root, p): continue
-            try:
-                with open(full, "rb") as fh: head = fh.read(512)
-                big = os.path.getsize(full) > 2_000_000
+            try: st = os.stat(full)
             except OSError: continue
-            if head[:5] == b"%YAML": ok = b"--- !u!114 " in head
-            else: ok = not big   # binary: read it (small ones only; big binary assets are terrain, lighting, ...)
+            key = f"{st.st_size}:{st.st_mtime_ns}"
+            hit = _so_old.get(p)
+            if hit and hit[0] == key: ok = hit[1]   # unchanged since the last run: not opened again
+            else:
+                try:
+                    with open(full, "rb") as fh: head = fh.read(512)
+                except OSError: continue
+                if head[:5] == b"%YAML": ok = b"--- !u!114 " in head
+                else: ok = st.st_size <= 2_000_000   # binary: read it (small ones only; big ones are terrain, lighting, ...)
+            _so_new[p] = [key, ok]
             if ok: out.append(p)
     return sorted(out)
 for c in scenes + sorted(proj_prefabs.values()) + so_assets():

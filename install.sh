@@ -167,9 +167,9 @@ mkdir -p "$DEST/.ai/templates" "$DEST/.ai/bin"
 cp "$KIT/.ai/templates/"*.md "$DEST/.ai/templates/";            echo "  updated  .ai/templates/"
 cp "$KIT/.ai/AGENT_REFERENCE.md" "$DEST/.ai/AGENT_REFERENCE.md";   echo "  updated  .ai/AGENT_REFERENCE.md"
 cp "$KIT/.ai/bin/ai-log.sh" "$KIT/.ai/bin/ai-unity-facts.py" "$KIT/.ai/bin/ai_unity_reader.py" "$KIT/.ai/bin/ai-fields.py" \
-   "$KIT/.ai/bin/ai-scene.py" "$KIT/.ai/bin/ai-merge-changelog.py" "$DEST/.ai/bin/"
-chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py" "$DEST/.ai/bin/ai-scene.py" "$DEST/.ai/bin/ai-merge-changelog.py"
-echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai-scene.py, ai-merge-changelog.py, ai_unity_reader.py)"
+   "$KIT/.ai/bin/ai-scene.py" "$KIT/.ai/bin/ai-merge-changelog.py" "$KIT/.ai/bin/ai-find.py" "$DEST/.ai/bin/"
+chmod +x "$DEST/.ai/bin/ai-log.sh" "$DEST/.ai/bin/ai-unity-facts.py" "$DEST/.ai/bin/ai-fields.py" "$DEST/.ai/bin/ai-scene.py" "$DEST/.ai/bin/ai-merge-changelog.py" "$DEST/.ai/bin/ai-find.py"
+echo "  updated  .ai/bin/ (ai-log.sh, ai-unity-facts.py, ai-fields.py, ai-scene.py, ai-merge-changelog.py, ai-find.py, ai_unity_reader.py)"
 # Before 0.7.0 the scripts lived in .claude/hooks/: remove the old copies (hook settings are swapped below)
 if [ -f "$DEST/.claude/hooks/ai-log.sh" ]; then
   rm -f "$DEST/.claude/hooks/ai-log.sh" "$DEST/.claude/hooks/ai-unity-facts.py" "$DEST/.claude/hooks/ai-docs.version"

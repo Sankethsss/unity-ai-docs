@@ -177,10 +177,17 @@ git_snapshot() {  # "path<TAB>hash" for every dirty file under the watched dirs
     case "$st" in R*|C*) IFS= read -r -d '' old; paths="$p
 $old" ;; esac
     printf '%s\n' "$paths"
-  done | from_repo_root | while IFS= read -r q; do       # porcelain paths are repo-root relative
-    if [ -f "$ROOT/$q" ]; then h="$(git -C "$ROOT" hash-object -- "$q" 2>/dev/null)"; else h="deleted"; fi
-    printf '%s\t%s\n' "$q" "$h"
-  done | sort -u
+  done | from_repo_root | sort -u > "$AI/.state/snap.$$"   # porcelain paths are repo-root relative
+  # one git process hashes every file that exists (one per file took seconds with a few hundred dirty files)
+  local q h
+  while IFS= read -r q; do [ -f "$ROOT/$q" ] && printf '%s\n' "$q"; done < "$AI/.state/snap.$$" > "$AI/.state/snap.$$.f"
+  if [ -s "$AI/.state/snap.$$.f" ]; then
+    git -C "$ROOT" hash-object --stdin-paths < "$AI/.state/snap.$$.f" 2>/dev/null | paste "$AI/.state/snap.$$.f" - > "$AI/.state/snap.$$.h"
+  else : > "$AI/.state/snap.$$.h"; fi
+  awk -F '\t' -v hf="$AI/.state/snap.$$.h" '
+    BEGIN { while ((getline l < hf) > 0) { i = index(l, "\t"); if (i) h[substr(l, 1, i - 1)] = substr(l, i + 1) } }
+    { print $0 "\t" (($0 in h) && h[$0] != "" ? h[$0] : "deleted") }' "$AI/.state/snap.$$"
+  rm -f "$AI/.state/snap.$$" "$AI/.state/snap.$$.f" "$AI/.state/snap.$$.h"
 }
 
 map_files() {
@@ -247,11 +254,21 @@ stale_units() {  # "name<TAB>count" for map files whose listed paths changed in 
   is_git || return 0
   local tmp="$AI/.state/stale.$$" f fts min now n paths
   mkdir -p "$AI/.state"; now=$(date +%s)
-  map_files | while IFS= read -r f; do
-    if [ -n "$(git -C "$ROOT" status --porcelain -- "$f" 2>/dev/null)" ]; then fts=$now
-    else fts=$(git -C "$ROOT" log -1 --format=%ct -- "$f" 2>/dev/null); fi
-    printf '%s\t%s\n' "${fts:-$now}" "$f"
-  done > "$tmp.units"
+  # when each map file last changed: one git log and one git status for all of them (two per file was most of
+  # the session summary's time on a map with a few feature pages). Uncommitted or never committed: now.
+  local rels=() dirty
+  while IFS= read -r f; do rels+=("${f#"$ROOT"/}"); done < <(map_files)
+  [ ${#rels[@]} -gt 0 ] || return 0
+  dirty="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all -- "${rels[@]}" 2>/dev/null | cut -c4- | sed 's/.* -> //' | from_repo_root)"
+  git -C "$ROOT" log --format='@%ct' --name-only --relative -- "${rels[@]}" 2>/dev/null |
+    AI_DIRTY="$dirty" AI_WANT="$(printf '%s\n' "${rels[@]}")" awk -v now="$now" -v root="$ROOT" '
+      BEGIN { nd = split(ENVIRON["AI_DIRTY"], d, "\n"); for (i = 1; i <= nd; i++) if (d[i] != "") isdirty[d[i]] = 1
+              nw = split(ENVIRON["AI_WANT"], w, "\n") }
+      /^@/ { ts = substr($0, 2); next }
+      $0 != "" && !($0 in last) { last[$0] = ts }
+      END { for (i = 1; i <= nw; i++) { f = w[i]; if (f == "") continue
+              t = (f in isdirty || !(f in last)) ? now : last[f]
+              print t "\t" root "/" f } }' > "$tmp.units"
   min=$(cut -f1 "$tmp.units" | sort -n | head -n1)
   [ -n "$min" ] || { rm -f "$tmp.units"; return 0; }
   # shellcheck disable=SC2086
@@ -482,9 +499,15 @@ stale_names() {  # in: FILES[]. map names this change made stale: in a changed s
   for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) specs="$specs
 HEAD:./$f" ;; esac; done
   [ -n "$specs" ] || return 0
-  missing="$(lint_names)"; [ -n "$missing" ] || return 0
-  # the changed scripts as they were at HEAD (one git process), as a list of identifiers
-  printf '%s\n' "${specs#?}" | git -C "$ROOT" cat-file --batch 2>/dev/null | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp"
+  # the identifiers the changed scripts lost since HEAD (old version: one git process). A name still in a changed
+  # script isn't gone from the code, so when they lost none, the scan of every script (lint_names) is skipped.
+  mkdir -p "$AI/.state"
+  printf '%s\n' "${specs#?}" | git -C "$ROOT" cat-file --batch 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp.old"
+  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) [ -f "$ROOT/$f" ] && LC_ALL=C tr -d '\000' < "$ROOT/$f" ;; esac; done \
+    | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp.new"
+  LC_ALL=C comm -23 "$tmp.old" "$tmp.new" > "$tmp"; rm -f "$tmp.old" "$tmp.new"
+  [ -s "$tmp" ] || { rm -f "$tmp"; return 0; }
+  missing="$(lint_names)"; [ -n "$missing" ] || { rm -f "$tmp"; return 0; }
   printf '%s\n' "$missing" | LC_ALL=C awk -v oldf="$tmp" '
     BEGIN { while ((getline l < oldf) > 0) old[l] = 1 }
     { n = split($0, part, "."); for (i = 1; i <= n; i++) if (part[i] in old) { print; next } }' | while IFS= read -r t; do
@@ -712,6 +735,11 @@ coverage_summary() {  # one line, e.g. "scripts 95/112, prefabs 20/32, scenes 36
     END { if (!T) exit; printf "%d%% (scripts %d/%d, prefabs %d/%d, scenes %d/%d)", 100 * M / T, m["scripts"], t["scripts"], m["prefabs"], t["prefabs"], m["scenes"], t["scenes"] }'
 }
 
+text_ext() {  # a file type that can be text (YAML assets are told apart by is_text_file)
+  case "$1" in *.cs|*.shader|*.cginc|*.hlsl|*.compute|*.json|*.xml|*.txt|*.md|*.asmdef|*.asmref|*.uss|*.uxml|*.yaml|*.yml|*.csv|*.asset|*.prefab|*.unity|*.mat|*.controller|*.anim) return 0 ;; esac
+  return 1
+}
+
 is_text_file() {
   case "$1" in
     *.cs|*.shader|*.cginc|*.hlsl|*.compute|*.json|*.xml|*.txt|*.md|*.asmdef|*.asmref|*.uss|*.uxml|*.yaml|*.yml|*.csv) return 0 ;;
@@ -809,6 +837,28 @@ eval_files_key() {  # the files part of eval_key
 
 read_exact() { local v; v="$(cat "$1" 2>/dev/null; printf x)"; printf '%s' "${v%x}"; }
 
+# The "log your changes" request. Its explanations are shown once per session; after that only the command
+# (see shorten_told in the Stop hook), since a long session can be asked to log many times.
+LOG_SMALL_INTRO="You changed project files but did not log them. It's a small change, so one command is enough (it adds the entry with the current time; put the why in each line):"
+LOG_SMALL_TAIL="
+
+Don't edit the map unless you added, moved or deleted files, or the map now says something wrong."
+LOG_BIG_INTRO="You changed project files but did not log them. Log them with one command (it adds the entry with the current time and fills in the agent and the mapped features):"
+LOG_BIG_TAIL="
+
+Optional: --by \"<person or ticket>\" --risks \"<risks>\" --map \"<yes: which feature / no: why not>\". Or write the entry by hand in the format of .ai/templates/changelog-entry.md."
+LOG_SHORT_INTRO="You changed project files but did not log them:"
+
+shorten_told() {  # $1 = file marking that this session has seen the full text. in/out: PROBLEMS
+  case "$PROBLEMS" in *"$LOG_SMALL_INTRO"*|*"$LOG_BIG_INTRO"*) ;; *) return 0 ;; esac
+  if [ -f "$1" ]; then
+    PROBLEMS="${PROBLEMS//"$LOG_SMALL_INTRO"/$LOG_SHORT_INTRO}"; PROBLEMS="${PROBLEMS//"$LOG_SMALL_TAIL"/}"
+    PROBLEMS="${PROBLEMS//"$LOG_BIG_INTRO"/$LOG_SHORT_INTRO}";   PROBLEMS="${PROBLEMS//"$LOG_BIG_TAIL"/}"
+  else
+    : > "$1" 2>/dev/null
+  fi
+}
+
 evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking), NOTE (advice only)
   # With EVAL_CACHE set (Stop hook, verify): the last answer is reused if nothing it depends on has changed.
   # Saved under the state after the checks (they may have had Unity compile), if no file changed meanwhile.
@@ -832,15 +882,85 @@ evaluate() {  # in: FILES[], GEN[], NEWTEXT, AGENT_NAME. out: PROBLEMS (blocking
   return 0
 }
 
+# For every changed file at once: which are new (not in HEAD), and which had their line endings flipped this turn
+# (eol_changed and is_new_file per file cost three or four processes each; a few hundred changed files took
+# seconds). One python process and two git processes. stdout: "N<TAB>path" and "E<TAB>path<TAB>CRLF -> LF".
+FILE_FACTS_PY='
+import os, subprocess, sys
+root, pre, basef = os.environ["AI_ROOT"], os.environ["AI_PREFIX"], os.environ["AI_EOLBASE"]
+files = [f for f in sys.stdin.buffer.read().decode("utf-8", "surrogateescape").split("\0") if f]
+enc = lambda t: t.encode("utf-8", "surrogateescape")
+base = {}
+try:
+    for l in open(basef, "rb"):
+        p, _, c = l.rstrip(b"\n").decode("utf-8", "surrogateescape").partition("\t")
+        if p not in base: base[p] = c
+except OSError: pass
+TEXT = (".cs", ".shader", ".cginc", ".hlsl", ".compute", ".json", ".xml", ".txt", ".md", ".asmdef", ".asmref", ".uss", ".uxml", ".yaml", ".yml", ".csv")
+YAML = (".asset", ".prefab", ".unity", ".mat", ".controller", ".anim")
+def git(args, data):
+    r = subprocess.run(["git", "-C", root] + args, input=data, capture_output=True)
+    if r.returncode: sys.exit(1)
+    return r.stdout
+chk = git(["cat-file", "--batch-check"], b"".join(enc("HEAD:%s%s\n" % (pre, f)) for f in files)).split(b"\n")
+in_head = {f: not chk[i].endswith(b" missing") for i, f in enumerate(files)}
+text = {}
+for f in files:
+    full = os.path.join(root, f)
+    if not os.path.isfile(full): continue
+    if f.endswith(TEXT): text[f] = True
+    elif f.endswith(YAML):
+        try:
+            with open(full, "rb") as fh: text[f] = fh.read(5) == b"%YAML"
+        except OSError: pass
+want = [f for f in files if text.get(f) and base.get(f, "") == "" and in_head[f]]
+old = {}
+if want:
+    out = git(["cat-file", "--batch"], b"".join(enc("HEAD:%s%s\n" % (pre, f)) for f in want)); i = 0
+    for f in want:
+        j = out.index(b"\n", i); hdr = out[i:j]; i = j + 1
+        if hdr.endswith(b" missing"): continue
+        n = int(hdr.rsplit(b" ", 1)[1]); old[f] = out[i:i + n].count(b"\r"); i += n + 1
+w = sys.stdout.buffer
+for f in files:
+    if os.path.lexists(os.path.join(root, f)) and not in_head[f]: w.write(enc("N\t%s\n" % f))
+    if not text.get(f): continue
+    o = base.get(f, "")
+    if o == "":
+        if f not in old: continue
+        o = old[f]
+    else: o = int(o)
+    with open(os.path.join(root, f), "rb") as fh: n = fh.read().count(b"\r")
+    flip = "CRLF -> LF" if o > 0 and n == 0 else "LF -> CRLF" if o == 0 and n > 1 else ""
+    if flip: w.write(enc("E\t%s\t%s\n" % (f, flip)))
+'
+
+file_facts() {  # in: FILES[]. out: FF_NEW, FF_EOL (newline-framed lists), FF_OK=1, or FF_OK="" to check per file
+  local py out
+  FF_OK=""; FF_NEW=$'\n'; FF_EOL=$'\n'
+  [ ${#FILES[@]} -gt 0 ] && is_git && py="$(python_cmd)" || return 0
+  out="$(printf '%s\0' "${FILES[@]}" | AI_ROOT="$ROOT" AI_PREFIX="$(git_prefix)" AI_EOLBASE="$STATE/eol.base" "$py" -c "$FILE_FACTS_PY" 2>/dev/null)" || return 0
+  FF_NEW="$FF_NEW$(printf '%s\n' "$out" | sed -n 's/^N	//p')"$'\n'
+  FF_EOL="$FF_EOL$(printf '%s\n' "$out" | sed -n 's/^E	//p')"$'\n'
+  FF_OK=1
+}
+
 evaluate_now() {
   local f base e list agent_opt missing=() stale=() unmapped=() eol=()
   PROBLEMS=""; NOTE=""; NO_CACHE=""; CHECK_GUARD=""; CHECK_FIELDS=""
+  file_facts
   for f in "${FILES[@]+"${FILES[@]}"}"; do
     base="${f##*/}"
     if [ -n "$NEWTEXT" ]; then case "$NEWTEXT" in *"$base"*) ;; *) missing+=("$f") ;; esac; fi
     if [ -e "$ROOT/$f" ]; then
-      in_map "$f" || ! is_new_file "$f" || unmapped+=("$f")
-      e="$(eol_changed "$f")"; [ -n "$e" ] && eol+=("$f ($e)")
+      if [ -n "$FF_OK" ]; then
+        in_map "$f" || case "$FF_NEW" in *$'\n'"$f"$'\n'*) unmapped+=("$f") ;; esac
+        e=""; case "$FF_EOL" in *$'\n'"$f	"*) e="${FF_EOL#*$'\n'"$f	"}"; e="${e%%$'\n'*}" ;; esac
+      else
+        in_map "$f" || ! is_new_file "$f" || unmapped+=("$f")
+        e="$(eol_changed "$f")"
+      fi
+      [ -n "$e" ] && eol+=("$f ($e)")
     else
       in_map "$f" && stale+=("$f")
     fi
@@ -856,18 +976,14 @@ evaluate_now() {
     case "${AGENT_NAME:-}" in "<"*) agent_opt=" --agent \"$AGENT_NAME\"" ;; esac
     if [ ${#FILES[@]} -le 2 ]; then
       PROBLEMS="$PROBLEMS
-You changed project files but did not log them. It's a small change, so one command is enough (it adds the entry with the current time; put the why in each line):
+$LOG_SMALL_INTRO
 
-bash .ai/bin/ai-log.sh log \"<short task title>\"${list//<what changed>/<what changed and why>}
-
-Don't edit the map unless you added, moved or deleted files, or the map now says something wrong."
+bash .ai/bin/ai-log.sh log \"<short task title>\"${list//<what changed>/<what changed and why>}$LOG_SMALL_TAIL"
     else
       PROBLEMS="$PROBLEMS
-You changed project files but did not log them. Log them with one command (it adds the entry with the current time and fills in the agent and the mapped features):
+$LOG_BIG_INTRO
 
-bash .ai/bin/ai-log.sh log \"<short task title>\" --why \"<why>\"$agent_opt$list
-
-Optional: --by \"<person or ticket>\" --risks \"<risks>\" --map \"<yes: which feature / no: why not>\". Or write the entry by hand in the format of .ai/templates/changelog-entry.md."
+bash .ai/bin/ai-log.sh log \"<short task title>\" --why \"<why>\"$agent_opt$list$LOG_BIG_TAIL"
     fi
   else
     if [ ${#missing[@]} -gt 0 ]; then
@@ -1016,9 +1132,12 @@ session_text() {  # the summary shown at session start (and by "brief")
   facts_msg="$(unity_facts 2>/dev/null)" || facts_msg="(.ai/generated/unity-facts.md could not be regenerated; run: bash .ai/bin/ai-log.sh unity-facts)"
   facts_msg="$(printf '%s' "$facts_msg" | grep -v -e '^Wrote ' -e '^Unchanged ')"
   echo "## Project docs (.ai/)"
-  echo "Before changing code, read the relevant part of .ai/PROJECT_MAP.md (or .ai/features/<name>.md). After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
+  echo "Before changing code, look up the feature in one step: bash .ai/bin/ai-log.sh find <word> (its map section, feature page, Unity facts, files and recent changes). For a small change in a file you already know, go straight to the code. After changing files under $WATCH_DIRS, log it in .ai/AI_CHANGELOG.md."
   echo "The map is a starting point, not proof: confirm any fact you act on in the code, or in .ai/generated/unity-facts.md (generated from the scenes, prefabs and Build Settings, so it can't drift). If the map is wrong, fix it."
   [ -n "$facts_msg" ] && echo "$facts_msg"
+  local fsecs
+  fsecs="$(grep '^## ' "$FACTS" 2>/dev/null | sed 's/^## //; s/ *(.*$//' | grep -vx 'Contents' | paste -sd'|' - | sed 's/|/, /g')"
+  [ -n "$fsecs" ] && echo "Unity facts sections (show one with: bash .ai/bin/ai-log.sh facts <section>): $fsecs"
   unity_status
   if [ -f "$MAP" ]; then
     feats="$( { grep -E '^## ' "$MAP" | sed 's/^## //' | grep -vE '^(Project overview|Features)$'
@@ -1403,9 +1522,10 @@ start)
     git -C "$ROOT" rev-parse HEAD > "$STATE/head" 2>/dev/null || : > "$STATE/head"
     git_snapshot > "$STATE/git.base"
     # line endings of files that are already modified, so the Stop hook only flags flips made this turn
-    cut -f1 "$STATE/git.base" | while IFS= read -r f; do
-      [ -f "$ROOT/$f" ] && is_text_file "$f" && printf '%s\t%s\n' "$f" "$(cr_count < "$ROOT/$f")"
-    done > "$STATE/eol.base"
+    # (one grep for all of them: eol_changed only asks whether a file had CRs, and lines with a CR give the same answer)
+    cut -f1 "$STATE/git.base" | while IFS= read -r f; do [ -f "$ROOT/$f" ] && text_ext "$f" && printf '%s\0' "$f"; done \
+      | ( cd "$ROOT" && LC_ALL=C xargs -0 grep -a -c -H "$(printf '\r')" -- 2>/dev/null ) \
+      | awk '{ c = $0; sub(/^.*:/, "", c); f = $0; sub(/:[0-9]+$/, "", f); print f "\t" c }' > "$STATE/eol.base"
     # shellcheck disable=SC2086
     git -C "$ROOT" status --porcelain -- $GENERATED_GLOBS 2>/dev/null > "$STATE/gen.base"
     loose_notes > "$STATE/notes.base"
@@ -1503,6 +1623,7 @@ You wrote notes outside .ai/: $(printf '%s' "$new_notes" | sed 's/^/`/; s/$/`/' 
 
   PROBLEMS="$PROBLEMS$NOTES_MSG"
   [ -z "$PROBLEMS" ] && { record_stat "stop" pass "$SECONDS"; stop_passed; exit 0; }
+  shorten_told "$STATE/told-log"
   count=$(cat "$STATE/blocks" 2>/dev/null || echo 0)
   if [ "$count" -ge "$MAX_BLOCKS" ]; then
     echo "ai-log: documentation still incomplete after $MAX_BLOCKS reminders; letting the agent stop." >&2
@@ -1545,6 +1666,13 @@ scene|refs|guard|calls|anims|fix-guid|edit|jobs)
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
   UNITY_COMPILE_WAIT="$(config UNITY_COMPILE_WAIT 40)" "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" "$cmd" "$@" || exit $?
+  ;;
+
+find|facts)   # one-step lookups: map sections, feature pages, facts, code and changelog for a word; one facts section
+  shift
+  py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
+  [ "$MODE" = facts ] && [ ! -f "$AI/generated/unity-facts.md" ] && { mkdir -p "$AI/.state"; unity_facts force >/dev/null 2>&1; }
+  "$py" "$HOOKS_DIR/ai-find.py" "$ROOT" "$MODE" "$@" || exit $?
   ;;
 
 merge-facts)   # git merge driver for .ai/generated/unity-facts.md: keep ours ($3); it's regenerated after the merge
@@ -1640,7 +1768,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|verify|log|fields|scene|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|find|facts|verify|log|fields|scene|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

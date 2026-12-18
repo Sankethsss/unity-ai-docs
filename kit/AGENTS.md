@@ -4,14 +4,14 @@
 Shared memory for AI agents lives in `.ai/`:
 - `.ai/PROJECT_MAP.md`: where each feature lives (big projects link to `.ai/features/<name>.md`).
 - `.ai/AI_CHANGELOG.md`: append-only log of agent changes, newest first.
-- `.ai/generated/unity-facts.md`: **generated, don't edit.** What each scene and prefab uses, where scripts are attached, Build Settings, scene links, missing scripts. It starts with a contents list: read only the section you need.
+- `.ai/generated/unity-facts.md`: **generated, don't edit.** What each scene and prefab uses, where scripts are attached, Build Settings, scene links, missing scripts. Read one section with `bash .ai/bin/ai-log.sh facts <section>` (no section: the list).
 - `.ai/generated/unity-console.md` and `unity-editor-facts.md`: written by the Unity Editor (compile errors, build target, defines, tags, layers).
 - `.ai/AGENT_REFERENCE.md`: details of every command and check below. Open it when you need one.
 
 **The map is a starting point, not proof.** Confirm a fact in the code or in `unity-facts.md` before acting on it, and fix the map if it's wrong.
 
 ## Before you change anything
-1. Read the map for the feature(s) your task touches and start from the files it lists. Check recent changelog entries for the same area.
+1. Look up the feature(s) your task touches with one command: `bash .ai/bin/ai-log.sh find <word> [<word> ...]`. It prints the matching map section and feature page, Unity facts, file names, code lines and recent changelog entries, so you don't need to open them one by one. Start from the files it lists. For a small change in a file you already know (one or two files), skip this and go straight to the code; you still log it afterwards.
 2. Inside a scene or prefab (binary too): `bash .ai/bin/ai-log.sh scene <name> [--find <text>]`.
 3. Before renaming, moving or deleting a script, method or asset: `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>` lists everything that uses it.
 

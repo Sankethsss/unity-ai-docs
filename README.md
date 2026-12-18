@@ -135,6 +135,12 @@ bash .ai/bin/ai-log.sh fields drop Mover.label           # a removed field's sav
 bash .ai/bin/ai-log.sh fields rename Mover.speed moveSpeed   # a rename that wasn't detected
 ```
 ```bash
+bash .ai/bin/ai-log.sh find music                 # map section, feature page, Unity facts, files, code lines and changelog for a word
+```
+```bash
+bash .ai/bin/ai-log.sh facts "scene links"       # one section of the generated Unity facts (no section: the list)
+```
+```bash
 bash .ai/bin/ai-log.sh scene MainMenu --find start   # a scene or prefab's GameObjects, components, field values, button calls
 ```
 ```bash

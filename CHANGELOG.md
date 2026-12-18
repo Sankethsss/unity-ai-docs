@@ -6,6 +6,41 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.22.0 (2026-12-18)
+
+Two goals: fewer tokens per task, and hooks that stay fast however much uncommitted work a project has.
+
+In the v0.21.0 benchmark the docs paid off on bigger tasks but cost more on small ones, where agents spent two or three extra turns reading the map, a feature page and the facts before doing the same code search. Each turn re-sends the whole context, so these changes cut turns, not just bytes.
+
+**Fewer turns, fewer tokens**
+- **`ai-log.sh find <word> [<word> ...]`** gives one output with:
+  - the map sections that mention the word (whole when the heading matches, otherwise only the matching lines);
+  - feature pages;
+  - matching Unity facts lines, grouped by section;
+  - files whose name matches;
+  - code lines that mention the word, with line numbers;
+  - recent changelog entries.
+
+  Third-party folders are left out, and each part is capped and says how to see the rest. On a 41-scene project a typical word gives 5 to 9 KB, where the benchmark sessions read 15 to 25 KB over three or four calls.
+- **`ai-log.sh facts [<section>]`** prints one section of `unity-facts.md` by name (`facts build`, `facts "scene links"`), or the list of sections. Agents used to guess line ranges. The session summary now lists the section names.
+- **When to skip the docs:** `AGENTS.md` and the session summary now say that a small change in a file the agent already knows goes straight to the code. The agent still logs it afterwards.
+- **Shorter repeated reminders:** the Stop hook explains the `log` command once per session; later reminders in that session give the command alone. `verify`, the git checks and CI always give the full text.
+
+**Faster hooks**
+
+Timed on a 41-scene project (214 scripts, 3,200 asset files, 10 feature pages). Before, several hooks started one or more processes per file, so their time grew with the number of uncommitted files. Each of these now uses a fixed number of processes:
+- **Prompt hook (`start`):** it snapshots every uncommitted file so the Stop hook knows what the turn changed. All files are now hashed in one git process, and their line endings are counted in one `grep`. With 150 uncommitted files it went from 6.8 s to 0.3 s on every prompt. Before, a few hundred files could hit the hook's 20 s timeout.
+- **Stop hook with 150 uncommitted files:** from 2.6 s to 0.35 s.
+- **`verify` with 150 changed files:** from 12.8 s to 2.9 s. One Python pass and two git processes now decide which changed files are new and which had their line endings converted. This used to take three or four processes per file. Without Python, it falls back to checking each file.
+- **Session summary and `brief`:** from 1.0 s to 0.7 s. The "possibly out of date" check finds when each map file last changed with one git log, where it used to make two git calls per feature page.
+- **Stop hook, map names made stale:** the scan of every script now runs only when a changed script lost a name. Most edits lose none.
+- **Facts regeneration:** from 0.46 s to 0.30 s. Which `.asset` files are ScriptableObjects is cached by file size and time, like scenes and prefabs; v0.21.0 opened all of them on every run.
+- **Pre-commit with 150 staged files:** from 2.6 s to 1.6 s.
+
+Every change gives the same output as before; the new `perf` tests pin this, and all but one of them pass on the old code too. The exception is a fix: a mapped method removed from a UTF-16 script is now caught. The old code read that file's previous version byte by byte and missed the name.
+
+---
+
 ## 0.21.0 (2026-12-17)
 
 A review listed ten gaps; each was checked against the code first. Nine held, and one turned up a gap of its own (clips of nested prefabs). Binary files are now read as fully as text ones, without the Unity Editor.

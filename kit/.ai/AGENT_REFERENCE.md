@@ -13,9 +13,11 @@ The rules are in `AGENTS.md`. This file has the details; open it when you need o
 | `.ai/generated/unity-editor-facts.md` | **Written by the Unity Editor**: build target, scripting defines, Build Settings, tags, layers, sorting layers, Addressables. |
 | `.ai/templates/` | The exact format for new entries. |
 
-At the start of each session you are shown the mapped features, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
+At the start of each session you are shown the mapped features, the Unity facts sections, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
 
 ## Looking before you change
+- `bash .ai/bin/ai-log.sh find <word> [<word> ...]`: everything the docs and project say about a feature, in one output: the map sections that mention a word (whole when the heading matches, else the matching lines), feature pages, matching Unity facts lines by section, files whose name matches, code lines that mention it (third-party folders left out) and changelog entries. Words match anywhere, ignoring case; `a|b` and `a b` both mean either word. Each part is capped and says how to see the rest.
+- `bash .ai/bin/ai-log.sh facts [<section>]`: one section of `.ai/generated/unity-facts.md` (by name or the start of it, such as `facts build` or `facts "scene links"`); with no section, the list of sections.
 - `bash .ai/bin/ai-log.sh scene <name> [--find <text>] [--path <GameObject path>] [--depth <n>] [--all]`: the GameObjects of a scene or prefab (binary too), their components, script field values, button `onClick` calls and prefab overrides.
 - `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>`: everything that uses it: where it's attached, fields and button calls in scenes and prefabs, Build Settings, Addressables, animation events and code.
 
@@ -45,7 +47,7 @@ Every reference in scenes and prefabs goes through the guid in the asset's `.met
 Edit it only when you added a feature; added, moved, renamed or deleted files; changed how a feature is extended; or something it says is now wrong. A fix inside files the map already lists needs no map edit. Use `.ai/templates/map-feature.md` for new features, write paths in full from `Assets/`, refer to other features by file (`.ai/features/<name>.md`), and update that feature's `Last updated` line.
 
 ## What the Stop hook checks
-If something is missing it tells you exactly what, and gives you a ready-to-run `log` command when there is no entry yet. It blocks when:
+If something is missing it tells you exactly what, and gives you a ready-to-run `log` command when there is no entry yet (the explanation around that command is shown once per session; later reminders give the command alone). It blocks when:
 - you changed files and wrote no entry,
 - your entry leaves out a changed file or still has placeholders,
 - you deleted or moved a file that the map still lists, or renamed or removed code the map names,

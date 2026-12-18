@@ -2613,6 +2613,177 @@ YAML
   equals "the bridge never saves every unsaved asset"   "$(grep -n 'AssetDatabase.SaveAssets()' "$ROOT"/kit/unity/com.ai-docs.bridge/Editor/*.cs | grep -v '// no way to save one asset before Unity 2021.2' | grep -v '^[^:]*:[0-9]*: *//')" ""
 fi
 
+# ---------------------------------------------------------------- tokens: one-step lookups, short repeats
+
+section "tokens"
+if ! skip; then
+  P=$(new_project tokens); install_kit "$P"; write_map "$P"
+  mkdir -p "$P/Assets/Scripts/Audio" "$P/Assets/Plugins/AudioKit" "$P/.ai/features"
+  printf 'using UnityEngine;\npublic class MusicPlayer : MonoBehaviour {\n  public void StopMusic() { Channel.Stop("music"); }\n}\n' > "$P/Assets/Scripts/Audio/MusicPlayer.cs"
+  printf 'class VendorMusic { void Music() {} }\n' > "$P/Assets/Plugins/AudioKit/VendorMusic.cs"
+  cat >> "$P/.ai/PROJECT_MAP.md" <<'EOF'
+## Audio
+- **Scripts:** `Assets/Scripts/Audio/MusicPlayer.cs` (`MusicPlayer.StopMusic`)
+## Menus
+- **Scripts:** none yet
+- Opening a menu pauses the music.
+- Menus slide in from the left.
+EOF
+  printf '## Boss fight\n- **Purpose:** the last level.\n- Plays its own music track.\n- Uses Enemy.cs.\n' > "$P/.ai/features/boss-fight.md"
+  add_entry "$P" "## 2026-12-12 10:00 - Quieter music
+- \`Assets/Scripts/Audio/MusicPlayer.cs\` - lower volume"
+  ( cd "$P" && git add -A && git commit -qm audio --no-verify )
+  cli "$P" unity-facts >/dev/null
+  out="$(cli "$P" find music)"
+  has  "find: the map section whose heading matches is shown whole" "$out" '`Assets/Scripts/Audio/MusicPlayer.cs` (`MusicPlayer.StopMusic`)'
+  has  "find: another section shows its matching line"  "$out" "Opening a menu pauses the music."
+  hasnt "...but not its other lines"                   "$out" "Menus slide in from the left."
+  has  "find: a feature page that mentions it"         "$out" "Plays its own music track."
+  hasnt "...only its matching lines when the name doesn't match" "$out" "Uses Enemy.cs."
+  has  "find: files whose name matches"                "$out" "Assets/Scripts/Audio/MusicPlayer.cs"
+  has  "find: code lines with line numbers"            "$out" '3: public void StopMusic() { Channel.Stop("music"); }'
+  hasnt "find: third-party folders are left out"       "$out" "VendorMusic"
+  has  "find: changelog entries that mention it"       "$out" "2026-12-12 10:00 - Quieter music"
+  out="$(cli "$P" find boss)"
+  has  "find: a feature page whose name matches is shown whole" "$out" "Uses Enemy.cs."
+  out="$(cli "$P" find "zzqq|music")"
+  has  "find: a|b means either word"                   "$out" "MusicPlayer"
+  out="$(cli "$P" find zzqq)"; code=$?
+  has  "find: nothing found says so"                   "$out" "Nothing in the map"
+  equals "...and exits 0"                              "$code" "0"
+  out="$(cli "$P" facts)"
+  has  "facts: lists the sections"                     "$out" "- Scenes ("
+  hasnt "...not the contents list itself"              "$out" "- Contents"
+  out="$(cli "$P" facts build)"
+  has  "facts: a section by the start of its name"     "$out" "## Build Settings"
+  has  "...with its lines"                             "$out" "Assets/Scenes/Level1.unity"
+  hasnt "...and only that section"                     "$out" "## Scenes"
+  out="$(cli "$P" facts nosuch)"; code=$?
+  has  "facts: an unknown section lists the real ones" "$out" "Build Settings"
+  equals "...and exits 1"                              "$code" "1"
+  rm "$P/.ai/generated/unity-facts.md"
+  has  "facts: a missing facts file is generated first" "$(cli "$P" facts scenes)" "## Scenes"
+  out="$(hook "$P" session '{"session_id":"tk"}')"
+  has  "session: points to the one-step lookup"        "$out" "bash .ai/bin/ai-log.sh find <word>"
+  has  "session: says when to skip the docs"           "$out" "For a small change in a file you already know, go straight to the code."
+  has  "session: names the facts sections"             "$out" "Unity facts sections (show one with: bash .ai/bin/ai-log.sh facts <section>): Build Settings, Scenes"
+  has  "AGENTS.md: find replaces reading the map by hand" "$(cat "$P/AGENTS.md")" "bash .ai/bin/ai-log.sh find <word>"
+  # the Stop hook explains the log command once per session, then gives the command alone
+  hook "$P" start '{"session_id":"tk"}' >/dev/null
+  echo "// a" >> "$P/Assets/Scripts/Player/Enemy.cs"
+  hook "$P" track "{\"session_id\":\"tk\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$P/Assets/Scripts/Player/Enemy.cs\"}}" >/dev/null
+  first="$(hook "$P" check '{"session_id":"tk"}' | jq -r '.reason // empty')"
+  has  "stop: the first reminder explains"             "$first" "It's a small change, so one command is enough"
+  has  "...and gives the command"                      "$first" 'bash .ai/bin/ai-log.sh log "<short task title>"'
+  hook "$P" start '{"session_id":"tk"}' >/dev/null
+  echo "// b" >> "$P/Assets/Scripts/Player/Enemy.cs"
+  hook "$P" track "{\"session_id\":\"tk\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$P/Assets/Scripts/Player/Enemy.cs\"}}" >/dev/null
+  again="$(hook "$P" check '{"session_id":"tk"}' | jq -r '.reason // empty')"
+  has  "stop: a later reminder in the session gives the command" "$again" 'bash .ai/bin/ai-log.sh log "<short task title>"'
+  has  "...still says what is missing"                 "$again" "You changed project files but did not log them:"
+  hasnt "...without the explanation"                   "$again" "It's a small change"
+  hasnt "...or the map advice"                         "$again" "Don't edit the map unless"
+  has  "...and the stats still count it as no-log"     "$(tail -n1 "$P/.ai/.state/stats.tsv" 2>/dev/null)" "no-log"
+  hook "$P" start '{"session_id":"tk2"}' >/dev/null
+  hook "$P" track "{\"session_id\":\"tk2\",\"tool_name\":\"Write\",\"tool_input\":{\"file_path\":\"$P/Assets/Scripts/Player/Enemy.cs\"}}" >/dev/null
+  has  "stop: a new session gets the explanation again" "$(hook "$P" check '{"session_id":"tk2"}' | jq -r '.reason // empty')" "It's a small change"
+  has  "verify always explains"                        "$(cli "$P" verify)" "did not log them"
+  has  "install: copies ai-find.py"                    "$(ls "$P/.ai/bin")" "ai-find.py"
+  "$ROOT/uninstall.sh" "$P" >/dev/null 2>&1
+  equals "uninstall: removes ai-find.py"               "$(ls "$P/.ai/bin/ai-find.py" 2>/dev/null)" ""
+fi
+
+# ---------------------------------------------------------------- perf: the batched paths give the same answers
+
+section "perf"
+if ! skip; then
+  # many uncommitted files: the turn snapshot hashes them in one git process
+  P=$(new_project perfsnap); install_kit "$P"; write_map "$P"
+  mkdir -p "$P/Assets/Scripts/Many"
+  for i in $(seq 1 40); do printf 'public class M%s {}\r\n' "$i" > "$P/Assets/Scripts/Many/M$i.cs"; done
+  ( cd "$P" && git add -A && git commit -qm many --no-verify )
+  for i in $(seq 1 40); do echo "// wip" >> "$P/Assets/Scripts/Many/M$i.cs"; done
+  printf 'class S {}\n' > "$P/Assets/Scripts/Many/With Space.cs"
+  rm "$P/Assets/Scripts/Many/M40.cs"
+  turn "$P"
+  base="$P/.ai/.state/t/git.base"
+  equals "snapshot: one line per dirty file"             "$(wc -l < "$base" | tr -d ' ')" "41"
+  equals "snapshot: hashes match git's"                  "$(awk -F '\t' '$1 == "Assets/Scripts/Many/M7.cs" { print $2 }' "$base")" "$(cd "$P" && git hash-object Assets/Scripts/Many/M7.cs)"
+  has  "snapshot: a name with a space"                   "$(cat "$base")" "Assets/Scripts/Many/With Space.cs	$(cd "$P" && git hash-object "Assets/Scripts/Many/With Space.cs")"
+  has  "snapshot: a deleted file"                        "$(cat "$base")" "Assets/Scripts/Many/M40.cs	deleted"
+  equals "snapshot: no temporary files left"             "$(ls "$P/.ai/.state" | grep -c '^snap\.')" "0"
+  equals "line-ending baseline: CRLF files count >0"     "$(awk -F '\t' '$1 == "Assets/Scripts/Many/M3.cs" { print ($2 > 0) }' "$P/.ai/.state/t/eol.base")" "1"
+  equals "...LF files count 0"                           "$(awk -F '\t' '$1 == "Assets/Scripts/Many/With Space.cs" { print $2 }' "$P/.ai/.state/t/eol.base")" "0"
+  bashed "$P"
+  equals "files dirty before the turn and untouched: no block" "$(check "$P")" ""
+  turn "$P"; bashed "$P"; echo "// more" >> "$P/Assets/Scripts/Many/M5.cs"
+  has  "a dirty file changed again by a shell: caught"   "$(check "$P")" "Assets/Scripts/Many/M5.cs"
+  # verify (no turn state): new files, line-ending flips against HEAD, names with spaces, in one pass
+  reset_tree "$P"
+  for i in 1 2; do echo "// v" >> "$P/Assets/Scripts/Many/M$i.cs"; done
+  tr -d '\r' < "$P/Assets/Scripts/Many/M3.cs" > "$TMP/x" && mv "$TMP/x" "$P/Assets/Scripts/Many/M3.cs"
+  printf 'class N {}\r\nclass O {}\r\n' > "$P/Assets/Scripts/Many/New One.cs"
+  ( cd "$P" && git add -A Assets && git commit -qm lf --no-verify ) >/dev/null
+  printf 'public class M4 {}\r\n// x\r\n' > "$P/Assets/Scripts/Many/M4.cs"
+  ( cd "$P" && git show HEAD:Assets/Scripts/Player/Enemy.cs ) | sed 's/$/\r/' > "$P/Assets/Scripts/Player/Enemy.cs"
+  printf 'class Q {}\n' > "$P/Assets/Scripts/Many/Fresh File.cs"
+  out="$(cli "$P" verify)"
+  has  "verify: LF -> CRLF against HEAD"                 "$out" "Assets/Scripts/Player/Enemy.cs (LF -> CRLF)"
+  hasnt "verify: a file that keeps its CRLF isn't flagged" "$out" "M4.cs ("
+  has  "verify: a new file with a space is suggested for the map" "$out" "Assets/Scripts/Many/Fresh File.cs"
+  hasnt "verify: a committed file is not suggested"      "$out" "  - Assets/Scripts/Many/M4.cs"
+  rm -f "$P/Assets/Scripts/Many/Fresh File.cs"; ( cd "$P" && git checkout -q -- . )
+  printf 'public class M4 {}\n' > "$P/Assets/Scripts/Many/M4.cs"
+  has  "verify: CRLF -> LF against HEAD"                 "$(cli "$P" verify)" "Assets/Scripts/Many/M4.cs (CRLF -> LF)"
+  ( cd "$P" && git checkout -q -- . )
+  # map files' last change: one git log for all of them
+  P=$(new_project perfstale); install_kit "$P"; write_map "$P"
+  mkdir -p "$P/.ai/features"
+  printf '## Enemies\n- **Scripts:** `Assets/Scripts/Player/Enemy.cs`\n' > "$P/.ai/features/enemies.md"
+  printf '## Tools\n- **Scripts:** `Assets/Scripts/Util.cs`\n' > "$P/.ai/features/tools.md"
+  ( cd "$P" && git add -A && git commit -qm pages --no-verify ); sleep 1
+  echo "// e" >> "$P/Assets/Scripts/Player/Enemy.cs"; echo "// u" >> "$P/Assets/Scripts/Util.cs"
+  ( cd "$P" && git commit -qam "code" --no-verify ); sleep 1
+  echo "- note" >> "$P/.ai/features/tools.md"
+  out="$(cli "$P" brief)"
+  has  "stale: a committed page older than its files is flagged" "$out" "Enemies: 1 changed file"
+  hasnt "stale: a page with uncommitted edits counts as current" "$out" "Tools: "
+  printf '## New\n- **Scripts:** `Assets/Scripts/Util.cs`\n' > "$P/.ai/features/new.md"
+  hasnt "stale: a page not committed yet counts as current" "$(cli "$P" brief)" "New: "
+  # stale names: the full code scan runs only when a changed script lost a name
+  P=$(new_project perfnames); install_kit "$P"; write_map "$P"
+  printf 'using UnityEngine;\r\npublic class Player : MonoBehaviour {\r\n  public void Move() {}\r\n  public void Jump() {}\r\n}\r\n' > "$P/Assets/Scripts/Player/Player.cs"
+  ( cd "$P" && git add -A && git commit -qm jump --no-verify )
+  turn "$P"; echo "// tweak" >> "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
+  hasnt "stale names: an edit that removes no name reports none" "$(check "$P")" "map still names"
+  reset_tree "$P"
+  turn "$P"; perl -pi -e 's/Move\(\)/Walk()/' "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
+  has  "stale names: a removed mapped method is still caught" "$(check "$P")" "Player.Move"
+  reset_tree "$P"
+  # a UTF-16 script: its old names are read the same way as the new ones
+  printf 'public class Player { public void Move() {} }\n' | iconv -f UTF-8 -t UTF-16 > "$P/Assets/Scripts/Player/Player.cs"
+  ( cd "$P" && git add -A && git commit -qm utf16 --no-verify )
+  turn "$P"; printf 'public class Player { public void Walk() {} }\n' | iconv -f UTF-8 -t UTF-16 > "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
+  has  "stale names: a mapped method removed from a UTF-16 script is caught" "$(check "$P")" "Player.Move"
+  reset_tree "$P"
+  # facts: which .asset files are ScriptableObjects is cached, and a changed asset is read again
+  P=$(new_project perfso); install_kit "$P"
+  mkdir -p "$P/Assets/Resources"
+  printf '%%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000ad03, type: 3}\n  m_Name: Tuning\n' > "$P/Assets/Resources/Tuning.asset"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000ad04\n' > "$P/Assets/Resources/Tuning.asset.meta"
+  printf 'using UnityEngine;\npublic class Tuning : ScriptableObject {}\n' > "$P/Assets/Scripts/Tuning.cs"
+  printf 'fileFormatVersion: 2\nguid: 0000000000000000000000000000ad03\n' > "$P/Assets/Scripts/Tuning.cs.meta"
+  printf '%%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Plain\n' > "$P/Assets/Resources/Plain.asset"
+  cli "$P" unity-facts >/dev/null
+  has  "facts cache: remembers which assets are ScriptableObjects" "$(cat "$P/.ai/.state/facts-cache.json")" '"Assets/Resources/Tuning.asset":['
+  hasnt "...with its script present, it isn't listed"   "$(cat "$P/.ai/generated/unity-facts.md")" '`Assets/Resources/Tuning.asset`'
+  sleep 1; perl -pi -e 's/ad03/ad09/' "$P/Assets/Resources/Tuning.asset"
+  perl -pi -e 's/Material:/MonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000ad07, type: 3}/; s/!u!21 /!u!114 /' "$P/Assets/Resources/Plain.asset"
+  cli "$P" unity-facts >/dev/null; facts="$(cat "$P/.ai/generated/unity-facts.md")"
+  has  "facts cache: a changed asset whose script is gone is listed" "$facts" '`Assets/Resources/Tuning.asset`'
+  has  "facts cache: an asset that became a ScriptableObject is read" "$facts" '`Assets/Resources/Plain.asset`'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo
