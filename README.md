@@ -84,7 +84,7 @@ On a new project, ask Claude Code first:
 ## How the hooks work
 | Hook | What it does |
 |---|---|
-| **SessionStart** | Regenerates the Unity facts if assets changed, archives old changelog entries, and shows the agent: a "check before trusting" rule, the mapped features, the last 5 changelog titles, map paths that no longer exist, and **map sections that may be out of date** (files they list changed in git after the section was last committed). |
+| **SessionStart** | Regenerates the Unity facts if assets changed, archives old changelog entries, and shows the agent: a "check before trusting" rule, the mapped features, the last 5 changelog titles (kit upgrades left out), map paths that no longer exist, and **map sections that may be out of date** (files they list changed in git after the section was last committed). |
 | **UserPromptSubmit** | Takes a snapshot at the start of each turn: changed files under git, the HEAD commit, and a copy of the changelog. |
 | **PostToolUse** | Records the exact files the agent edits with Edit/Write, and notes whether it used Bash. |
 | **Stop** | Works out what changed this turn and blocks the agent from finishing until the docs are right (see below). |

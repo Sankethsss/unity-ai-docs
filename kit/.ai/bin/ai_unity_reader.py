@@ -9,13 +9,22 @@ import json, os, re, struct, subprocess, tempfile
 # Minimal reader for Unity scene/prefab files: binary (serialized file format 15-23, with type trees) and text.
 
 
+_STRUCTS = {}
+
+
+def _struct(fmt):
+    st = _STRUCTS[fmt] = struct.Struct(fmt)
+    return st
+
+
 class R:
     def __init__(s, b, le=False):
         s.b, s.p, s.e = b, 0, "<" if le else ">"
 
     def u(s, fmt):
-        v = struct.unpack_from(s.e + fmt, s.b, s.p)[0]
-        s.p += struct.calcsize(fmt)
+        st = _STRUCTS.get(s.e + fmt) or _struct(s.e + fmt)
+        v = st.unpack_from(s.b, s.p)[0]
+        s.p += st.size
         return v
 
     def cstr(s):
@@ -100,29 +109,34 @@ def _name(buf, off):
 
 
 class Node:
-    __slots__ = ("type", "name", "size", "flags", "kids", "array", "refs")
+    __slots__ = ("type", "name", "size", "flags", "kids", "array", "fn")
 
     def __init__(s, t, n, size, flags, array):
-        s.type, s.name, s.size, s.flags, s.kids, s.array, s.refs = t, n, size, flags, [], array, None
+        s.type, s.name, s.size, s.flags, s.kids, s.array, s.fn = t, n, size, flags, [], array, None
+
+
+_TREES = {}   # type trees already built, by their bytes: files of one project share most of them
 
 
 def _read_tree(r, v):
     n, sl = r.u("i"), r.u("i")
-    raw = []
-    for _ in range(n):
-        r.u("H"); level = r.u("B"); tflags = r.u("B")
-        to, no, size = r.u("I"), r.u("I"), r.u("i")
-        r.u("i"); meta = r.u("i")
-        if v >= 19: r.u("Q")
-        raw.append((level, tflags, to, no, size, meta))
+    rec = 32 if v >= 19 else 24
+    n = max(n, 0)
+    table = r.b[r.p:r.p + n * rec]; r.p += n * rec
+    if len(table) != n * rec: raise ValueError("type tree past the end of the file")
     buf = r.b[r.p:r.p + sl]; r.p += sl
-    stack, root = [], None
-    for level, tflags, to, no, size, meta in raw:
+    key = (r.e, rec, table, buf)
+    root = _TREES.get(key)
+    if root is not None: return root
+    stack = []
+    for row in struct.iter_unpack(r.e + ("HBBIIiiiQ" if rec == 32 else "HBBIIiii"), table):
+        level, tflags, to, no, size, meta = row[1], row[2], row[3], row[4], row[5], row[7]
         node = Node(_name(buf, to), _name(buf, no), size, meta, bool(tflags & 1))
         while len(stack) > level: stack.pop()
         if stack: stack[-1].kids.append(node)
         else: root = node
         stack.append(node)
+    if root is not None and len(_TREES) < 20000: _TREES[key] = root
     return root
 
 
@@ -133,34 +147,131 @@ PRIM = {"bool": "?", "char": "c", "SInt8": "b", "UInt8": "B", "SInt16": "h", "sh
 
 
 def read_value(r, node):
-    if node.type == "string":
-        n = r.u("i"); v = r.b[r.p:r.p + n].decode("utf-8", "replace"); r.p += n
-        r.align(); return v
+    """The value of one object (or field) laid out as `node` describes, read at r.p. Each node is turned into a reader
+    function once (_compile); a run of fixed-size fields, or an array of them, is then read in one struct call."""
+    f = node.fn
+    if f is None or f[0] != r.e: f = _compile(node, r.e)
+    return f[1](r)
+
+
+def _array_of(node):
+    return node if node.array else node.kids[0]
+
+
+def _fixed(node, top=False):
+    """(struct codes, how to build the value from the unpacked tuple) when the node is a primitive or a plain struct
+    of them with no alignment inside (`top`: the node's own alignment, after it, is the caller's), else None."""
+    if (node.flags & 0x4000 and not top) or node.type == "string": return None
     if node.type in PRIM:
-        v = r.u(PRIM[node.type])
-        if node.type == "char": v = v.decode("latin-1")
+        code = PRIM[node.type]
+        return code, ["t[%d].decode('latin-1')" if code == "c" else "t[%d]"]
+    if node.array or (node.kids and node.kids[0].array) or node.type in ("ReferencedObject", "TypelessData"):
+        return None
+    codes, parts = "", []
+    for k in node.kids:
+        sub = _fixed(k)
+        if sub is None: return None
+        codes += sub[0]; parts.append((k.name, sub[1]))
+    return codes, parts
+
+
+def _build_expr(spec, counter):
+    if isinstance(spec, list) and spec and isinstance(spec[0], str):   # a primitive
+        i = counter[0]; counter[0] += 1
+        return spec[0] % i
+    return "{" + ", ".join("%r: %s" % (name, _build_expr(sub, counter)) for name, sub in spec) + "}"
+
+
+def _fixed_reader(node, e, top=False):
+    """(struct, build(tuple) -> value) for a fixed node, or None."""
+    fx = _fixed(node, top)
+    if fx is None: return None
+    codes, spec = fx
+    build = eval("lambda t: " + _build_expr(spec, [0]), {})
+    return _STRUCTS.get(e + codes) or _struct(e + codes), build
+
+
+def _compile(node, e):
+    al = node.flags & 0x4000
+    if node.type == "string":
+        def f(r):
+            n = r.u("i"); v = r.b[r.p:r.p + n].decode("utf-8", "replace"); r.p += n
+            r.align(); return v
+    elif node.type in PRIM:
+        st = _STRUCTS.get(e + PRIM[node.type]) or _struct(e + PRIM[node.type])
+        size, ch = st.size, node.type == "char"
+
+        def f(r):
+            v = st.unpack_from(r.b, r.p)[0]; r.p += size
+            if ch: v = v.decode("latin-1")
+            if al: r.align()
+            return v
     elif node.array or (node.kids and node.kids[0].array):
-        arr = node if node.array else node.kids[0]
-        n = r.u("i")
-        if n < 0 or n > 10_000_000: raise ValueError("bad array size")
+        arr = _array_of(node)
         item = arr.kids[1]
+        tail = arr is not node and arr.flags & 0x4000
         if item.type in ("UInt8", "char", "SInt8") and not item.kids:
-            v = r.b[r.p:r.p + n]; r.p += n
+            def items(r, n):
+                v = r.b[r.p:r.p + n]; r.p += n; return v
         else:
-            v = [read_value(r, item) for _ in range(n)]
-        if arr is not node and arr.flags & 0x4000: r.align()
-    elif node.type == "ReferencedObject" and getattr(r, "refs", None) is not None:   # [SerializeReference] entry
-        v = {k.name: read_value(r, k) for k in node.kids if k.name != "data"}
-        t = v.get("type") or {}
-        tree = r.refs.get((t.get("class", ""), t.get("ns", ""), t.get("asm", "")))
-        if tree is None and t.get("class"): raise ValueError("unknown [SerializeReference] class")
-        v["data"] = read_value(r, tree) if tree is not None else {}
+            fx = _fixed_reader(item, e)
+            if fx is not None and fx[0].size:
+                st, build = fx
+                size = st.size
+
+                def items(r, n):
+                    end = r.p + n * size
+                    if end > len(r.b): raise ValueError("array past the end of the object")
+                    v = [build(t) for t in st.iter_unpack(r.b[r.p:end])]; r.p = end; return v
+            else:
+                def items(r, n):
+                    return [read_value(r, item) for _ in range(n)]
+
+        def f(r):
+            n = r.u("i")
+            if n < 0 or n > 10_000_000: raise ValueError("bad array size")
+            v = items(r, n)
+            if tail: r.align()
+            if al: r.align()
+            return v
+    elif node.type == "ReferencedObject":   # [SerializeReference] entry
+        kids = node.kids
+
+        def f(r):
+            if getattr(r, "refs", None) is None:
+                v = {k.name: read_value(r, k) for k in kids}
+            else:
+                v = {k.name: read_value(r, k) for k in kids if k.name != "data"}
+                t = v.get("type") or {}
+                tree = r.refs.get((t.get("class", ""), t.get("ns", ""), t.get("asm", "")))
+                if tree is None and t.get("class"): raise ValueError("unknown [SerializeReference] class")
+                v["data"] = read_value(r, tree) if tree is not None else {}
+            if al: r.align()
+            return v
     elif node.type == "TypelessData":
-        n = r.u("i"); v = r.b[r.p:r.p + n]; r.p += n
+        def f(r):
+            n = r.u("i"); v = r.b[r.p:r.p + n]; r.p += n
+            if al: r.align()
+            return v
     else:
-        v = {k.name: read_value(r, k) for k in node.kids}
-    if node.flags & 0x4000: r.align()
-    return v
+        fx = _fixed_reader(node, e, top=True)
+        if fx is None:   # a struct with strings, arrays or alignment inside: field by field
+            kids = node.kids
+
+            def f(r):
+                v = {k.name: read_value(r, k) for k in kids}
+                if al: r.align()
+                return v
+        else:
+            st, build = fx
+            size = st.size
+
+            def f(r):
+                v = build(st.unpack_from(r.b, r.p)); r.p += size
+                if al: r.align()
+                return v
+    node.fn = (e, f)
+    return node.fn
 
 
 def guid_hex(b):
@@ -168,7 +279,8 @@ def guid_hex(b):
 
 
 def parse(data):
-    """-> (externals [guid hex], objects [(pathID, classID, tree, bytes)], little-endian) or None."""
+    """-> (externals [guid hex], objects [(pathID, classID, tree, bytes)], little-endian, {[SerializeReference]
+    class: its type tree} or None) or None. Type trees are shared between files: don't change them."""
     h = R(data)
     msize, fsize, v, doff = h.u("I"), h.u("I"), h.u("I"), h.u("I")
     if v < 15 or v > 23: return None
@@ -208,29 +320,30 @@ def parse(data):
     for _ in range(r.u("i")):
         r.cstr(); g = r.b[r.p:r.p + 16]; r.p += 16; r.u("i"); r.cstr()
         ext.append(guid_hex(g))
+    refs = None
     if v >= 20:   # [SerializeReference] data: the layout of each class it holds
         try:
-            refs = {}
+            found = {}
             for _ in range(r.u("i")):
                 r.u("i"); r.u("B"); r.u("h")
                 r.p += 32   # script id and type hash (a reference type always has both)
                 tree = _read_tree(r, v)
-                if v >= 21: refs[(r.cstr(), r.cstr(), r.cstr())] = tree
-            for _, t in types: t.refs = refs   # the file's own trees: read_value finds them there
+                if v >= 21: found[(r.cstr(), r.cstr(), r.cstr())] = tree
+            refs = found   # read_value finds them through the reader (R.refs)
         except Exception:
             pass
-    return ext, objs, le
+    return ext, objs, le, refs
 
 
 def objects(data):
     """-> (externals [guid hex], [(pathID, classID, type name, dict or None)]), read through each type tree."""
     res = parse(data)
     if not res: return None
-    ext, objs, le = res
+    ext, objs, le, refs = res
     out = []
     for pid, cid, tree, b in objs:
         try:
-            rd = R(b, le); rd.refs = tree.refs
+            rd = R(b, le); rd.refs = refs
             out.append((pid, cid, tree.type, read_value(rd, tree)))
         except Exception:
             out.append((pid, cid, tree.type, None))
@@ -242,11 +355,36 @@ _DOC = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n(.*?)(?=^--- !u!|\
 _REF = re.compile(r"\{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}))?")
 
 
+_HEAD = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n", re.M)   # an object's first line (as in _DOC)
+_BOUND = re.compile(r"^--- !u!", re.M)   # where an object can start (and the one before it ends)
+_INT = re.compile(r"-?\d+")
+_FLOAT = re.compile(r"-?\d*\.\d+(e[-+]?\d+)?")
+_TOP = re.compile(r"^  (\w+):(?: (.*))?$")
+_TOP_ANY = re.compile(r"^  \w")
+_MOD_TARGET = re.compile(r"^\s*- target: (.*)$")
+_MOD_FIELD = re.compile(r"^\s+(propertyPath|value): ?(.*)$")
+
+
+def _docs(text):
+    """_DOC.findall(text), without its lazy scan to the next object at every character: the objects' first lines
+    are found once, and each body runs to the next line starting with "--- !u!" (or the end)."""
+    bounds = [m.start() for m in _BOUND.finditer(text)]
+    out = []
+    for n, b in enumerate(bounds):
+        h = _HEAD.match(text, b)
+        if not h: continue
+        end = h.end()
+        k = n + 1
+        while k < len(bounds) and bounds[k] < end: k += 1
+        out.append((h.group(1), h.group(2), h.group(3) or "", text[end:bounds[k] if k < len(bounds) else len(text)]))
+    return out
+
+
 def _yaml_scalar(v):
     v = v.strip()
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"": return v[1:-1]
-    if re.fullmatch(r"-?\d+", v): return int(v)
-    if re.fullmatch(r"-?\d*\.\d+(e[-+]?\d+)?", v): return float(v)
+    if _INT.fullmatch(v): return int(v)
+    if _FLOAT.fullmatch(v): return float(v)
     return v
 
 
@@ -254,13 +392,14 @@ def yaml_objects(text):
     """Same shape as objects(): externals list + (pathID, classID, type, dict). PPtrs keep a 'guid' key instead of a
     file index, and '__refs' lists every reference to another asset as (field path, guid)."""
     out = []
-    for cid, pid, stripped, body in _DOC.findall(text):
+    for cid, pid, stripped, body in _docs(text):
         if stripped: continue
         d = {"__refs": _yaml_refs(body)}
         typ = body.split("\n", 1)[0].strip().rstrip(":")
         lines = body.split("\n")[1:]
         for i, line in enumerate(lines):
-            m = re.match(r"^  (\w+):(?: (.*))?$", line)
+            if line[:2] != "  " or line[2:3] == " ": continue   # deeper lines (most of a scene) can't be a field
+            m = _TOP.match(line)
             if not m: continue
             k, v = m.group(1), m.group(2)
             if v is None:
@@ -270,12 +409,12 @@ def yaml_objects(text):
                 if k == "m_Modification" or k == "m_Modifications":
                     mods, cur = [], None
                     for l2 in lines[i + 1:]:
-                        if re.match(r"^  \w", l2): break
-                        t = re.match(r"^\s*- target: (.*)$", l2)
+                        if _TOP_ANY.match(l2): break
+                        t = _MOD_TARGET.match(l2)
                         if t:
                             r = _REF.search(t.group(1)); cur = {"target": {"m_PathID": int(r.group(1)) if r else 0}}
                             mods.append(cur); continue
-                        f = re.match(r"^\s+(propertyPath|value): ?(.*)$", l2)
+                        f = _MOD_FIELD.match(l2)
                         if f and cur is not None: cur[f.group(1)] = str(_yaml_scalar(f.group(2)))
                     d["m_Modification"] = {"m_Modifications": mods}
                 continue
@@ -568,7 +707,7 @@ def yaml_full(text):
     {"m_FileID": 0, "m_PathID": id, "guid": g or None}. Stripped objects (stand-ins for objects of a prefab instance)
     are included, with "__stripped": True."""
     out = []
-    for cid, pid, stripped, body in _DOC_ALL.findall(text):
+    for cid, pid, stripped, body in _docs(text):   # as _DOC_ALL.findall(text), faster
         rows = body.split("\n")
         typ = rows[0].strip().rstrip(":")
         # "- " (an empty string in a list) must stay a list item once stripped
@@ -807,21 +946,34 @@ def _asset_index(root):
         return m.group(1) if m else None
 
     def scan(top, cache=None, seen=None):
+        found = []   # (path, size:mtime or None, guid if cached else None), in walk order
         for d, dirs, files in os.walk(top):
             for f in files:
                 if not f.endswith(".meta"): continue
                 full = os.path.join(d, f)
                 r = rel(full)
                 if cache is None:
-                    g = read_guid(full)
+                    found.append((r, None, None))
                 else:
                     try: st = os.stat(full)
                     except OSError: continue
                     key = f"{st.st_size}:{st.st_mtime_ns}"
                     hit = cache.get(r)
-                    g = hit[1] if hit and hit[0] == key else read_guid(full)
-                    seen[r] = (key, g or "")
-                if g: out[g] = r[:-5]
+                    found.append((r, key, hit[1] if hit and hit[0] == key else None))
+        todo = [r for r, key, g in found if g is None]
+        read = {}
+        if len(todo) > 50:   # many to read (a first run): a few threads, as opening a file releases Python's lock
+            try:
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    read = dict(zip(todo, pool.map(read_guid, [os.path.join(root, r) for r in todo])))
+            except (ImportError, RuntimeError):
+                read = {}
+        for r, key, g in found:
+            if g is None:
+                g = read[r] if r in read else read_guid(os.path.join(root, r))
+            if seen is not None: seen[r] = (key, g or "")
+            if g: out[g] = r[:-5]
 
     cache_dir = package_cache_dir(root)
     if cache_dir:
@@ -905,9 +1057,57 @@ class GitFiles:
         return data
 
 
+# ---------------------------------------------------------------- reading many files at once
+def read_bytes(path):
+    with open(path, "rb") as fh: return fh.read()
+
+
+class Prefetch:
+    """Reads files ahead in a few threads, in the order they'll be asked for: opening and reading a file releases
+    Python's lock, so the next files load while this one is parsed. At most `ahead` files are held at once. read() of
+    a path that wasn't listed (or came out of order) just reads it; errors are raised as open() raises them."""
+
+    def __init__(s, paths, ahead=32, workers=8):
+        s.order, s.i, s.fut, s.pool, s.ahead = list(paths), 0, {}, None, ahead
+        if len(s.order) > 1:
+            try:
+                import concurrent.futures
+                s.pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            except Exception:   # no threads here: read one by one
+                s.pool = None
+        s._fill()
+
+    def _fill(s):
+        while s.pool is not None and s.i < len(s.order) and len(s.fut) < s.ahead:
+            p = s.order[s.i]; s.i += 1
+            if p in s.fut: continue
+            try: s.fut[p] = s.pool.submit(read_bytes, p)
+            except RuntimeError: s.pool = None   # can't start threads (interpreter shutting down)
+
+    def read(s, path):
+        f = s.fut.pop(path, None)
+        try:
+            return f.result() if f is not None else read_bytes(path)
+        finally:
+            s._fill()
+
+    def close(s):
+        if s.pool is not None:
+            s.pool.shutdown(wait=False)
+            s.pool = None
+
+
 # ---------------------------------------------------------------- what each scene, prefab and asset refers to
 SCAN_VERSION = 4
-_GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")
+_GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")   # what hex_guids() finds, faster
+_NOT_HEX = bytes(c if c in b"0123456789abcdef" else 32 for c in range(256))
+
+
+def hex_guids(data):
+    """{every run of exactly 32 lowercase hex digits in data} (as _GUID_TXT.findall), as bytes: every other byte
+    becomes a space and the words are split out in C, several times faster than the regex on big scenes."""
+    return {w for w in data.translate(_NOT_HEX).split() if len(w) == 32}
+
 _CALL_TXT = re.compile(rb"(?:m_MethodName|functionName): *([A-Za-z_][A-Za-z0-9_]*)")
 _TYPE_TXT = re.compile(rb"m_TargetAssemblyTypeName: *([^,\r\n]+)")
 _FSM_ACTIONS = re.compile(rb"actionNames:\n((?:[ \t]+- [\w.+`]+\n)+)")   # PlayMaker state machines: action classes
@@ -924,8 +1124,8 @@ def summarize(data, is_meta=False):
     animation events)], "t": [classes those calls name]}, or {"x": 1} if the file can't be read here."""
     g, m, t, r, pm, own = set(), set(), set(), set(), set(), None
     if is_meta or data[:1] == b"%":
-        g = {x.decode() for x in _GUID_TXT.findall(data)}
-        m = {x.decode() for x in _CALL_TXT.findall(data)}
+        g = {x.decode() for x in hex_guids(data)}
+        m = {x.decode() for x in _CALL_TXT.findall(data)} if b"m_MethodName" in data or b"functionName" in data else set()
         t = {_short_type(x.decode("utf-8", "replace")) for x in _TYPE_TXT.findall(data)}
         r = {(ns.decode() + "." if ns else "") + c.decode() for c, ns in _MREF_TXT.findall(data)}
         pm = {re.split(r"[.+]", x.strip()[2:])[-1] for blk in _FSM_ACTIONS.findall(data) for x in blk.decode().splitlines() if x.strip()}
@@ -938,7 +1138,7 @@ def summarize(data, is_meta=False):
         except Exception: res = None
         if not res: return {"x": 1}
         ext, objs = res
-        g = {x for x in ext if x} | {x.decode() for x in _GUID_TXT.findall(data)}
+        g = {x for x in ext if x} | {x.decode() for x in hex_guids(data)}
 
         def walk(v):
             if isinstance(v, dict):
@@ -974,19 +1174,23 @@ def scan_index(root, files):
         except (OSError, ValueError):
             pass
     new, out, changed = {}, {}, False
+    todo = []   # (file, size:mtime, cached summary or None)
     for f in files:
-        full = os.path.join(root, f)
-        try: st = os.stat(full)
+        try: st = os.stat(os.path.join(root, f))
         except OSError: continue
         key = f"{st.st_size}:{st.st_mtime_ns}"
         hit = old.get(f)
-        if hit and hit[0] == key:
-            summ = hit[1]
-        else:
-            try: summ = summarize(open(full, "rb").read(), f.endswith(".meta"))
-            except OSError: continue
-            changed = True
-        new[f] = [key, summ]; out[f] = summ
+        todo.append((f, key, hit[1] if hit and hit[0] == key else None))
+    pf = Prefetch(os.path.join(root, f) for f, key, summ in todo if summ is None)
+    try:
+        for f, key, summ in todo:
+            if summ is None:
+                try: summ = summarize(pf.read(os.path.join(root, f)), f.endswith(".meta"))
+                except OSError: continue
+                changed = True
+            new[f] = [key, summ]; out[f] = summ
+    finally:
+        pf.close()
     if can_cache and (changed or len(new) != len(old)):
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)

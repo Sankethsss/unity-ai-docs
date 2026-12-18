@@ -124,10 +124,24 @@ NEW_CONFIG=""; [ -e "$DEST/.ai/config" ] || NEW_CONFIG=1
 copy_if_missing ".ai/config"
 add_config_default REQUIRE_LOG_FOR
 add_config_default IGNORE_CHANGES
-# defaults added in later versions that an existing list lacks: mention them, don't change the team's list
-MISSING_IGN="$(grep -E '^IGNORE_CHANGES=' "$KIT/.ai/config" | cut -d= -f2- | tr ',' '\n' | while IFS= read -r g; do
-  grep -E '^IGNORE_CHANGES=' "$DEST/.ai/config" | tail -n1 | cut -d= -f2- | tr ',' '\n' | grep -qxF -- "$g" || printf '%s ' "$g"; done)"
-[ -n "$MISSING_IGN" ] && echo "  note     newer default IGNORE_CHANGES entries (files Unity rewrites itself) not in your .ai/config: $MISSING_IGN"
+# Defaults added to IGNORE_CHANGES after the key itself (files Unity or an SDK rewrites on its own), with the version
+# whose installer first adds them. A project upgrading from an older version never had them, so they're added. One
+# installed at or after that version that lacks one took it out on purpose, and its list is left alone.
+IGN_ADDED="0.23.0 Assets/AddressableAssetsData/link.xml
+0.23.0 Assets/AddressableAssetsData/*/addressables_content_state.bin"
+version_older() {  # is version $1 older than $2? ("pre-0.4" is older than any)
+  [ "$1" = pre-0.4 ] && return 0
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -n1)" = "$1" ]
+}
+if [ -n "$OLD" ]; then
+  printf '%s\n' "$IGN_ADDED" | while read -r since g; do
+    cur="$(grep -E '^IGNORE_CHANGES=' "$DEST/.ai/config" | tail -n1 | cut -d= -f2-)"
+    printf '%s\n' "$cur" | tr ',' '\n' | grep -qxF -- "$g" && continue
+    version_older "$OLD" "$since" || continue
+    set_config IGNORE_CHANGES "${cur:+$cur,}$g"
+    echo "  added    $g to IGNORE_CHANGES in .ai/config (Unity rewrites it on its own)"
+  done
+fi
 add_config_default UNITY_BRIDGE
 add_config_default UNITY_COMPILE_WAIT
 add_config_default UNITY_START_WAIT

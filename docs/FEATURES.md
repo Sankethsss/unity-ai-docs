@@ -91,7 +91,7 @@ The generated `.ai/generated/unity-facts.md` has its own driver: both branches' 
 The agent is shown, before its first step:
 - the "check before trusting" rule;
 - the mapped features;
-- the last 5 changelog titles with their commits;
+- the last 5 changelog titles with their commits (entries that only touched the kit's own files, such as upgrades, are left out);
 - map paths that no longer exist;
 - **map sections that may be out of date**: files they list changed in git after the section was last updated, by commits that didn't log a change;
 - map coverage, e.g. `Map coverage: 96% (scripts 119/122, prefabs 29/32, scenes 37/37)`;
@@ -324,7 +324,9 @@ The Stop hook and `verify` run every check at the end of each turn, so they are 
 - **Reused answers:** the Stop hook and `verify` keep their last answer in `.ai/.state/eval-cache/`, and reuse it while the changed files, the map, the changelog and Unity's compile state are the same.
 - **One process:** the guard and the fields check run in one Python process (`ai-scene.py checks`); files are read from git through one `git cat-file --batch`; the hook reads the bridge heartbeat and the map once per run.
 - **A fixed number of processes:** the prompt hook hashes every uncommitted file in one git process and counts line endings in one `grep`; `verify` and the Stop hook decide which changed files are new and which had their line endings converted in one Python pass; the session summary reads when each map file last changed from one git log. So a hook takes about as long with 300 uncommitted files as with 3.
+- **Checks side by side:** the Stop hook starts the guard and the serialized-fields check in the background, side by side, while it does its own checks. The scan of every script for map names runs only when a changed script lost a name.
 - **Cached facts:** `ai-unity-facts.py` keeps what it read from each scene and prefab in `.ai/.state/facts-cache.json` until the file changes, so regenerating the facts after a small change reads only that file. Which `.asset` files are ScriptableObjects is cached the same way. A first run with no cache at session start happens in the background while the existing facts file is read.
+- **Fast first runs:** on a new clone (no caches yet), the scene, prefab and `.meta` files are read ahead in a few threads while the previous one is parsed. Binary files are read through a reader built once per type layout and shared between files. Text scenes are split into objects, and searched for guids and scene names, with byte-level passes instead of character-by-character regex scans. The answers are the same as before.
 - **Fewer tokens:** the rules block in `AGENTS.md` (loaded in every session) is short; the details are in `.ai/AGENT_REFERENCE.md`, read when needed. `unity-facts.md` starts with a contents list giving each section's lines, and `ai-log.sh facts <section>` prints one section by name, so an agent reads only the section it needs.
 - **Fewer turns:** each turn re-sends the whole context, so the kit cuts turns. `ai-log.sh find <word>` returns the matching map section, feature page, Unity facts, file names, code lines and changelog entries in one capped output, instead of three or four separate reads. `AGENTS.md` tells agents to skip the docs for a small change in a file they already know. The Stop hook explains the `log` command once per session and gives the command alone after that. Prefabs in one folder that hold the same scripts are one line, and long lists of prefabs are counted by folder.
 

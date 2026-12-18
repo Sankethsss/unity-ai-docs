@@ -217,7 +217,7 @@ To check every pull request, copy `extras/github-ai-docs.yml` from the kit to `.
 
 ### Agents with hooks (Claude Code, Gemini CLI, Google Antigravity, Cursor)
 
-1. **Session start.** The agent is shown a short summary: the "check before trusting" rule, the mapped features, map coverage, the latest changelog titles (with the commit that added each), map paths that no longer exist, and map sections that may be out of date because files they list changed since. The Unity facts are regenerated first if scenes, prefabs or scripts changed.
+1. **Session start.** The agent is shown a short summary: the "check before trusting" rule, the mapped features, map coverage, the latest changelog titles (with the commit that added each; entries that only touched the kit's own files, such as upgrades, are left out), map paths that no longer exist, and map sections that may be out of date because files they list changed since. The Unity facts are regenerated first if scenes, prefabs or scripts changed.
 2. **While working.** Each file the agent edits is recorded, and so is any shell command it runs.
 3. **When it tries to finish.** If it changed files under `Assets/`, `Packages/` or `ProjectSettings/` (`.meta` files don't count), the agent is stopped and told exactly what's missing:
    - no changelog entry: it gets a ready-to-run `log` command listing every changed file; it fills in what changed and why, and the command writes the entry;
@@ -328,6 +328,8 @@ UNITY_START_WAIT=12
 ```ini
 IGNORE_CHANGES=Packages/packages-lock.json,ProjectSettings/ProjectVersion.txt,ProjectSettings/AndroidResolverDependencies.xml,ProjectSettings/GvhProjectSettings.xml,Assets/AddressableAssetsData/link.xml,Assets/AddressableAssetsData/*/addressables_content_state.bin
 ```
+
+When a kit upgrade adds a new default to this list, `install.sh` adds it to your list too and says so. A default you took out after it was added stays out.
 
 `THIRD_PARTY` adds folders whose scripts and prefabs aren't the project's own (left out of map coverage and `unity-facts.md`): a path from `Assets/` or a folder name, comma-separated. Folders named like `Plugins`, `Third Party…`, `Vendor`, `AssetStore…`, `Samples` or a known SDK, right under `Assets/` or one level down, are left out already.
 

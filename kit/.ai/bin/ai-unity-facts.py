@@ -107,6 +107,43 @@ def fsm_list(data):
     return out
 
 
+_RUN_BYTES = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_ .-")
+_NOT_RUN = bytes(c if c in _RUN_BYTES else 0 for c in range(256))
+
+
+def name_runs(data):
+    """{re.findall(rb"[A-Za-z0-9_ .-]{3,64}", data)}, faster on big scenes: every other byte becomes a zero and the
+    runs are split out in C; a run longer than 64 is cut in 64-byte pieces, as findall does."""
+    out = set()
+    for w in data.translate(_NOT_RUN).split(b"\0"):
+        if len(w) < 3: continue
+        if len(w) <= 64: out.add(w)
+        else: out.update(c for c in (w[i:i + 64] for i in range(0, len(w), 64)) if len(c) >= 3)
+    return out
+
+
+_pf = None   # files being read ahead (prefetch())
+
+
+def prefetch(paths):
+    """Start reading ahead the files file_info() will read: those it has no up-to-date cached result for."""
+    global _pf
+    todo = []
+    for path in paths:
+        full = os.path.join(root, path)
+        try: st = os.stat(full)
+        except OSError: continue
+        hit = _old.get(path)
+        if path in _new or (hit and hit[0] == f"{st.st_size}:{st.st_mtime_ns}" and hit[1].get("nk") == scene_key): continue
+        todo.append(full)
+    if _pf is not None: _pf.close()
+    _pf = Prefetch(todo)
+
+
+def _read(full):
+    return _pf.read(full) if _pf is not None else open(full, "rb").read()
+
+
 def file_info(path):
     """-> {"g": guids it refers to, "a": guids in Addressables references, "n": scene names in its data,
     "cf": component_fields() result or None}."""
@@ -123,14 +160,15 @@ def file_info(path):
     else:
         info = None
     if info is None:
-        data = open(full, "rb").read()
+        data = _read(full)
         if data[:5] == b"%YAML": g = sorted({x.decode() for x in re.findall(rb"guid: ([0-9a-f]{32})", data)})
         else:
             try: res = objects(data)
             except Exception: res = None
             g = sorted({x for x in res[0] if x}) if res else sorted(gg for gg in watch if swapped(gg) in data)
-        a = sorted({x.decode() for x in _ADDR.findall(data)})
-        runs = {r.decode().strip() for r in re.findall(rb"[A-Za-z0-9_ .-]{3,64}", data)}
+        # an Addressables guid follows "m_AssetGUID: " or a length with three zero bytes: no scan without either
+        a = sorted({x.decode() for x in _ADDR.findall(data)}) if b"m_AssetGUID: " in data or b"\0\0\0" in data else []
+        runs = {r.decode().strip() for r in name_runs(data)}
         info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key, "pm": fsm_list(data)}
         info["cf"] = _cf(path, data)
     info["rk"] = _resolve_key(info["g"] + info["a"])
@@ -140,7 +178,7 @@ def file_info(path):
 
 def _cf(path, data):
     try:
-        if data is None: data = open(os.path.join(root, path), "rb").read()
+        if data is None: data = _read(os.path.join(root, path))
         res = component_fields(data, assets if packages_known else None, gone_before)
     except Exception:
         res = None
@@ -193,6 +231,7 @@ if os.path.exists(bs):
 def sname(p): return os.path.basename(p)[:-6]
 scene_names = {sname(s) for s in scenes} | {sname(p) for p, _ in build if p.endswith(".unity")}
 scene_key = hashlib.sha1("|".join(sorted(scene_names)).encode()).hexdigest()[:12]
+prefetch(scenes + sorted(proj_prefabs.values()))
 scene_refs = {s: refs(s) for s in scenes}
 prefab_refs = {p: refs(p) for p in sorted(proj_prefabs.values())}
 def named_scenes(path): return list(file_info(path)["n"])
@@ -296,7 +335,9 @@ def so_assets():   # project ScriptableObject assets (.asset files whose first o
             _so_new[p] = [key, ok]
             if ok: out.append(p)
     return sorted(out)
-for c in scenes + sorted(proj_prefabs.values()) + so_assets():
+_so_list = so_assets()
+prefetch(_so_list)
+for c in scenes + sorted(proj_prefabs.values()) + _so_list:
     so = c.endswith(".asset")
     res = file_info(c)["cf"]
     if res is not None: res = tuple(_tup(x) for x in res)

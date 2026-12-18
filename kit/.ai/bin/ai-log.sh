@@ -115,7 +115,7 @@ case "$ACTION" in session|start|track|check)
     tail -n 400 "$AI/.state/hook-log" > "$AI/.state/hook-log.tmp" 2>/dev/null && mv "$AI/.state/hook-log.tmp" "$AI/.state/hook-log"
   fi
   if [ ! -d "$AI" ]; then case "$FMT" in gemini|antigravity) echo '{}' ;; esac; exit 0; fi   # docs removed or never installed
-  trap 'exit 0' TERM INT HUP ;;
+  trap 'stop_checks; exit 0' TERM INT HUP ;;
 esac
 
 json_field() {  # first "key": "value" in the hook input
@@ -326,20 +326,35 @@ console_errors() {  # the compile errors Unity reported, one "- `file:line`: mes
 }
 mtime() { date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
 
-run_checks() {  # the guard and the fields check, in one python process: CHECK_GUARD / CHECK_FIELDS ("" if not run)
-  local py out
+run_checks_start() {  # starts the guard (ai-scene.py) and the fields check (ai-fields.py) in the background, side by
+  # side: together they take about half a second, and the shell's own checks (file facts, stale names) run meanwhile.
+  # run_checks collects their output.
+  CHECKS_PIDS=""; CHECK_GUARD=""; CHECK_FIELDS=""
+  local py
+  py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-scene.py" ] && [ -f "$HOOKS_DIR/ai-fields.py" ] \
+    && mkdir -p "$AI/.state" 2>/dev/null || return 0
+  CHECKS_OUT="$AI/.state/checks.$$"
+  "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" guard > "$CHECKS_OUT.guard" 2>/dev/null &
+  CHECKS_PIDS="$!"
+  "$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" check > "$CHECKS_OUT.fields" 2>/dev/null &
+  CHECKS_PIDS="$CHECKS_PIDS $!"
+}
+
+stop_checks() {  # the hook is stopped (timeout): don't leave the background checks running
+  [ -n "${CHECKS_PIDS:-}" ] || return 0
+  # shellcheck disable=SC2086
+  kill $CHECKS_PIDS 2>/dev/null; rm -f "$CHECKS_OUT.guard" "$CHECKS_OUT.fields" 2>/dev/null; CHECKS_PIDS=""
+}
+
+run_checks() {  # waits for run_checks_start's processes. out: CHECK_GUARD / CHECK_FIELDS ("" if not run or it failed;
+  # guard_checks and unity_checks then run that check themselves)
+  local g f
   CHECK_GUARD=""; CHECK_FIELDS=""
-  py="$(python_cmd)" && is_git && [ -f "$HOOKS_DIR/ai-scene.py" ] || return 0
-  out="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" checks 2>/dev/null)" || return 0
-  CHECK_GUARD="${out%%
-=== fields*}"
-  case "$out" in *"
-=== fields
-"*) CHECK_FIELDS="${out#*
-=== fields
-}" ;; esac
-  case "$CHECK_GUARD" in ERROR*) CHECK_GUARD="" ;; esac
-  case "$CHECK_FIELDS" in ERROR*) CHECK_FIELDS="" ;; esac
+  [ -n "${CHECKS_PIDS:-}" ] || return 0
+  g="${CHECKS_PIDS%% *}"; f="${CHECKS_PIDS#* }"; CHECKS_PIDS=""
+  wait "$g" && CHECK_GUARD="$(cat "$CHECKS_OUT.guard" 2>/dev/null)"
+  wait "$f" && CHECK_FIELDS="$(cat "$CHECKS_OUT.fields" 2>/dev/null)"
+  rm -f "$CHECKS_OUT.guard" "$CHECKS_OUT.fields" 2>/dev/null
   return 0
 }
 
@@ -494,16 +509,19 @@ lint_names() {  # backticked code names (Class, Class.Member) in the map that ap
 }
 
 stale_names() {  # in: FILES[]. map names this change made stale: in a changed script at HEAD, now nowhere in the code
-  local f t specs="" missing="" tmp="$AI/.state/old-names.$$"
+  local f t cs=() missing="" tmp="$AI/.state/old-names.$$"
   is_git || return 0
-  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) specs="$specs
-HEAD:./$f" ;; esac; done
-  [ -n "$specs" ] || return 0
-  # the identifiers the changed scripts lost since HEAD (old version: one git process). A name still in a changed
-  # script isn't gone from the code, so when they lost none, the scan of every script (lint_names) is skipped.
+  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) cs+=("$f") ;; esac; done
+  [ ${#cs[@]} -gt 0 ] || return 0
+  # the identifiers the changed scripts lost since HEAD: those on the lines the diff removes (one git process; --text
+  # for UTF-16 scripts) that are nowhere in the scripts now. A name still in a changed script isn't gone from the code,
+  # so when they lost none, the scan of every script (lint_names) is skipped. (Not the whole old files through
+  # cat-file --batch: its header lines, "<hash> blob <size>", always counted as lost names.)
   mkdir -p "$AI/.state"
-  printf '%s\n' "${specs#?}" | git -C "$ROOT" cat-file --batch 2>/dev/null | LC_ALL=C tr -d '\000' | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp.old"
-  for f in "${FILES[@]+"${FILES[@]}"}"; do case "$f" in *.cs) [ -f "$ROOT/$f" ] && LC_ALL=C tr -d '\000' < "$ROOT/$f" ;; esac; done \
+  git -C "$ROOT" diff --text -U0 --no-color --no-ext-diff --no-textconv HEAD -- "${cs[@]}" 2>/dev/null | LC_ALL=C tr -d '\000' \
+    | LC_ALL=C awk '/^diff --git /{ h = 1; next } /^@@/{ h = 0; next } !h && /^-/{ print substr($0, 2) }' \
+    | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp.old"
+  for f in "${cs[@]}"; do [ -f "$ROOT/$f" ] && LC_ALL=C tr -d '\000' < "$ROOT/$f"; done \
     | LC_ALL=C grep -aoE '[A-Za-z_][A-Za-z0-9_]*' | sort -u > "$tmp.new"
   LC_ALL=C comm -23 "$tmp.old" "$tmp.new" > "$tmp"; rm -f "$tmp.old" "$tmp.new"
   [ -s "$tmp" ] || { rm -f "$tmp"; return 0; }
@@ -947,7 +965,8 @@ file_facts() {  # in: FILES[]. out: FF_NEW, FF_EOL (newline-framed lists), FF_OK
 
 evaluate_now() {
   local f base e list agent_opt missing=() stale=() unmapped=() eol=()
-  PROBLEMS=""; NOTE=""; NO_CACHE=""; CHECK_GUARD=""; CHECK_FIELDS=""
+  PROBLEMS=""; NOTE=""; NO_CACHE=""; CHECK_GUARD=""; CHECK_FIELDS=""; CHECKS_PIDS=""
+  [ -z "${IN_COMMIT:-}" ] && [ ${#FILES[@]} -gt 0 ] && run_checks_start
   file_facts
   for f in "${FILES[@]+"${FILES[@]}"}"; do
     base="${f##*/}"
@@ -1029,7 +1048,7 @@ The map still names code that your change removed or renamed. Update these menti
   - $f"; done <<< "$names"
   fi
   if [ -z "${IN_COMMIT:-}" ]; then
-    [ ${#FILES[@]} -gt 0 ] && run_checks
+    run_checks
     guard_checks
     unity_checks
   fi
@@ -1148,9 +1167,27 @@ session_text() {  # the summary shown at session start (and by "brief")
   fi
   if [ -f "$CHANGELOG" ]; then
     HEAD_LOG="$(git -C "$ROOT" show "HEAD:./.ai/AI_CHANGELOG.md" 2>/dev/null)"; HEAD_LOG_SET=1
-    recent="$(awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
+    # Entries whose files are all the kit's own (an upgrade: .ai/bin/, the rules blocks, the bridge, regenerated facts)
+    # say nothing about the game, so they're left out; map and feature-page edits, and entries naming no files, stay.
+    recent="$(LC_ALL=C awk -v marker="$MARKER" -v max="$RECENT_ENTRIES" '
+      function kitfile(p) {
+        return p ~ /^\.ai\/(bin|templates|generated)(\/|$)/ || p ~ /^\.ai\/(AGENT_REFERENCE\.md|config|checks\.json|lint-ignore\.txt)$/ \
+          || p ~ /^(AGENTS|CLAUDE|GEMINI)\.md$/ || p ~ /^\.(claude|cursor|gemini|agents|windsurf)\// || p ~ /^\.git\/hooks\// || p == ".aider.conf.yml" \
+          || p ~ /^\.github\/(copilot-instructions\.md$|prompts\/)/ || p ~ /^Packages\/com\.ai-docs\.bridge(\/|$)/
+      }
+      function flush(  t) { t = h; h = ""; if (t != "" && !(files > 0 && files == kit)) { print t; if (++n >= max) exit } }
       index($0, marker) { on = 1; next }
-      on && /^## / { if (++n > max) exit; print }' "$CHANGELOG" | while IFS= read -r h; do
+      !on { next }
+      /^## / { flush(); h = $0; files = kit = 0; next }
+      h != "" && /^ *- `/ {   # a change line: the backticked paths before its " - " (a Unity name may hold " - " itself)
+        line = $0; sub(/^ *- /, "", line)
+        while (match(line, /`[^`]+`/)) {
+          if (substr(line, 1, RSTART - 1) ~ / - /) break
+          p = substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH)
+          if (p ~ /\// || p ~ /\.[A-Za-z0-9]+$/) { files++; if (kitfile(p)) kit++ }
+        }
+      }
+      END { flush() }' "$CHANGELOG" | while IFS= read -r h; do
         c="$(entry_commit "$h")"; printf -- '- %s%s\n' "${h#\#\# }" "${c:+ ($c)}"; done)"
     if [ -n "$recent" ]; then echo; echo "Recent changes (newest first; details in .ai/AI_CHANGELOG.md):"; printf '%s\n' "$recent"; fi
   fi

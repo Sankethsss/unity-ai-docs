@@ -2756,9 +2756,15 @@ if ! skip; then
   ( cd "$P" && git add -A && git commit -qm jump --no-verify )
   turn "$P"; echo "// tweak" >> "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
   hasnt "stale names: an edit that removes no name reports none" "$(check "$P")" "map still names"
+  # ...and doesn't read every script to find out (a find wrapper records the scan's search)
+  mkdir -p "$TMP/findspy"; printf '#!/bin/sh\necho "$*" >> "%s/findspy/log"\nexec /usr/bin/find "$@"\n' "$TMP" > "$TMP/findspy/find"
+  chmod +x "$TMP/findspy/find"; : > "$TMP/findspy/log"; rm -rf "$P/.ai/.state/eval-cache"
+  PATH="$TMP/findspy:$PATH" check "$P" >/dev/null
+  hasnt "stale names: an edit that removes no name doesn't scan every script" "$(cat "$TMP/findspy/log")" "-name *.cs -print0"
   reset_tree "$P"
   turn "$P"; perl -pi -e 's/Move\(\)/Walk()/' "$P/Assets/Scripts/Player/Player.cs"; edited "$P" Assets/Scripts/Player/Player.cs
   has  "stale names: a removed mapped method is still caught" "$(check "$P")" "Player.Move"
+  equals "Stop hook: the background checks leave no files" "$(ls "$P/.ai/.state" | grep -c "^checks\.")" "0"
   reset_tree "$P"
   # a UTF-16 script: its old names are read the same way as the new ones
   printf 'public class Player { public void Move() {} }\n' | iconv -f UTF-8 -t UTF-16 > "$P/Assets/Scripts/Player/Player.cs"
@@ -2782,6 +2788,148 @@ if ! skip; then
   cli "$P" unity-facts >/dev/null; facts="$(cat "$P/.ai/generated/unity-facts.md")"
   has  "facts cache: a changed asset whose script is gone is listed" "$facts" '`Assets/Resources/Tuning.asset`'
   has  "facts cache: an asset that became a ScriptableObject is read" "$facts" '`Assets/Resources/Plain.asset`'
+fi
+
+section "defaults"
+if ! skip; then
+  # an upgrade adds IGNORE_CHANGES defaults the project never had; it leaves a list the team trimmed alone
+  P=$(new_project defaults); install_kit "$P"
+  sed -i.bak 's#,Assets/AddressableAssetsData/link.xml,Assets/AddressableAssetsData/\*/addressables_content_state.bin##; s#^IGNORE_CHANGES=\(.*\)#IGNORE_CHANGES=\1,Assets/Ours/build_info#' "$P/.ai/config"; rm -f "$P/.ai/config.bak"
+  hasnt "(setup) the old list lacks the Addressables entries" "$(grep '^IGNORE_CHANGES=' "$P/.ai/config")" "link.xml"
+  echo 0.22.0 > "$P/.ai/bin/ai-docs.version"
+  install_kit "$P"; ign="$(grep '^IGNORE_CHANGES=' "$P/.ai/config")"
+  has  "upgrade: a default the project never had is added" "$ign" "Assets/AddressableAssetsData/link.xml"
+  has  "...both of them"                               "$ign" "Assets/AddressableAssetsData/*/addressables_content_state.bin"
+  has  "...the team's own entries are kept"            "$ign" "Assets/Ours/build_info"
+  equals "...one IGNORE_CHANGES line"                  "$(grep -c '^IGNORE_CHANGES=' "$P/.ai/config")" "1"
+  has  "...and the install says so"                    "$(cat "$P.install.log")" "added    Assets/AddressableAssetsData/link.xml to IGNORE_CHANGES"
+  hasnt "...no 'newer default' note for what it added" "$(cat "$P.install.log")" "newer default IGNORE_CHANGES"
+  mkdir -p "$P/Assets/AddressableAssetsData"; echo '<linker/>' > "$P/Assets/AddressableAssetsData/link.xml"; ( cd "$P" && git add -A && git commit -qm aa --no-verify )
+  turn "$P"; echo '<linker a="1"/>' > "$P/Assets/AddressableAssetsData/link.xml"; edited "$P" Assets/AddressableAssetsData/link.xml
+  equals "...so Unity rewriting link.xml needs no log" "$(check "$P")" ""
+  reset_tree "$P"
+  # taken out after that: a later install respects it
+  sed -i.bak 's#,Assets/AddressableAssetsData/link.xml##' "$P/.ai/config"; rm -f "$P/.ai/config.bak"
+  install_kit "$P"
+  hasnt "re-install: a default the team removed stays removed" "$(grep '^IGNORE_CHANGES=' "$P/.ai/config")" "AddressableAssetsData/link.xml"
+  has  "...the other one is still there"               "$(grep '^IGNORE_CHANGES=' "$P/.ai/config")" "addressables_content_state.bin"
+  # a project too old to have IGNORE_CHANGES gets the whole default list once
+  P=$(new_project defaults2); install_kit "$P"
+  sed -i.bak '/^IGNORE_CHANGES=/d' "$P/.ai/config"; rm -f "$P/.ai/config.bak"; echo 0.6.0 > "$P/.ai/bin/ai-docs.version"
+  install_kit "$P"
+  equals "very old project: the default list, once"    "$(grep -c 'AddressableAssetsData/link.xml' "$P/.ai/config")" "1"
+fi
+
+section "recent"
+if ! skip; then
+  # the session's "Recent changes" leaves out entries that only touched the kit's own files (upgrades)
+  P=$(new_project recent); install_kit "$P"; write_map "$P"
+  e() { printf '## 2026-01-0%s 10:00 - %s\n- **Changes:**\n%s\n- **Why:** test\n' "$1" "$2" "$3"; }
+  add_entry "$P" "$(e 1 "Old player fix" '  - `Assets/Scripts/Player/Player.cs` - fix')"
+  add_entry "$P" "$(e 2 "Upgrade docs kit to v0.20.0" '  - `.ai/bin/ai-log.sh`, `.ai/bin/ai-docs.version` - kit v0.20.0
+  - `AGENTS.md`, `.cursor/rules/ai-docs.mdc`, `.github/copilot-instructions.md` - rules block
+  - `Packages/com.ai-docs.bridge` - bridge')"
+  add_entry "$P" "$(e 3 "Map the enemies" '  - `.ai/features/enemies.md` - new page')"
+  add_entry "$P" "$(e 4 "Kit and a script" '  - `.ai/bin/ai-log.sh` - kit
+  - `Assets/Scripts/Util.cs` - helper')"
+  add_entry "$P" "$(e 5 "Refresh facts" '  - `.ai/generated/unity-facts.md` - regenerated after kit v0.21: names `Assets/Scripts/Util.cs`')"
+  add_entry "$P" "$(e 6 "Tune the UI" '  - `Assets/UI/HUD - Canvas.prefab` - Panel/Score: Text - bigger font')"
+  add_entry "$P" "$(e 7 "Hooks" '  - `.git/hooks/pre-commit` (not tracked) - guarded line')"
+  add_entry "$P" "$(e 7 "Talked it through" '  - no files: notes only')"
+  add_entry "$P" "- \`.ai/bin/ai-log.sh\`, \`AGENTS.md\` (and the per-agent rules blocks) - kit v0.8.2: compact entry"
+  perl -0pi -e 's/^(- `\.ai\/bin\/ai-log\.sh`, `AGENTS\.md` \(and)/## 2026-01-08 10:00 - Upgrade agentic docs kit to v0.8.2\n$1/m' "$P/.ai/AI_CHANGELOG.md"
+  out="$(cli "$P" brief | sed -n '/^Recent changes/,/^$/p')"
+  hasnt "recent: a kit upgrade entry is left out"      "$out" "Upgrade docs kit to v0.20.0"
+  hasnt "...a compact kit entry too"                   "$out" "v0.8.2"
+  hasnt "...facts regenerated alone count as the kit"  "$out" "Refresh facts"
+  hasnt "...git hooks count as the kit"               "$out" "Hooks"
+  has  "...a map edit is shown"                        "$out" "Map the enemies"
+  has  "...kit plus a project file is shown"           "$out" "Kit and a script"
+  has  "...a Unity name with ' - ' is shown"           "$out" "Tune the UI"
+  has  "...an entry naming no files is shown"          "$out" "Talked it through"
+  equals "...still the newest five project entries"   "$(printf '%s\n' "$out" | grep -c '^- ')" "5"
+  has  "...counting past the kit entries"              "$out" "Old player fix"
+fi
+
+# ---------------------------------------------------------------- reader: binary files read the same way, cold or warm,
+# alone or with others (type trees are shared between files; files are read ahead in threads)
+
+section "reader"
+if ! skip; then
+  FX="$HERE/fixtures/binary"
+  digest() {  # $1 = kit bin dir, then files: one digest per file of what the reader makes of it, read in one process
+    python3 - "$@" <<'PY'
+import sys, json, hashlib
+sys.path.insert(0, sys.argv[1])
+import ai_unity_reader as U
+def dig(path):
+    d = open(path, "rb").read()
+    v = [U.objects(d), U.summarize(d), U.component_fields(d)]
+    return hashlib.sha1(json.dumps(v, sort_keys=True, default=lambda b: b.hex() if isinstance(b, bytes) else repr(b)).encode()).hexdigest()[:12]
+print(" ".join(dig(f) for f in sys.argv[2:]))
+PY
+  }
+  BIN="$HERE/../kit/.ai/bin"
+  edges="$(python3 - "$BIN" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ai_unity_reader as U
+g = "0123456789abcdef" * 2
+text = ("%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  a: {fileID: 1, guid: " + g + "}\n  b: x" + g[:31] + "y\n"
+        "  c: " + g + "f\n  d: " + g.upper() + "\n  e: g" + g[::-1] + "g\n  f:" + g[1:] + "0\n"
+        "  m_MethodName: Jump\n").encode() + b"\x00\xff" + g.replace("0", "9").encode() + b"\x01"
+print(U.summarize(text))
+print(U.summarize(text[:-40] + b"\n"))
+PY
+)"
+  equals "reader: guids are runs of exactly 32 hex digits; calls only where named" "$edges" "{'g': ['0123456789abcdef0123456789abcdef', '123456789abcdef0123456789abcdef0', '9123456789abcdef9123456789abcdef', 'fedcba9876543210fedcba9876543210'], 'm': ['Jump']}
+{'g': ['0123456789abcdef0123456789abcdef', '123456789abcdef0123456789abcdef0', 'fedcba9876543210fedcba9876543210']}"
+  # digests of what v0.23.0 read from these fixtures (any change to the reader must give the same values)
+  equals "reader: [SerializeReference] prefab reads as before" "$(digest "$BIN" "$FX/RefHolder.prefab")" "8773226871cd"
+  equals "reader: PlayMaker prefab reads as before"       "$(digest "$BIN" "$FX/Door.prefab")" "ef2ea6f7f2cb"
+  equals "reader: nested controller reads as before"      "$(digest "$BIN" "$FX/Nested.controller")" "83a8847bab73"
+  equals "reader: files read together, in any order, read as alone" \
+    "$(digest "$BIN" "$FX/Door.prefab" "$FX/RefHolder.prefab" "$FX/Nested.controller" "$FX/Door.prefab" "$FX/RefHolder.prefab")" \
+    "ef2ea6f7f2cb 8773226871cd 83a8847bab73 ef2ea6f7f2cb 8773226871cd"
+
+  # a project with binary files: cold and warm caches give the same answers
+  P=$(new_project reader); install_kit "$P"; write_map "$P"
+  mkdir -p "$P/Assets/Data" "$P/Assets/PM" "$P/Assets/Many"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  cp "$FX/RefHolder.prefab" "$P/Assets/Data/"; meta Assets/Data/RefHolder.prefab 0000000000000000000000000000da01
+  cp "$FX/Door.prefab" "$P/Assets/PM/"; meta Assets/PM/Door.prefab 0000000000000000000000000000da02
+  cp "$FX/RefHolder.prefab" "$P/Assets/Data/RefCopy.prefab"; meta Assets/Data/RefCopy.prefab 0000000000000000000000000000da03
+  printf 'using HutongGames.PlayMaker;\npublic class OpenDoor : FsmStateAction { public FsmString hinge; }\n' > "$P/Assets/PM/OpenDoor.cs"
+  meta Assets/PM/OpenDoor.cs c4e36e32a43fa43e1960ce680f9c7912
+  for i in $(seq 10 89); do   # many .meta files: a first run reads them in threads
+    printf 'public class Many%s {}\n' "$i" > "$P/Assets/Many/Many$i.cs"; meta "Assets/Many/Many$i.cs" "00000000000000000000000000000d$i"
+  done
+  printf 'fileFormatVersion: 2\n' > "$P/Assets/Many/Many10.cs.meta"   # no guid
+  ( cd "$P" && git add -A && git commit -qm reader --no-verify )
+  rm -f "$P/.ai/.state/scan-index.json" "$P/.ai/.state/meta-guids.tsv" "$P/.ai/.state/facts-cache.json"
+  cold_refs="$(cli "$P" refs OpenDoor)"; cold_facts="$(cli "$P" unity-facts >/dev/null; cat "$P/.ai/generated/unity-facts.md")"
+  has  "reader: a cold refs scan finds the binary state machine" "$cold_refs" "Assets/PM/Door.prefab"
+  equals "...a warm one says the same"                   "$(cli "$P" refs OpenDoor)" "$cold_refs"
+  equals "...facts from warm caches match a cold run"    "$(cli "$P" unity-facts >/dev/null; cat "$P/.ai/generated/unity-facts.md")" "$cold_facts"
+  equals "...no temporary files left"                    "$(ls "$P/.ai/.state" | grep -c '\.[0-9][0-9]*$')" "0"
+  idx() { python3 - "$BIN" "$P" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import ai_unity_reader as U
+a = U._asset_index(sys.argv[2])
+many = {g: p for g, p in a.items() if p.startswith("Assets/Many/")}
+print(len(many), a.get("00000000000000000000000000000d42"), any(p.endswith("Many10.cs") for p in a.values()))
+PY
+  }
+  rm -f "$P/.ai/.state/meta-guids.tsv"
+  equals "reader: a first run indexes every .meta guid"  "$(idx)" "79 Assets/Many/Many42.cs False"
+  equals "...and so does a cached run"                   "$(idx)" "79 Assets/Many/Many42.cs False"
+  chmod 000 "$P/Assets/Data/RefCopy.prefab"
+  rm -f "$P/.ai/.state/scan-index.json"
+  out="$(cli "$P" refs OpenDoor 2>&1)"; rc=$?
+  chmod 644 "$P/Assets/Data/RefCopy.prefab"
+  equals "reader: an unreadable prefab: a cold scan still answers" "$rc" "0"
+  has  "...with the readable files"                      "$out" "Assets/PM/Door.prefab"
 fi
 
 # ---------------------------------------------------------------- summary

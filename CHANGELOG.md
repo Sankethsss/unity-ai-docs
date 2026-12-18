@@ -6,6 +6,33 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.23.0 (2026-12-18)
+
+Three improvements found by upgrading a 41-scene project to v0.22.0, and faster first runs of `refs` and the facts.
+
+**A faster Stop hook**
+- **The stale-names check really is skipped now when a script edit loses no name.** v0.22.0 said it was, but it read each changed script's old version together with git's header line (`<hash> blob <size>`), and those words always counted as lost. So every script edit still read every script in the project. It now takes the lost names from the lines the diff removes. That saved 0.34 s per check on the test project.
+- **The guard and the serialized-fields check run in the background, side by side,** while the shell does its own checks (new files, line endings, stale names). They used to run one after the other, after those checks.
+- Together, on the 41-scene project: a one-file script edit went from 1.05 s to 0.66 s, and a serialized-field rename (which both checks report) from 1.5 s to 0.96 s. The output is the same as before.
+
+**Upgrades add new ignore defaults**
+- `install.sh` now adds `IGNORE_CHANGES` defaults that the project never had, and says which ones it added. Before, it only printed a note, so agents could still be asked to log files Unity rewrites on its own (Addressables' `link.xml` and `addressables_content_state.bin`).
+- A default the project already had and then took out stays out: only an upgrade from an older version adds it.
+
+**Recent changes without kit upgrades**
+- The session summary's "Recent changes" leaves out entries whose files are all the kit's own: `.ai/bin/`, the rules blocks and agent settings, git hooks, the Unity bridge package and regenerated facts. These entries told the agent nothing about the game. Entries that edit the map or a feature page, or that name no files, are still shown, and the list still has five entries.
+
+**Faster first runs of `refs` and the facts**
+- **Binary scenes and assets read faster.** Each type layout is now read once and shared by every file that uses it. The reader for each part of it is built once, so a run of fixed-size fields, or an array of them (animation curves, for example), is read in one step instead of value by value.
+- **Files are read ahead.** When nothing is cached yet (a new clone, or after `.ai/.state/` is cleared), scenes, prefabs and assets are read a few at a time in threads while the previous one is parsed, and so are the `.meta` files' guids. At most 32 files are held at once.
+- **Text scenes are scanned in bytes.** Finding guids, splitting a scene into its objects and finding scene names in saved data no longer use regex searches that try every character. Lines that can't be a top-level field are skipped before matching, and the method-call search runs only on files that contain a method name.
+- On a 41-scene project with the kit, a cold `refs` went from 4–6 s to 1.5–1.7 s and a cold facts run from 3.0 s to 1.6 s. On large projects with no caches: `refs` from 20 s to 6 s (3,000 text scenes and prefabs, 500 MB), and from 7–12 s to 3–3.4 s (two others). Facts went from 29 s to 11 s, and from 3.6–3.9 s to 2.3–2.5 s. Warm runs and the Stop hook take the same time as before.
+- **Same answers:** every scene, prefab and asset of 21 projects (about 20,000 files) reads the same through the old and new code, as do the `refs` output, the facts file, the scan cache and the Stop hook's output. New tests pin what the reader makes of the binary test files, check that files read together read as if read alone, and check that cold and warm caches give the same `refs` and facts.
+
+**Upgrade note:** the installer may add Addressables entries to `IGNORE_CHANGES` in `.ai/config`; commit that change with the upgrade.
+
+---
+
 ## 0.22.0 (2026-12-18)
 
 Two goals: fewer tokens per task, and hooks that stay fast however much uncommitted work a project has.

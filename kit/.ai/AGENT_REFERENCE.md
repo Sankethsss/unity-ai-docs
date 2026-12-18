@@ -13,7 +13,7 @@ The rules are in `AGENTS.md`. This file has the details; open it when you need o
 | `.ai/generated/unity-editor-facts.md` | **Written by the Unity Editor**: build target, scripting defines, Build Settings, tags, layers, sorting layers, Addressables. |
 | `.ai/templates/` | The exact format for new entries. |
 
-At the start of each session you are shown the mapped features, the Unity facts sections, the latest changelog titles, map paths that no longer exist, and map sections that may be out of date.
+At the start of each session you are shown the mapped features, the Unity facts sections, the latest changelog titles (kit upgrades left out), map paths that no longer exist, and map sections that may be out of date.
 
 ## Looking before you change
 - `bash .ai/bin/ai-log.sh find <word> [<word> ...]`: everything the docs and project say about a feature, in one output: the map sections that mention a word (whole when the heading matches, else the matching lines), feature pages, matching Unity facts lines by section, files whose name matches, code lines that mention it (third-party folders left out) and changelog entries. Words match anywhere, ignoring case; `a|b` and `a b` both mean either word. Each part is capped and says how to see the rest.
