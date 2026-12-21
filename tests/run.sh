@@ -2932,6 +2932,420 @@ PY
   has  "...with the readable files"                      "$out" "Assets/PM/Door.prefab"
 fi
 
+# ---------------------------------------------------------------- Input System: actions, maps and control schemes found by
+# name; PlayerInput's default map and scheme; On<Action> methods that PlayerInput calls (Send or Broadcast Messages)
+
+section "inputsystem"
+if ! skip; then
+  P=$(new_project inputsys)
+  mkdir -p "$P/Assets/Input" "$P/Assets/Prefabs"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  cat > "$P/Assets/Input/Controls.inputactions" <<'JSON'
+{
+    "name": "Controls",
+    "maps": [
+        { "name": "Player", "id": "a1", "actions": [
+            { "name": "Jump", "type": "Button", "id": "b1" },
+            { "name": "Move", "type": "Value", "id": "b2" },
+            { "name": "Fire", "type": "Button", "id": "b3" } ],
+          "bindings": [ { "path": "<Keyboard>/space", "action": "Jump" } ] },
+        { "name": "UI", "id": "a2", "actions": [ { "name": "Submit", "type": "Button", "id": "b4" } ], "bindings": [] }
+    ],
+    "controlSchemes": [ { "name": "Keyboard", "bindingGroup": "Keyboard", "devices": [] },
+                        { "name": "Gamepad", "bindingGroup": "Gamepad", "devices": [] } ]
+}
+JSON
+  meta Assets/Input/Controls.inputactions 0000000000000000000000000000e101
+  cat > "$P/Assets/Scripts/Hero.cs" <<'CS'
+using UnityEngine;
+using UnityEngine.InputSystem;
+public class Hero : MonoBehaviour {
+    void OnJump() { }
+    void OnMove(InputValue v) { }
+    void Start() {
+        var pi = GetComponent<PlayerInput>();
+        var fire = pi.actions["Fire"];
+        pi.SwitchCurrentActionMap("UI");
+    }
+}
+CS
+  meta Assets/Scripts/Hero.cs 0000000000000000000000000000e102
+  # the same method on a script that sits where no PlayerInput is: not an input message
+  printf 'using UnityEngine;\npublic class Crate : MonoBehaviour { void OnJump() { } }\n' > "$P/Assets/Scripts/Crate.cs"
+  meta Assets/Scripts/Crate.cs 0000000000000000000000000000e103
+  cat > "$P/Assets/Scenes/Arena.unity" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &10
+GameObject:
+  m_Name: Player
+--- !u!114 &11
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 62899f850307741f2a39c98a8b639597, type: 3}
+  m_Actions: {fileID: -944628639613478452, guid: 0000000000000000000000000000e101, type: 3}
+  m_NotificationBehavior: 0
+  m_UIInputModule: {fileID: 0}
+  m_NeverAutoSwitchControlSchemes: 0
+  m_DefaultControlScheme: Keyboard
+  m_DefaultActionMap: Player
+  m_SplitScreenIndex: -1
+  m_Camera: {fileID: 0}
+--- !u!114 &12
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000e102, type: 3}
+YAML
+  meta Assets/Scenes/Arena.unity 0000000000000000000000000000e104
+  cat > "$P/Assets/Prefabs/Box.prefab" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &20
+GameObject:
+  m_Name: Box
+--- !u!114 &21
+MonoBehaviour:
+  m_GameObject: {fileID: 20}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000e103, type: 3}
+YAML
+  meta Assets/Prefabs/Box.prefab 0000000000000000000000000000e105
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  IA="$P/Assets/Input/Controls.inputactions"
+  equals "input: the project starts clean"              "$(cli "$P" guard | head -n1)" "OK"
+
+  # an action renamed: PlayerInput (Send Messages) stops calling OnJump on the scene's script
+  perl -pi -e 's/"name": "Jump"/"name": "Leap"/' "$IA"
+  out="$(cli "$P" guard)"
+  has  "input: a renamed action is caught"              "$out" 'The action `Jump` in `Assets/Input/Controls.inputactions` was renamed to `Leap`'
+  has  "...the On<Action> method PlayerInput calls"     "$out" 'Assets/Scripts/Hero.cs:4'
+  has  "...with the new method name"                    "$out" 'now `OnLeap`'
+  has  "...and where the PlayerInput is"                "$out" '(on `Assets/Scenes/Arena.unity`)'
+  hasnt "...not a script where no PlayerInput is"       "$out" 'Crate.cs'
+  ( cd "$P" && git checkout -q -- . )
+  # only the case changed: the Input System ignores case, and OnJump is still the message
+  perl -pi -e 's/"name": "Jump"/"name": "jump"/' "$IA"
+  equals "input: a change of case only passes"          "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  # an action that code finds by name
+  perl -pi -e 's/"name": "Fire"/"name": "Shoot"/' "$IA"
+  out="$(cli "$P" guard)"
+  has  "input: an action code finds by name, renamed"   "$out" 'The action `Fire` in `Assets/Input/Controls.inputactions` was renamed to `Shoot`'
+  has  "...the line that finds it"                      "$out" 'pi.actions["Fire"]'
+  ( cd "$P" && git checkout -q -- . )
+  # an action map: code switches to it by name; PlayerInput has another as its default map
+  perl -pi -e 's/"name": "UI"/"name": "Menus"/' "$IA"
+  has  "input: a map code switches to, renamed"         "$(cli "$P" guard)" 'SwitchCurrentActionMap("UI")'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/"name": "Player"/"name": "Hero"/' "$IA"
+  out="$(cli "$P" guard)"
+  has  "input: PlayerInput's default map, renamed"      "$out" '`Assets/Scenes/Arena.unity` › `Player` (Send Messages): default action map'
+  hasnt "...its actions keep their messages"            "$out" 'OnJump'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/"name": "Keyboard", "bindingGroup"/"name": "Keys", "bindingGroup"/' "$IA"
+  has  "input: PlayerInput's default scheme, renamed"   "$(cli "$P" guard)" 'default control scheme'
+  ( cd "$P" && git checkout -q -- . )
+  # an action nothing uses by name: renaming it is fine
+  perl -pi -e 's/"name": "Submit"/"name": "Confirm"/' "$IA"
+  equals "input: renaming an unused action passes"      "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  # the method renamed in the script
+  perl -pi -e 's/void OnJump\(\)/void OnHop()/' "$P/Assets/Scripts/Hero.cs"
+  out="$(cli "$P" guard)"
+  has  "input: an On<Action> method renamed"            "$out" '`Hero.OnJump` was renamed to `OnHop`, but PlayerInput calls `OnJump`'
+  has  "...names the PlayerInput and the action"         "$out" '`Assets/Scenes/Arena.unity` › `Player` (Send Messages): action `Player/Jump`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/void OnJump\(\)/void OnHop()/' "$P/Assets/Scripts/Crate.cs"
+  equals "input: the same method where no PlayerInput is" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  # with Invoke Unity Events, PlayerInput sends no messages
+  perl -pi -e 's/m_NotificationBehavior: 0/m_NotificationBehavior: 2/' "$P/Assets/Scenes/Arena.unity"
+  ( cd "$P" && git commit -qam events --no-verify )
+  perl -pi -e 's/void OnJump\(\)/void OnHop()/' "$P/Assets/Scripts/Hero.cs"
+  equals "input: no messages with Invoke Unity Events"  "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . && git reset -q --hard HEAD~1 )
+  # new code that finds an action no actions file has
+  perl -pi -e 's/pi.SwitchCurrentActionMap\("UI"\);/pi.SwitchCurrentActionMap("UI"); pi.actions.FindAction("Jmup");/' "$P/Assets/Scripts/Hero.cs"
+  has  "input: a misspelt action name in new code"      "$(cli "$P" guard)" 'finds the input action, map or control scheme `Jmup` by name'
+  ( cd "$P" && git checkout -q -- . )
+  printf 'using System.Collections.Generic;\npublic class Bones { Dictionary<string, int> boneMap; int P() { return boneMap["Jmup"]; } }\n' > "$P/Assets/Scripts/Bones.cs"
+  hasnt "input: a dictionary lookup is not an action"   "$(cli "$P" guard)" 'Jmup'
+  rm -f "$P/Assets/Scripts/Bones.cs"
+  # accepted
+  perl -pi -e 's/"name": "Fire"/"name": "Shoot"/' "$IA"
+  cli "$P" guard accept "Assets/Input/Controls.inputactions:Fire" >/dev/null
+  hasnt "input: an accepted rename is not reported"     "$(cli "$P" guard)" '`Fire`'
+  ( cd "$P" && git checkout -q -- . && rm -f .ai/checks.json )
+
+  # an agent's turn: the Stop hook reports it; a commit of the staged rename is blocked
+  turn "$P"; perl -pi -e 's/"name": "Jump"/"name": "Leap"/' "$IA"; edited "$P" Assets/Input/Controls.inputactions
+  has  "input: the Stop hook reports a renamed action"  "$(check "$P")" 'The action `Jump` in `Assets/Input/Controls.inputactions` was renamed to `Leap`'
+  ( cd "$P" && git add Assets/Input/Controls.inputactions )
+  out="$(cd "$P" && git commit -qm leap 2>&1)"; rc=$?
+  equals "input: pre-commit blocks the staged rename"    "$rc" "1"
+  has  "...and says why"                                "$out" 'OnJump'
+  ( cd "$P" && git reset -q --hard )
+
+  # facts and refs
+  facts="$(cli "$P" unity-facts >/dev/null; cat "$P/.ai/generated/unity-facts.md")"
+  has  "input facts: the actions file and its maps"     "$facts" '- `Assets/Input/Controls.inputactions`: maps `Player` (Jump, Move, Fire); `UI` (Submit); control schemes: Keyboard, Gamepad'
+  has  "input facts: the PlayerInput and its messages"  "$facts" '- PlayerInput: `Assets/Scenes/Arena.unity` › `Player`: `Controls.inputactions`, Send Messages (OnJump, OnMove, OnFire, OnSubmit), default map `Player`, default scheme `Keyboard`'
+  out="$(cli "$P" refs Jump)"
+  has  "input refs: an action"                          "$out" 'What uses `Jump` (input action in `Assets/Input/Controls.inputactions`'
+  has  "...the method PlayerInput calls"                "$out" 'Assets/Scripts/Hero.cs:4'
+  hasnt "...not one where no PlayerInput is"            "$out" 'Crate.cs'
+  has  "input refs: Map/Action finds code"              "$(cli "$P" refs Player/Fire)" 'pi.actions["Fire"]'
+  has  "input refs: a map that a class shares a name with: a hint" "$(cli "$P" refs Player)" '(`Player` is also an input action map: `refs Player/` for the map.)'
+  has  "input refs: Map/ for the map"                   "$(cli "$P" refs Player/)" 'default action map'
+  has  "input refs: Class.OnJump says PlayerInput calls it" "$(cli "$P" refs Hero.OnJump)" 'PlayerInput calls `OnJump` by name for the input action `Player/Jump`'
+fi
+
+# ---------------------------------------------------------------- Timeline signals, UI Toolkit names, Localization keys and
+# Visual Scripting members: names that saved data or code use, renamed
+
+section "namedby"
+if ! skip; then
+  P=$(new_project namedby)
+  mkdir -p "$P/Assets/UI" "$P/Assets/Loc" "$P/Assets/Graphs" "$P/Assets/Fx" "$P/Assets/Prefabs"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  # ---- UI Toolkit
+  cat > "$P/Assets/UI/Menu.uxml" <<'XML'
+<ui:UXML xmlns:ui="UnityEngine.UIElements">
+    <ui:Template name="Row" src="project://database/Assets/UI/Row.uxml" />
+    <ui:VisualElement name="root" class="panel dark">
+        <ui:Button name="play" text="Play" class="menu-button" />
+        <ui:Button name="quit" text="Quit" class="menu-button" />
+        <ui:Label name="title" />
+    </ui:VisualElement>
+</ui:UXML>
+XML
+  meta Assets/UI/Menu.uxml 0000000000000000000000000000f101
+  cat > "$P/Assets/Scripts/MenuView.cs" <<'CS'
+using UnityEngine;
+using UnityEngine.UIElements;
+public class MenuView : MonoBehaviour {
+    void OnEnable() {
+        var root = GetComponent<UIDocument>().rootVisualElement;
+        root.Q<Button>("play").clicked += () => { };
+        root.Query<Button>(className: "menu-button").ForEach(b => { });
+        var t = root.Q<Label>(name: "title");
+        var extra = new Label(); extra.name = "badge"; root.Add(extra);
+    }
+}
+CS
+  meta Assets/Scripts/MenuView.cs 0000000000000000000000000000f102
+  # ---- Localization: a table, a script that looks keys up, one that just has a string field
+  cat > "$P/Assets/Loc/Strings Shared Data.asset" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: Strings Shared Data
+  m_TableCollectionName: Strings
+  m_TableCollectionNameGuidString: 1234
+  m_Entries:
+  - m_Id: 1
+    m_Key: Menu/Title
+    m_Metadata:
+      m_Items: []
+  - m_Id: 2
+    m_Key: Menu/Quit
+    m_Metadata:
+      m_Items: []
+YAML
+  meta "Assets/Loc/Strings Shared Data.asset" 0000000000000000000000000000f201
+  : > "$P/Assets/Loc/Strings_en.asset"; meta Assets/Loc/Strings_en.asset 0000000000000000000000000000f202
+  : > "$P/Assets/Loc/Strings_fr.asset"; meta Assets/Loc/Strings_fr.asset 0000000000000000000000000000f203
+  cat > "$P/Assets/Scripts/LocText.cs" <<'CS'
+using UnityEngine;
+using UnityEngine.Localization.Settings;
+public class LocText : MonoBehaviour {
+    public string key;
+    async void Start() { var t = await LocalizationSettings.StringDatabase.GetTableAsync("Strings").Task; var e = t.GetEntry(key); }
+}
+CS
+  meta Assets/Scripts/LocText.cs 0000000000000000000000000000f204
+  printf 'using UnityEngine;\npublic class Note : MonoBehaviour { public string text; }\n' > "$P/Assets/Scripts/Note.cs"
+  meta Assets/Scripts/Note.cs 0000000000000000000000000000f205
+  cat > "$P/Assets/Prefabs/Title.prefab" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &50
+GameObject:
+  m_Name: Heading
+--- !u!114 &51
+MonoBehaviour:
+  m_GameObject: {fileID: 50}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000f204, type: 3}
+  key: Menu/Title
+--- !u!114 &52
+MonoBehaviour:
+  m_GameObject: {fileID: 50}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000f205, type: 3}
+  text: Menu/Title
+YAML
+  meta Assets/Prefabs/Title.prefab 0000000000000000000000000000f206
+  # ---- Visual Scripting: a graph asset that calls Hero2.Jump and reads Hero2.speed
+  cat > "$P/Assets/Scripts/Hero2.cs" <<'CS'
+using UnityEngine;
+public class Hero2 : MonoBehaviour {
+    public float speed = 3;
+    public void Jump() { }
+    public void Wave() { }
+}
+CS
+  meta Assets/Scripts/Hero2.cs 0000000000000000000000000000f301
+  cat > "$P/Assets/Graphs/HeroGraph.asset" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: HeroGraph
+  m_Script: {fileID: 11500000, guid: 95e66c6366d904e98bc83428217d4fd7, type: 3}
+  _data:
+    _json: '{"graph":{"elements":[{"member":{"name":"Jump","parameterTypes":[],"targetType":"Hero2","targetTypeName":"Hero2"},"defaultValues":{},"$type":"Unity.VisualScripting.InvokeMember"},{"member":{"name":"speed","parameterTypes":null,"targetType":"Hero2","targetTypeName":"Hero2"},"$type":"Unity.VisualScripting.GetMember"},{"member":{"name":"SetActive","parameterTypes":["System.Boolean"],"targetType":"UnityEngine.GameObject","targetTypeName":"UnityEngine.GameObject"},"$type":"Unity.VisualScripting.InvokeMember"}]}}'
+    _objectReferences: []
+YAML
+  meta Assets/Graphs/HeroGraph.asset 0000000000000000000000000000f302
+  # ---- Timeline signals: a signal asset, a timeline that emits it, a receiver that calls Fx.Explode
+  printf 'using UnityEngine;\npublic class Fx : MonoBehaviour { public void Explode() { } }\n' > "$P/Assets/Scripts/Fx.cs"
+  meta Assets/Scripts/Fx.cs 0000000000000000000000000000f401
+  printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Boom\n  m_Script: {fileID: 11500000, guid: d6fa2d92fc1b3f34da284357edf89c3b, type: 3}\n' > "$P/Assets/Fx/Boom.signal"
+  meta Assets/Fx/Boom.signal 0000000000000000000000000000f402
+  cat > "$P/Assets/Fx/Intro.playable" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &41
+MonoBehaviour:
+  m_Name: SignalEmitter
+  m_Script: {fileID: 11500000, guid: 15c38f6fa1940124db1ab7f6fe7268d1, type: 3}
+  m_Time: 2.5
+  m_Retroactive: 0
+  m_EmitOnce: 0
+  m_Asset: {fileID: 11400000, guid: 0000000000000000000000000000f402, type: 2}
+YAML
+  meta Assets/Fx/Intro.playable 0000000000000000000000000000f403
+  cat > "$P/Assets/Scenes/Show.unity" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &30
+GameObject:
+  m_Name: FxRoot
+--- !u!114 &31
+MonoBehaviour:
+  m_GameObject: {fileID: 30}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: e52de21a22b6dd44c9cc19f810c65059, type: 3}
+  m_Events:
+    m_Signals:
+    - {fileID: 11400000, guid: 0000000000000000000000000000f402, type: 2}
+    m_Events:
+    - m_PersistentCalls:
+        m_Calls:
+        - m_Target: {fileID: 32}
+          m_TargetAssemblyTypeName: Fx, Assembly-CSharp
+          m_MethodName: Explode
+          m_Mode: 1
+          m_Arguments:
+            m_StringArgument: 
+          m_CallState: 2
+--- !u!114 &32
+MonoBehaviour:
+  m_GameObject: {fileID: 30}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000f401, type: 3}
+--- !u!1 &60
+GameObject:
+  m_Name: UI
+--- !u!114 &61
+MonoBehaviour:
+  m_GameObject: {fileID: 60}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: 19102,  type: 3}
+  m_PanelSettings: {fileID: 0}
+  m_SourceAsset: {fileID: 9197481963319205126, guid: 0000000000000000000000000000f101, type: 3}
+YAML
+  meta Assets/Scenes/Show.unity 0000000000000000000000000000f404
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  equals "named: the project starts clean"              "$(cli "$P" guard | head -n1)" "OK"
+  UX="$P/Assets/UI/Menu.uxml"; LOC="$P/Assets/Loc/Strings Shared Data.asset"
+
+  # ---- UI Toolkit
+  perl -pi -e 's/name="play"/name="start"/' "$UX"
+  out="$(cli "$P" guard)"
+  has  "ui: an element name code queries, renamed"      "$out" 'The element name `play` in `Assets/UI/Menu.uxml` was renamed to `start`'
+  has  "...the line that queries it"                    "$out" 'root.Q<Button>("play")'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/class="menu-button"/class="menu-btn"/g' "$UX"
+  has  "ui: a class code queries, renamed"              "$(cli "$P" guard)" 'The class `menu-button` in `Assets/UI/Menu.uxml` was renamed to `menu-btn`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/ name="title"//' "$UX"
+  has  "ui: a name passed as name: removed"             "$(cli "$P" guard)" 'Q<Label>(name: "title")'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/name="quit"/name="exit"/' "$UX"
+  equals "ui: renaming an element no code queries passes" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/var t = root/root.Q("plya"); root.Q("badge"); var t = root/' "$P/Assets/Scripts/MenuView.cs"
+  out="$(cli "$P" guard)"
+  has  "ui: new code that queries a name no .uxml has"  "$out" 'queries the UI element `plya`, but no .uxml file in the project has it'
+  hasnt "...not a name the code sets itself"            "$out" '`badge`'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- Localization
+  perl -pi -e 's/m_Key: Menu\/Title/m_Key: Menu\/Heading/' "$LOC"
+  out="$(cli "$P" guard)"
+  has  "loc: a key a component saves, renamed"          "$out" 'The Localization key `Menu/Title` in `Assets/Loc/Strings Shared Data.asset` was renamed to `Menu/Heading`'
+  has  "...the component that saves it"                 "$out" '`Assets/Prefabs/Title.prefab` › `Heading` › LocText › `key`'
+  hasnt "...not a string field of an unrelated script"  "$out" 'Note'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/m_TableCollectionName: Strings/m_TableCollectionName: Text/' "$LOC"
+  has  "loc: a table code loads by name, renamed"       "$(cli "$P" guard)" 'GetTableAsync("Strings")'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/m_Key: Menu\/Quit/m_Key: Menu\/Exit/' "$LOC"
+  equals "loc: renaming a key nothing names passes"     "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- Visual Scripting
+  perl -pi -e 's/void Jump\(\)/void Hop()/' "$P/Assets/Scripts/Hero2.cs"
+  out="$(cli "$P" guard)"
+  has  "vs: a method a graph calls, renamed"            "$out" '`Hero2.Jump` was renamed to `Hop`, but Visual Scripting graphs use it'
+  has  "...the graph"                                   "$out" 'Assets/Graphs/HeroGraph.asset'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/float speed/float pace/' "$P/Assets/Scripts/Hero2.cs"
+  has  "vs: a field a graph reads, renamed"             "$(cli "$P" guard)" '`Hero2.speed` was renamed to `pace`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/void Wave\(\)/void Greet()/' "$P/Assets/Scripts/Hero2.cs"
+  equals "vs: a method no graph uses, renamed: passes"  "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- Timeline signals (the receiver's call is a saved UnityEvent; the signal is an asset with a guid)
+  perl -pi -e 's/void Explode\(\)/void Blast()/' "$P/Assets/Scripts/Fx.cs"
+  has  "signals: a method a receiver calls, renamed"    "$(cli "$P" guard)" '`Fx.Explode` looks renamed to `Blast`'
+  ( cd "$P" && git checkout -q -- . )
+  ( cd "$P" && git rm -q Assets/Fx/Boom.signal Assets/Fx/Boom.signal.meta )
+  has  "signals: a deleted signal still emitted and received" "$(cli "$P" guard)" 'Assets/Fx/Intro.playable'
+  ( cd "$P" && git reset -q --hard )
+
+  # ---- facts and refs
+  facts="$(cli "$P" unity-facts >/dev/null; cat "$P/.ai/generated/unity-facts.md")"
+  has  "facts: UI documents"                            "$facts" '- `Assets/UI/Menu.uxml`: 4 named elements (play, quit, root, title)'
+  has  "...with the UIDocument that shows it"           "$facts" 'shown by UIDocument on `Assets/Scenes/Show.unity` › `UI`'
+  hasnt "...not a template alias"                       "$facts" 'Row,'
+  has  "facts: Localization tables"                     "$facts" '- `Strings` (`Assets/Loc/Strings Shared Data.asset`): 2 keys (Menu/ 2); locales: en, fr'
+  has  "facts: Visual Scripting graphs"                 "$facts" '- `Assets/Graphs/HeroGraph.asset`: `Hero2.Jump`, `Hero2.speed` (and 1 Unity or package members)'
+  has  "facts: Timeline signals"                        "$facts" '- `Assets/Fx/Boom.signal`: emitted by `Intro.playable` (2.5s); received by `Assets/Scenes/Show.unity` › `FxRoot` → `Fx.Explode()`'
+  has  "refs: a UI element name"                        "$(cli "$P" refs play)" 'root.Q<Button>("play")'
+  has  "refs: a Localization key"                       "$(cli "$P" refs Menu/Title)" 'LocText › `key`'
+  has  "refs: a member a graph uses"                    "$(cli "$P" refs Hero2.Jump)" 'Assets/Graphs/HeroGraph.asset'
+  out="$(cli "$P" refs Assets/Fx/Boom.signal)"
+  has  "refs: a signal: the timeline that emits it"     "$out" '`Assets/Fx/Intro.playable` at 2.5s'
+  has  "...and the method its receiver calls"           "$out" '`Assets/Scenes/Show.unity` › `FxRoot`: `Fx.Explode()`'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

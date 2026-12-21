@@ -66,7 +66,7 @@ watch_bin = {swapped(g): v for g, v in watch.items()}
 # ---- what each scene and prefab holds, read once per file and cached in .ai/.state/facts-cache.json (keyed by the
 # file's size and modification time), so a later run reads only the files that changed. A cached result that depends
 # on other assets (missing scripts, broken references) is reused only if those still resolve the same way.
-FACTS_CACHE_VERSION = 4
+FACTS_CACHE_VERSION = 5   # 5: PlayerInput ("pi"), signals ("sr", "se"), UIDocuments ("u"), graph members ("v")
 _cache_path = os.path.join(root, ".ai", ".state", "facts-cache.json")
 _can_cache = os.path.isdir(os.path.join(root, ".ai")) and out_path == os.path.join(root, ".ai", "generated", "unity-facts.md")
 try:
@@ -169,7 +169,9 @@ def file_info(path):
         # an Addressables guid follows "m_AssetGUID: " or a length with three zero bytes: no scan without either
         a = sorted({x.decode() for x in _ADDR.findall(data)}) if b"m_AssetGUID: " in data or b"\0\0\0" in data else []
         runs = {r.decode().strip() for r in name_runs(data)}
-        info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key, "pm": fsm_list(data)}
+        recv, emit = signal_parts(data)
+        info = {"g": g, "a": a, "n": sorted(runs & scene_names), "nk": scene_key, "pm": fsm_list(data),
+                "pi": player_inputs(data), "sr": recv, "se": emit, "u": ui_documents(data), "v": graph_members(data)}
         info["cf"] = _cf(path, data)
     info["rk"] = _resolve_key(info["g"] + info["a"])
     _new[path] = [key, info]
@@ -592,6 +594,107 @@ if fsm_files:
               + " (`<name>`: the prefab's own name)")
             continue
         w(f"- `{c}` ({len(fsm_files[c])}): " + fsm_text(fsm_files[c]))
+# ---- the Input System: actions files, and the PlayerInput components that use them
+ia_files = []
+for d, dirs, files in os.walk(os.path.join(root, "Assets")):
+    dirs[:] = [x for x in dirs if not (x.startswith(".") or x.endswith("~"))]
+    ia_files += [rel(os.path.join(d, f)) for f in files if f.endswith(".inputactions")]
+ia_files = sorted((f for f in ia_files if not is_third_party(root, f)), key=natural)
+pi_rows = [(c, e) for c in scenes + sorted(proj_prefabs.values()) for e in (file_info(c).get("pi") or [])]
+if ia_files or pi_rows:
+    w("\n## Input actions\n")
+    w("Input System actions (`.inputactions` files). Code finds actions, maps and control schemes by name "
+      "(`FindAction(\"Jump\")`, `actions[\"Player/Jump\"]`, `SwitchCurrentActionMap(\"UI\")`), and a PlayerInput set to Send "
+      "or Broadcast Messages calls `On<Action>` methods on its object's scripts, so renaming one breaks those silently. "
+      "`bash .ai/bin/ai-log.sh refs <action>` shows what uses one.\n")
+    for f in ia_files:
+        try: info = input_actions(open(os.path.join(root, f), "rb").read())
+        except OSError: info = None
+        if info is None:
+            w(f"- `{f}`: can't be read (not valid JSON)"); continue
+        maps = "; ".join(f"`{m}` ({', '.join(a for a, _ in acts[:15])}{f' and {len(acts) - 15} more' if len(acts) > 15 else ''})"
+                         for m, acts in info["maps"]) or "no maps"
+        w(f"- `{f}`: maps {maps}" + (f"; control schemes: {', '.join(info['schemes'])}" if info["schemes"] else ""))
+    msgs = {}
+    for f in ia_files:
+        try: info = input_actions(open(os.path.join(root, f), "rb").read())
+        except OSError: info = None
+        if info: msgs[f] = [input_message(a) for m, acts in info["maps"] for a, _ in acts]
+    for c, (g, b, dmap, scheme, obj) in pi_rows[:40]:
+        ia = assets.get(g, "") if g else ""
+        bits = [f"`{os.path.basename(ia)}`" if ia else ("actions not set" if not g else f"actions `{g}` (not in the project)"),
+                PLAYER_INPUT_BEHAVIORS.get(b, "unknown behaviour")]
+        if b in (0, 1) and msgs.get(ia):
+            ms = list(dict.fromkeys(msgs[ia]))
+            bits[-1] += " (" + ", ".join(ms[:8]) + (", ..." if len(ms) > 8 else "") + ")"
+        if dmap: bits.append(f"default map `{dmap}`")
+        if scheme: bits.append(f"default scheme `{scheme}`")
+        w(f"- PlayerInput: `{c}`" + (f" › `{obj}`" if obj else "") + ": " + ", ".join(bits))
+    if len(pi_rows) > 40: w(f"- …and {len(pi_rows) - 40} more PlayerInput components")
+# ---- Timeline signals, UI Toolkit documents, Visual Scripting graphs, Localization tables
+def walk_ext(exts):
+    out = []
+    for d, dirs, fs in os.walk(os.path.join(root, "Assets")):
+        dirs[:] = [x for x in dirs if not (x.startswith(".") or x.endswith("~"))]
+        out += [rel(os.path.join(d, f)) for f in fs if f.endswith(exts)]
+    return sorted((f for f in out if not is_third_party(root, f)), key=natural)
+playables = walk_ext((".playable",))
+prefetch(playables)
+holders = scenes + sorted(proj_prefabs.values()) + _so_list + playables
+part = {k: [(c, e) for c in holders for e in (file_info(c).get(k) or [])] for k in ("sr", "se", "u", "v")}
+signal_ids = {g for c, (g, *rest) in part["sr"] + part["se"] if g}
+if signal_ids:
+    w("\n## Timeline signals\n")
+    w("A timeline's signal emitters fire a signal asset; SignalReceiver components react by calling methods (saved like "
+      "button calls). `refs <signal file>` shows both sides.\n")
+    for g in sorted(signal_ids, key=lambda g: natural(assets.get(g, g))):
+        em = [f"`{os.path.basename(c)}` ({t:g}s)" for c, (gg, t) in part["se"] if gg == g]
+        rc = [f"`{c}`" + (f" › `{o}`" if o else "") + " → " + (", ".join(f"`{x}()`" for x in calls) or "nothing")
+              for c, (gg, calls, o) in part["sr"] if gg == g]
+        w(f"- `{assets.get(g, g)}`: emitted by " + (", ".join(em[:6]) or "no timeline") + "; received by "
+          + ("; ".join(rc[:6]) or "no SignalReceiver (it does nothing)"))
+ux = walk_ext((".uxml",))
+if ux or part["u"]:
+    w("\n## UI Toolkit documents\n")
+    w("Code finds elements by name or class (`root.Q<Button>(\"play\")`, `Q(className: \"menu\")`); renaming one in the "
+      ".uxml breaks that at runtime. `refs <name>` shows the code that queries it.\n")
+    for f in ux:
+        try: nm, cl = uxml_names(open(os.path.join(root, f), "rb").read())
+        except OSError: continue
+        users = [f"`{c}`" + (f" › `{o}`" if o else "") for c, (g, o) in part["u"] if assets.get(g) == f]
+        w(f"- `{f}`: " + (f"{len(nm)} named elements ({', '.join(sorted(nm)[:12])}{', ...' if len(nm) > 12 else ''})" if nm else "no named elements")
+          + (f"; classes: {', '.join(sorted(cl)[:10])}{', ...' if len(cl) > 10 else ''}" if cl else "")
+          + ("; shown by UIDocument on " + ", ".join(users[:5]) if users else ""))
+own_classes = {os.path.basename(p)[:-3] for p in proj_scripts.values()}
+graphs = {}
+for c, (cls, m) in part["v"]: graphs.setdefault(c, set()).add((cls, m))
+if graphs:
+    w("\n## Visual Scripting graphs\n")
+    w("Graphs call methods and read fields by class and member name: renaming one shows the unit as missing in the graph "
+      "(the guard blocks it; `[RenamedFrom]` keeps the graph working). `refs <Class.Member>` lists the graphs.\n")
+    for c in sorted(graphs, key=natural):
+        own = sorted(f"{a}.{b}" for a, b in graphs[c] if a in own_classes)
+        other = len(graphs[c]) - len(own)
+        w(f"- `{c}`: " + (", ".join(f"`{x}`" for x in own[:15]) + (", ..." if len(own) > 15 else "") if own else "no project members")
+          + (f" (and {other} Unity or package members)" if other else ""))
+loc = []
+for f in walk_ext((".asset",)):
+    if "Shared Data" not in os.path.basename(f): continue
+    try: t = loc_tables(open(os.path.join(root, f), "rb").read())
+    except OSError: t = None
+    if t: loc.append((f, t))
+if loc:
+    w("\n## Localization tables\n")
+    w("Code and saved fields (a `key` string on a component) find entries by table name and key; renaming one breaks "
+      "those at runtime, while components like LocalizeStringEvent keep the entry's id. `refs <key>` shows the uses.\n")
+    for f, (name, keys) in loc:
+        groups = {}
+        for k in keys: groups[k.split("/", 1)[0] if "/" in k else ""] = groups.get(k.split("/", 1)[0] if "/" in k else "", 0) + 1
+        top = sorted(((n, g) for g, n in groups.items() if g), reverse=True)[:8]
+        locales = sorted({os.path.basename(x)[len(name) + 1:-6] for x in os.listdir(os.path.dirname(os.path.join(root, f)))
+                          if x.startswith(name + "_") and x.endswith(".asset")})
+        w(f"- `{name}` (`{f}`): {len(keys)} keys" + (" (" + ", ".join(f"{g}/ {n}" for n, g in top) + ")" if top else "")
+          + (f"; locales: {', '.join(locales)}" if locales else ""))
 w("\n## Where each project script is attached\n")
 for name in sorted(used_in):
     where = used_in[name]

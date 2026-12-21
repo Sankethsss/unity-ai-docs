@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -1014,6 +1014,416 @@ HANDLERS = {"OnPointerDown": "IPointerDownHandler", "OnPointerUp": "IPointerUpHa
             "OnBeforeSerialize": "ISerializationCallbackReceiver", "OnAfterDeserialize": "ISerializationCallbackReceiver"}
 
 
+def ia_guid(p, staged=False, head=False):   # an .inputactions file's guid, from its .meta
+    return meta_guid_of(head_file(p + ".meta") if head else target_file(p + ".meta", staged) or head_file(p + ".meta"))
+
+
+def player_input_label(f, e):   # "`Assets/Main.unity` › `Player` (Send Messages)"
+    return (f"`{f}`" + (f" › `{e[4]}`" if e[4] else "") + f" ({PLAYER_INPUT_BEHAVIORS.get(e[1], 'PlayerInput')})")
+
+
+def message_receivers(s_, msg, users, idx, limit=10):
+    """Declarations of method `msg` (an On<Action> message) in project scripts attached in a scene or prefab that has
+    one of the messaging PlayerInputs `users` [(file, entry)]: those are the methods PlayerInput calls."""
+    summ = scanned(project_files()) if users else {}
+    by_path = {p: g for g, p in idx.items()}
+    where = {f: set(summ.get(f, {}).get("g", ())) for f, e in users}
+    out = []
+    for h in code_hits(s_, r"\b(?:void|IEnumerator)\s+%s\s*\(" % re.escape(msg), strings=False):
+        f = re.match(r"`([^`:]+):", h).group(1)
+        if third_party(f): continue
+        g = by_path.get(f)
+        on = [u for u, gs in where.items() if g and g in gs]
+        if g and not on: continue   # attached where no messaging PlayerInput is: not called by one
+        out.append((h, on))
+        if len(out) >= limit: break
+    return out
+
+
+# ---------------------------------------------------------------- UI Toolkit, Localization, Visual Scripting
+# code that queries a UI Toolkit element by name, or by class
+UI_NAME_CALL = r'\b(?:Q|Query)(?:<[\w.]+>)?\(\s*(?:name\s*[:=]\s*)?"(%s)"'
+UI_CLASS_CALL = (r'\b(?:Q|Query)(?:<[\w.]+>)?\((?:[^()"]*"[^"]*"\s*,\s*|\s*null\s*,\s*|[^()]*?\bclassName\s*[:=]\s*)"(%s)"')
+UI_MADE = r'(?:\.name\s*=\s*|AddToClassList\s*\(\s*|EnableInClassList\s*\(\s*)"(%s)"'   # code that makes the name or class
+# lines that use Localization by name: a table name or entry key in a string on the same line
+LOC_API = r"\b(?:GetTable|GetTableAsync|GetEntry|GetLocalizedString|GetLocalizedStringAsync|GetLocalizedAsset|GetLocalizedAssetAsync|TableReference|TableEntryReference|LocalizedString|LocalizedAsset|SetReference)\b"
+MEMBER_DECL = re.compile(r"(?:^|[;{}\]])\s*(?:(?:public|private|protected|internal|static|readonly|const|virtual|override|new|sealed|abstract|volatile)\s+)+"
+                         r"[\w<>\[\],.? ]+?\s+(\w+)\s*(?:[;={]|=>)", re.M)
+
+
+def members_of(text):
+    """{class: {member names}}: methods (methods_of) plus fields and properties declared with a modifier."""
+    out = {c: set(ms) for c, ms in methods_of(text).items()}
+    t = blank_strings(text)
+    for m in CLASS_DECL.finditer(t):
+        body = t[m.end():match_brace(t, m.end() - 1)]
+        out.setdefault(m.group(1), set()).update(x for x in MEMBER_DECL.findall(body) if x not in KEYWORDS)
+    return out
+
+
+def project_uxml(files):   # {.uxml file: (names, classes)} of the project's own UI documents
+    return {f: uxml_names(read_bytes(f)) for f in files if f.endswith(".uxml") and not third_party(f)}
+
+
+def loc_files(files):   # {shared table data .asset: (table name, keys)}
+    out = {}
+    for f in files:
+        if f.endswith(".asset") and "Shared Data" in os.path.basename(f) and not third_party(f):
+            t = loc_tables(read_bytes(f))
+            if t: out[f] = t
+    return out
+
+
+def saved_string_uses(files, value, script_ok, limit=15):
+    """Where scenes, prefabs and assets save the string `value` in a field of a component whose script passes it to
+    Localization (script_ok(script guid)), or in a PlayMaker state machine: ["`file` › `object` › Class.field"]."""
+    out = []
+    want = value.encode("utf-8")
+    for f in files:
+        if not f.endswith((".unity", ".prefab", ".asset")) or third_party(f): continue
+        data = read_bytes(f)
+        if not data or want not in data: continue
+        try: res = read_objects(data)
+        except Exception: res = None
+        if not res: continue
+        ext, objs = res
+        names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+        for pid, cid, t, v in objs:
+            if not isinstance(v, dict): continue
+            g = guid_of(v.get("m_Script"), ext)
+            fsm = fsm_of(v)
+            if not fsm and not (g and script_ok(g)): continue
+            hits = []
+            string_sites(v, "", {value}, hits)
+            if not hits: continue
+            go = v.get("m_GameObject")
+            obj = names.get(go.get("m_PathID") if isinstance(go, dict) else None, "") or v.get("m_Name", "")
+            cls = "PlayMaker state machine" if fsm else (stem(index().get(g, "")) or "?")
+            for path, _ in hits[:3]:
+                out.append(f"`{f}`" + (f" › `{obj}`" if obj else "") + f" › {cls}" + (f" › `{path}`" if path else ""))
+            if len(out) >= limit: return out
+    return out
+
+
+def ui_checks(st, staged, files, cs_touched, code):
+    problems, notes = [], []
+    ux_changed = [p for p, c in st.items() if p.endswith(".uxml") and c in "MD" and not third_party(p)]
+    now = project_uxml(files)
+    if not now and not ux_changed: return problems, notes
+    s_ = None
+    all_n = set().union(*[n for n, c in now.values()]) if now else set()
+    all_c = set().union(*[c for n, c in now.values()]) if now else set()
+    for p in sorted(ux_changed):
+        on, oc = uxml_names(head_file(p) or b"")
+        nn, nc = uxml_names(target_file(p, staged) or b"") if st[p] == "M" else (set(), set())
+        if s_ is None: s_ = code()[0]
+        for kind, gone, call in (("element name", on - nn - all_n, UI_NAME_CALL), ("class", oc - nc - all_c, UI_CLASS_CALL)):
+            added = (nn - on) if kind == "element name" else (nc - oc)
+            for n in sorted(gone):
+                if f"{p}:{n}" in accepted_now(): continue
+                if code_hits(s_, UI_MADE % re.escape(n)): continue   # code makes it itself
+                hits = code_hits(s_, call % re.escape(n))
+                if not hits: continue
+                to = next(iter(added)) if len(gone) == 1 and len(added) == 1 else None
+                problems.append(f"The {kind} `{n}` in `{p}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
+                                + ", but code still queries it by the old name (`Q` returns null, and the error comes later):\n"
+                                + "\n".join(f"    - {h}" for h in hits[:10]) + f"\n  Use the new name in the code too, or put it back. "
+                                f"If intended: `bash .ai/bin/ai-log.sh guard accept \"{p}:{n}\"`.")
+    if cs_touched and now:
+        for p in sorted(cs_touched):
+            for kind, call, have in (("element", UI_NAME_CALL, all_n), ("class", UI_CLASS_CALL, all_c)):
+                rx = call % r'[^"\n]+'
+                newl = set(re.findall(rx, strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
+                oldl = set(re.findall(rx, strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
+                for n in sorted(newl - oldl - have):
+                    if s_ is None: s_ = code()[0]
+                    if f"{p}:{n}" in accepted_now() or code_hits(s_, UI_MADE % re.escape(n)): continue
+                    notes.append(f"`{p}` queries the UI {kind} `{n}`, but no .uxml file in the project has it (a typo, or made in code?).")
+    return problems, notes
+
+
+def loc_checks(st, staged, files, code):
+    problems, notes = [], []
+    changed = [p for p, c in st.items() if p.endswith(".asset") and c in "MD" and "Shared Data" in os.path.basename(p)]
+    if not changed: return problems, notes
+    s_, d_, b_ = code()
+    idx = index()
+    loc_scripts = {g for g, pth in idx.items() if pth.endswith(".cs") and re.search(LOC_API, s_.get(pth, ""))}
+    for p in sorted(changed):
+        old = loc_tables(head_file(p))
+        if not old: continue
+        new = loc_tables(target_file(p, staged)) if st[p] == "M" else ("", [])
+        if new is None: continue
+        others = loc_files([f for f in files if f != p])
+        gone_keys = sorted(set(old[1]) - set(new[1]))
+        added = set(new[1]) - set(old[1])
+        items = [("table", old[0], new[0] if new[0] and new[0] != old[0] else None)] if old[0] != new[0] and \
+            old[0] not in {t for t, k in others.values()} else []
+        items += [("key", k, next(iter(added)) if len(gone_keys) == 1 and len(added) == 1 else None) for k in gone_keys]
+        for kind, n, to in items:
+            if not n or f"{p}:{n}" in accepted_now(): continue
+            lines = [f"    - {h}" for h in code_hits(s_, r'(?=.*' + LOC_API + r').*"' + re.escape(n) + r'"')[:10]]
+            if kind == "key":
+                lines += [f"    - {u}" for u in saved_string_uses(files, n, lambda g: g in loc_scripts)]
+            if not lines: continue
+            problems.append(f"The Localization {kind} `{n}` in `{p}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
+                            + ", but these still use the old name (the lookup fails only at runtime):\n" + "\n".join(lines[:15])
+                            + "\n  Use the new name there too, or put it back. If intended: "
+                            f"`bash .ai/bin/ai-log.sh guard accept \"{p}:{n}\"`.")
+    return problems, notes
+
+
+def vs_checks(st, staged, files, code):
+    """Visual Scripting graphs call members by name and type: a member or class renamed or removed breaks the unit."""
+    problems, notes = [], []
+    cs = [p for p, c in st.items() if p.endswith(".cs") and c in "MD" and not third_party(p)]
+    if not cs: return problems, notes
+    before = {}   # only scripts that lost a member or a class need the project's graphs
+    for p in sorted(cs):
+        old = members_of((head_file(p) or b"").decode("utf-8", "replace"))
+        new = members_of((target_file(p, staged) or b"").decode("utf-8", "replace")) if st[p] == "M" else {}
+        if any(c not in new or old[c] - new[c] for c in old): before[p] = (old, new)
+    if not before: return problems, notes
+    uses = [(f, c, m) for f, sm in scanned(files).items() for c, m in sm.get("v", ())]
+    if not uses: return problems, notes
+    s_, d_, b_ = code()
+    for p, (old, new) in sorted(before.items()):
+        for cls in old:
+            if f"{cls}" in accepted_now(): continue
+            gone_cls = cls not in new and cls not in d_
+            fam = {cls} | set(descendants(cls, b_))
+            inherited = set()
+            for a in ancestry(cls, b_):
+                if d_.get(a): inherited |= members_of(s_.get(d_[a], "")).get(a, set())
+            gone = set() if gone_cls else {m for m in old[cls] if m not in new.get(cls, set()) and m not in inherited}
+            fresh = new.get(cls, set()) - old[cls]
+            for m in sorted(gone):
+                if f"{cls}.{m}" in accepted_now(): continue
+                where = sorted({f for f, c, mm in uses if c in fam and mm == m})
+                if not where: continue
+                to = next(iter(fresh)) if len(gone) == 1 and len(fresh) == 1 else None
+                problems.append(f"`{cls}.{m}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
+                                + ", but Visual Scripting graphs use it by name (the unit shows as missing in the graph):\n"
+                                + "\n".join(f"    - `{f}`" for f in where[:10])
+                                + f"\n  Rename it back, or replace the unit in those graphs (add `[RenamedFrom(\"{m}\")]` to the new member "
+                                f"to keep them working). If intended: `bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
+            if gone_cls:
+                where = sorted({f for f, c, mm in uses if c == cls})
+                if where:
+                    problems.append(f"The class `{cls}` was renamed or removed, but Visual Scripting graphs use its members:\n"
+                                    + "\n".join(f"    - `{f}`" for f in where[:10])
+                                    + f"\n  Rename it back, or add `[RenamedFrom(\"{cls}\")]` (with its namespace) to the new class. "
+                                    f"If intended: `bash .ai/bin/ai-log.sh guard accept {cls}`.")
+    return problems, notes
+
+
+_ACCEPTED = set()
+
+
+def accepted_now(): return _ACCEPTED
+
+
+def ui_refs(q, files, src):
+    """refs for a UI Toolkit element name or class in the project's .uxml files. -> True if one has it."""
+    found = [(f, "element" if q in n else "class") for f, (n, c) in project_uxml(files).items() if q in n or q in c]
+    if not found: return False
+    print(f"What uses `{q}` (UI " + "; ".join(f"{k} in `{f}`" for f, k in found[:5]) + ")")
+    hits = code_hits(src, UI_NAME_CALL % re.escape(q)) + code_hits(src, UI_CLASS_CALL % re.escape(q))
+    made = code_hits(src, UI_MADE % re.escape(q))
+    shown = print_sections({k: v for k, v in {"Code that queries it": list(dict.fromkeys(hits)), "Code that sets it": made}.items() if v})
+    if not shown: print("\nNo code queries it by name (USS selectors may still style it).")
+    return True
+
+
+def loc_refs(q, files, src):
+    """refs for a Localization table name or entry key. -> True if a table has it."""
+    tables = loc_files(files)
+    found = [(f, "table") for f, (t, k) in tables.items() if t == q] + [(f, "key") for f, (t, k) in tables.items() if q in k]
+    if not found: return False
+    print(f"What uses `{q}` (Localization " + "; ".join(f"{k} in `{f}`" for f, k in found[:5]) + ")")
+    idx = index()
+    loc_scripts = {g for g, pth in idx.items() if pth.endswith(".cs") and re.search(LOC_API, src.get(pth, ""))}
+    secs = {"Code that names it": code_hits(src, r'(?=.*' + LOC_API + r').*"' + re.escape(q) + r'"')}
+    if any(k == "key" for f, k in found):
+        secs["Saved in scenes, prefabs and assets"] = saved_string_uses(files, q, lambda g: g in loc_scripts, limit=40)
+    if not print_sections({k: v for k, v in secs.items() if v}):
+        print("\nNothing names it in code or saved fields (components like LocalizeStringEvent keep the entry's id, which survives a rename).")
+    return True
+
+
+def project_inputs(files):   # {.inputactions file: input_actions()} of the project's own actions files
+    return {f: input_actions(read_bytes(f)) for f in files if f.endswith(".inputactions") and not third_party(f)}
+
+
+def input_paths(info):   # ["Map/Action", ...]
+    return [m + "/" + a for m, acts in (info or {}).get("maps", []) for a, _ in acts]
+
+
+def input_refs(q, files, src):
+    """refs for an input action, action map or control scheme name ("Jump", "Player/Jump", "Player", "Gamepad"):
+    printed if some .inputactions file has it. -> True if it did."""
+    found = []   # (file, kind, name as written there)
+    as_map = q.endswith("/")   # "Player/": the action map, when a file or class has the name too
+    q = q.rstrip("/") if as_map else q
+    for f, info in project_inputs(files).items():
+        for n, kind in input_names(info).items():
+            if n.lower() == q.lower() and (kind == "map" or not as_map): found.append((f, kind, n))
+    if not found: return False
+    found.sort(key=lambda x: ["map", "path", "action", "scheme"].index(x[1]) if as_map else 0)
+    what = {"action": "input action", "path": "input action", "map": "action map", "scheme": "control scheme"}
+    print(f"What uses `{q}` (" + "; ".join(f"{what[k]} in `{f}`" for f, k, n in found[:5]) + ")")
+    sections = {}
+    hits = code_hits(src, INPUT_CALL % ("(?i:" + re.escape(q) + ")"))
+    if found[0][1] in ("action", "path"):   # an action: code that names it with its map too
+        paths = sorted({n for f, k, n in found if k == "path"} |
+                       {p for f, info in project_inputs(files).items() for p in input_paths(info)
+                        if p.split("/", 1)[1].lower() == q.lower()})
+        for p in paths + sorted({n.split("/", 1)[1] for f, k, n in found if k == "path"}):   # also the bare action name
+            if p.lower() != q.lower(): hits += code_hits(src, INPUT_CALL % ("(?i:" + re.escape(p) + ")"))
+    if hits: sections["Code that finds it by name"] = list(dict.fromkeys(hits))
+    summ = scanned(files)
+    idx = index()
+    guids = {g for g, p in idx.items() if p in {f for f, k, n in found}}
+    pis = [(f, e) for f, sm in summ.items() for e in sm.get("i", ()) if e[0] in guids]
+    kind = found[0][1]
+    if kind == "map":
+        sections["PlayerInput with it as the default action map"] = [player_input_label(f, e) for f, e in pis if e[2].lower() == q.lower()]
+    elif kind == "scheme":
+        sections["PlayerInput with it as the default control scheme"] = [player_input_label(f, e) for f, e in pis if e[3].lower() == q.lower()]
+    else:
+        msg = input_message(q.split("/", 1)[-1])
+        talk = [(f, e) for f, e in pis if e[1] in (0, 1)]
+        sections[f"Methods PlayerInput calls for it (`{msg}`, Send or Broadcast Messages)"] = \
+            [h + (" (on " + ", ".join(f"`{u}`" for u in on[:3]) + ")" if on else "") for h, on in message_receivers(src, msg, talk, idx)] if talk else []
+        sections["PlayerInput components that use these actions"] = [player_input_label(f, e) for f, e in pis]
+    if not print_sections({k: v for k, v in sections.items() if v}):
+        print("\nNothing in the project's code or scenes uses it by name (generated C# classes use it through properties; "
+              "a compile error shows those).")
+    return True
+
+
+def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, accepted, code, idx):
+    """The guard's Input System checks -> (problems, notes)."""
+    problems, notes = [], []
+    if not idx: idx = index()
+    now_names = {}
+    for f, info in now_info.items(): now_names.update(input_names(info))
+    now_msgs = {}   # On<Action> -> [(file, "Map/Action")] for every action now
+    for f, info in now_info.items():
+        for m, acts in (info or {}).get("maps", []):
+            for a, _ in acts: now_msgs.setdefault(input_message(a), []).append((f, m + "/" + a))
+    _users = {}
+
+    def users(g):   # PlayerInputs that use the actions file with guid g: [(scene or prefab, entry)]
+        if g not in _users:
+            _users[g] = sorted((f, e) for f, sm in scanned(files).items() for e in sm.get("i", ()) if g and e[0] == g)
+        return _users[g]
+
+    # an .inputactions file changed or was deleted: what used the names that are gone (from every actions file)
+    for p in sorted(ia_changed):
+        old = input_actions(head_file(p))
+        if old is None: continue
+        new = input_actions(target_file(p, staged)) if st[p] == "M" else {"maps": [], "schemes": []}
+        if new is None:
+            notes.append(f"`{p}` can't be read as an actions file (JSON) any more: a merge conflict, or a hand edit gone wrong?")
+            continue
+        oldn, newn = input_names(old), input_names(new)
+        other = {}
+        for f, info in now_info.items():
+            if f != p: other.update(input_names(info))
+        have = {x.lower() for x in newn} | {x.lower() for x in other}   # the Input System ignores case in names
+        gone = {n: k for n, k in oldn.items() if n.lower() not in have}
+        if not gone: continue
+        s_, d_, b_ = code()
+        g = ia_guid(p, staged, head=st[p] == "D")
+        us = users(g)
+        old_acts = {m: {a for a, _ in acts} for m, acts in old["maps"]}
+        new_acts = {m: {a for a, _ in acts} for m, acts in new["maps"]}
+        def renamed_to(n, kind):   # one action out and one in, in the same map; or one map / scheme out and one in
+            if kind == "action":
+                for m in old_acts:
+                    if n in old_acts[m] and m in new_acts:
+                        o, a = old_acts[m] - new_acts[m], new_acts[m] - old_acts[m]
+                        if len(o) == 1 and len(a) == 1: return next(iter(a))
+            pool = {"map": (set(old_acts), set(new_acts)), "scheme": (set(old["schemes"]), set(new["schemes"]))}.get(kind)
+            if pool:
+                o, a = pool[0] - pool[1], pool[1] - pool[0]
+                if len(o) == 1 and len(a) == 1: return next(iter(a))
+            if kind == "path":
+                m, act = n.split("/", 1)
+                to_m = renamed_to(m, "map") if m not in new_acts else m
+                to_a = act if act in new_acts.get(to_m or "", ()) else renamed_to(act, "action")
+                if to_m and to_a: return f"{to_m}/{to_a}"
+            return None
+        what = {"action": "action", "path": "action", "map": "action map", "scheme": "control scheme"}
+        for n, kind in sorted(gone.items()):
+            if f"{p}:{n}" in accepted: continue
+            to = renamed_to(n, kind)
+            lines = [f"    - {h}" for h in code_hits(s_, INPUT_CALL % ("(?i:" + re.escape(n) + ")"))[:10]]
+            if kind == "map":
+                lines += [f"    - {player_input_label(f, e)}: default action map" for f, e in us if e[2].lower() == n.lower()]
+            if kind == "scheme":
+                lines += [f"    - {player_input_label(f, e)}: default control scheme" for f, e in us if e[3].lower() == n.lower()]
+            if kind == "action":
+                msg = input_message(n)
+                talk = [(f, e) for f, e in us if e[1] in (0, 1)]
+                if talk and msg not in now_msgs:
+                    for h, on in message_receivers(s_, msg, talk, idx):
+                        lines.append(f"    - {h}" + (" (on " + ", ".join(f"`{u}`" for u in on[:3]) + ")" if on else "")
+                                     + f": PlayerInput calls `{msg}` for this action" + (f"; now `{input_message(to)}`" if to else ""))
+            if not lines: continue
+            head = (f"The {what[kind]} `{n}` in `{p}` was renamed to `{to}`" if to else
+                    f"The {what[kind]} `{n}` in `{p}` was removed or renamed")
+            problems.append(head + ", but these still use the old name (the Input System only finds it at runtime, and "
+                            "PlayerInput calls On<Action> methods by name):\n" + "\n".join(lines[:15])
+                            + f"\n  Use the new name there too, or rename it back. If intended: "
+                            f"`bash .ai/bin/ai-log.sh guard accept \"{p}:{n}\"`.")
+
+    # a script lost an On<Action> method that a messaging PlayerInput in the same scene or prefab calls
+    if cs_mod and now_msgs:
+        s_, d_, b_ = code()
+        by_path = {pp: gg for gg, pp in idx.items()}
+        guid_of_ia = {f: ia_guid(f, staged) for f in now_info}
+        for f in sorted(cs_mod):
+            old = methods_of((head_file(f) or b"").decode("utf-8", "replace"))
+            new = methods_of((target_file(f, staged) or b"").decode("utf-8", "replace"))
+            for cls in old:
+                gone = [m for m in old[cls] if m.startswith("On") and m in now_msgs and m not in new.get(cls, {})]
+                if not gone: continue
+                inherited = set()
+                for a in ancestry(cls, b_):
+                    if d_.get(a): inherited |= set(methods_of(s_.get(d_[a], "")).get(a, {}))
+                fresh = [m for m in new.get(cls, {}) if m not in old[cls]]
+                g = by_path.get(f) if stem(f) == cls else None
+                for m in gone:
+                    if m in inherited or f"{cls}.{m}" in accepted: continue
+                    talk = []
+                    for iaf, path in now_msgs[m]:
+                        for uf, e in users(guid_of_ia.get(iaf)):
+                            if e[1] in (0, 1) and (not g or g in scanned(files).get(uf, {}).get("g", ())):
+                                talk.append(f"    - {player_input_label(uf, e)}: action `{path}` in `{iaf}`")
+                    if not talk: continue
+                    to = fresh[0] if len(fresh) == 1 else None
+                    problems.append(f"`{cls}.{m}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
+                                    + f", but PlayerInput calls `{m}` by name for an input action (Send or Broadcast Messages), so "
+                                    "it no longer runs:\n" + "\n".join(sorted(set(talk))[:10])
+                                    + f"\n  Name it `{m}` again (or rename the action to match). If intended: "
+                                    f"`bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
+
+    # code that now finds an action, map or control scheme by a name no actions file has
+    lower_names = {n.lower() for n in now_names}
+    if cs_touched and now_names and all(i is not None for i in now_info.values()):
+        for p in sorted(cs_touched):
+            rx = INPUT_CALL % r'[^"\n]+'
+            newl = set(re.findall(rx, strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
+            oldl = set(re.findall(rx, strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
+            for n in sorted(newl - oldl):
+                if n.lower() in lower_names or re.fullmatch(r"[0-9a-f-]{32,36}", n) or f"{p}:{n}" in accepted: continue
+                notes.append(f"`{p}` finds the input action, map or control scheme `{n}` by name, but no .inputactions file "
+                             "in the project has it (a typo?).")
+    return problems, notes
+
+
 def unity_caller(cls, member, src, decl, bases):
     """How Unity itself calls this method (by name or through an interface), or None."""
     chain = [cls] + ancestry(cls, bases)
@@ -1065,8 +1475,15 @@ def refs(args):
         elif len(hits) > 1:
             print(f"`{q}` matches {len(hits)} files; give one of these paths:"); [print(f"- `{f}`") for f in hits[:40]]; return 1
         elif q in decl: cls = q
+        elif input_refs(q, files, src) or ui_refs(q, files, src) or loc_refs(q, files, src): return 0
         else:
             print(f"Nothing named `{q}`: no asset, script or class with that name under Assets/."); return 1
+    if (target_path or cls) and not member and "/" not in q:
+        kinds = sorted({k for f, info in project_inputs(files).items() for n, k in input_names(info).items() if n.lower() == q.lower()})
+        if kinds:
+            print(f"(`{q}` is also an input " + " and ".join({"action": "action", "path": "action", "map": "action map",
+                  "scheme": "control scheme"}[k] for k in kinds) + f": `refs {q}/`" + (" for the map" if "map" in kinds else "")
+                  + (f", `refs <Map>/{q}` for the action" if "action" in kinds else "") + ".)")
     if target_path and target_path.endswith(".cs"):
         c = stem(target_path)
         cls = c if c in decl or not decl else (next((k for k, f in decl.items() if f == target_path), c))
@@ -1096,6 +1513,20 @@ def refs(args):
     if guid: print(f"guid `{guid}`")
 
     sections = find_uses(files, src, decl, guids, family, cls, member, target_path, guid)
+    summ_all = None
+    if cls:   # Visual Scripting graphs name members by class and member name
+        summ_all = scanned(files)
+        fam = {c for c, _ in family}
+        g_ = sorted({f + (f" (`{c}.{m}`)" if not member else "") for f, sm in summ_all.items() for c, m in sm.get("v", ())
+                     if c in fam and (not member or m == member)})
+        if g_: sections["Visual Scripting graphs"] = g_
+    if target_path and target_path.endswith(".signal") and guid:   # a Timeline signal: who fires it, what it calls
+        summ_all = summ_all or scanned(files)
+        em = [f"`{f}` at {t:g}s" for f, sm in summ_all.items() for g, t in sm.get("se", ()) if g == guid]
+        rc = [f"`{f}`" + (f" › `{o}`" if o else "") + ": " + (", ".join(f"`{c}()`" for c in calls) or "no method")
+              for f, sm in summ_all.items() for g, calls, o in sm.get("sr", ()) if g == guid]
+        if em: sections["Timelines that emit it"] = em
+        if rc: sections["Signal receivers and the methods they call"] = rc
 
     if member:
         chain = [cls] + ancestry(cls, bases)
@@ -1104,6 +1535,16 @@ def refs(args):
             print(f"\nNote: `{cls}` and its base classes in the project don't declare `{member}` (check the name; "
                   "it may come from a Unity or package base class).")
     caller = unity_caller(cls, member, src, decl, bases) if member else None
+    if member and member.startswith("On"):   # an On<Action> message that a PlayerInput sends
+        acts = [(f, path) for f, info in project_inputs(files).items() for path in input_paths(info) if input_message(path.split("/", 1)[1]) == member]
+        if acts:
+            pis = [(f, e) for f, sm in scanned(files).items() for e in sm.get("i", ()) if e[1] in (0, 1)
+                   and (not guid or guid in sm.get("g", ()))]
+            caller = ((caller + "\n") if caller else "") + (
+                f"PlayerInput calls `{member}` by name for the input action " + ", ".join(f"`{p}` (`{f}`)" for f, p in acts[:3])
+                + " when set to Send or Broadcast Messages" + (": " + ", ".join(player_input_label(f, e) for f, e in pis[:5]) if pis else
+                                                                " (no such PlayerInput on an object with this script found)")
+                + ". Renaming the method or the action stops the call.")
     if caller: print("\n" + caller)
     shown = print_sections(sections)
     if not shown and caller:
@@ -1194,6 +1635,11 @@ def res_key(p):   # Assets/.../Resources/UI/Icon.png -> "UI/Icon" (the path Reso
 # Code that names an Animator parameter or state, or a method, in a string
 ANIM_CALL = (r'\b(?:SetTrigger|ResetTrigger|SetBool|GetBool|SetFloat|GetFloat|SetInteger|GetInteger|StringToHash|Play|'
              r'PlayInFixedTime|CrossFade|CrossFadeInFixedTime|GetLayerIndex)\s*\(\s*"(%s)"')
+# code that finds an Input System action, map or control scheme by name: FindAction("Jump"), actions["Player/Jump"],
+# SwitchCurrentActionMap("UI"), FindControlScheme("Gamepad"); indexers only on names that say they hold actions
+# (a dictionary called boneMap isn't one)
+INPUT_CALL = (r'(?:\b(?:FindAction|FindActionMap|SwitchCurrentActionMap|FindControlScheme|SwitchCurrentControlScheme)\s*\(\s*'
+              r'|\b\w*(?:[Aa]ctions|[Aa]ction[Mm]ap|[Aa]ction[Aa]sset|[Cc]ontrols)\s*\[\s*)"(%s)"')   # not any *Map[""]
 STRING_CALL = (r'\b(?:Invoke|InvokeRepeating|CancelInvoke|IsInvoking|SendMessage|SendMessageUpwards|BroadcastMessage|'
                r'StartCoroutine|StopCoroutine)\s*\(\s*"%s"')
 
@@ -1801,6 +2247,29 @@ def analyse_guard(staged=False):
             for n in sorted(fresh_l - names_all):
                 notes.append(f"`{p}` uses Animator parameter or state `{n}` by name, but no controller in the project has it "
                              "(a typo, or a controller from a package?).")
+
+    # ---- the Input System: names that code and PlayerInput use, gone from .inputactions files; On<Action> methods
+    ia_changed = [p for p, c in st.items() if p.endswith(".inputactions") and c in "MD"]
+    cs_mod = [p for p, c in st.items() if c == "M" and p.endswith(".cs") and not third_party(p)]
+    if ia_changed or cs_touched:
+        if not files: files = project_files()
+        ia_files = [f for f in files if f.endswith(".inputactions") and not third_party(f)]
+        now_info = {f: input_actions(target_file(f, staged) if f in st else read_bytes(f)) for f in ia_files}
+        if ia_files or ia_changed:
+            problems_, notes_ = input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, accepted, code, idx)
+            problems += problems_; notes += notes_
+
+    # ---- UI Toolkit element names and classes, Localization tables and keys, Visual Scripting members
+    _ACCEPTED.clear(); _ACCEPTED.update(accepted)
+    if any(p.endswith(".uxml") for p in st) or cs_touched:
+        if not files: files = project_files()
+        problems_, notes_ = ui_checks(st, staged, files, cs_touched, code); problems += problems_; notes += notes_
+    if any(p.endswith(".asset") and "Shared Data" in os.path.basename(p) for p in st):
+        if not files: files = project_files()
+        problems_, notes_ = loc_checks(st, staged, files, code); problems += problems_; notes += notes_
+    if any(p.endswith(".cs") and c in "MD" for p, c in st.items()):
+        if not files: files = project_files()
+        problems_, notes_ = vs_checks(st, staged, files, code); problems += problems_; notes += notes_
 
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
     cs_any = [p for p, c in st.items() if p.endswith(".cs")]

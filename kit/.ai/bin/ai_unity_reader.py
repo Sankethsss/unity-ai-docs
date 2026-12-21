@@ -744,6 +744,192 @@ def is_pptr(v):
     return isinstance(v, dict) and "m_PathID" in v and "m_FileID" in v and len(v) <= 3
 
 
+# ---------------------------------------------------------------- the Input System
+# An .inputactions file is JSON: maps of actions, their bindings, and control schemes. Code finds actions and maps by
+# name ("Jump", "Player/Jump", "Player"); PlayerInput keeps its default map and control scheme by name, and with
+# "Send Messages" or "Broadcast Messages" it calls On<Action> on the object's scripts (On + the action's name as a type
+# name). Renaming an action keeps its id, so references to it survive, but none of those names do.
+PLAYER_INPUT_BEHAVIORS = {0: "Send Messages", 1: "Broadcast Messages", 2: "Invoke Unity Events", 3: "Invoke C# Events"}
+
+
+def input_actions(data):
+    """-> {"maps": [(map name, [(action name, type)])], "schemes": [control scheme names]}, or None if unreadable."""
+    if not data: return None
+    try:
+        j = json.loads(to_utf8(data).decode("utf-8", "replace") if isinstance(data, bytes) else data)
+    except ValueError:
+        return None
+    if not isinstance(j, dict) or not isinstance(j.get("maps", []), list): return None
+    maps = []
+    for m in j.get("maps") or []:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str): continue
+        acts = [(a["name"], str(a.get("type") or "")) for a in m.get("actions") or []
+                if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]]
+        maps.append((m["name"], acts))
+    schemes = [c["name"] for c in j.get("controlSchemes") or [] if isinstance(c, dict) and isinstance(c.get("name"), str)]
+    return {"maps": maps, "schemes": schemes}
+
+
+def input_names(info):
+    """{name: kind} code can find in an .inputactions file: "action" (Jump), "path" (Player/Jump), "map", "scheme"."""
+    out = {}
+    if not info: return out
+    for s in info["schemes"]: out[s] = "scheme"
+    for m, acts in info["maps"]:
+        for a, _ in acts:
+            out.setdefault(a, "action"); out[m + "/" + a] = "path"
+    for m, _ in info["maps"]: out[m] = "map"
+    return out
+
+
+def input_message(action):
+    """The method PlayerInput calls for an action with Send or Broadcast Messages: "On" + the name as the Input System
+    makes a C# type name of it (a leading digit gets "_", only letters, digits and _ are kept, the first letter is
+    capitalised): "Jump" -> OnJump, "Primary Fire" -> OnPrimaryFire, "primary fire" -> OnPrimaryfire."""
+    n = "_" + action if action[:1].isdigit() else action
+    n = "".join(c for c in n if c.isalnum() or c == "_")
+    if n[:1].islower(): n = n[0].upper() + n[1:]
+    return "On" + n
+
+
+def player_inputs(data):
+    """[[actions asset guid or "", behavior number, default map, default control scheme, object name]] of the PlayerInput
+    components in a scene or prefab (text or binary): components with its fields, whatever their script guid."""
+    if not data or b"m_NotificationBehavior" not in data: return []
+    try: res = read_objects(data)
+    except Exception: res = None
+    if not res: return []
+    ext, objs = res
+    names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+    out = []
+    for pid, cid, t, v in objs:
+        if not isinstance(v, dict) or "m_NotificationBehavior" not in v or "m_Actions" not in v: continue
+        go = v.get("m_GameObject")
+        b = v.get("m_NotificationBehavior")
+        out.append([guid_of(v.get("m_Actions"), ext) or "", b if isinstance(b, int) else -1,
+                    str(v.get("m_DefaultActionMap") or ""), str(v.get("m_DefaultControlScheme") or ""),
+                    str(names.get(go.get("m_PathID") if isinstance(go, dict) else None, "") or "")])
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- Timeline signals
+def _short_cls(t):   # "Game.Fx+Inner, Assembly-CSharp" -> "Inner"
+    return re.split(r"[.+]", str(t or "").split(",")[0].strip())[-1]
+
+
+def _calls(ev):   # ["Class.Method"] of one UnityEvent's saved calls
+    pc = ev.get("m_PersistentCalls") if isinstance(ev, dict) else None
+    out = []
+    for c in (pc or {}).get("m_Calls") or [] if isinstance(pc, dict) else []:
+        if isinstance(c, dict) and c.get("m_MethodName"):
+            out.append((_short_cls(c.get("m_TargetAssemblyTypeName")) or "?") + "." + str(c["m_MethodName"]))
+    return out
+
+
+def signal_parts(data, objs=None):
+    """-> ([[signal guid, ["Class.Method"], object name]] of SignalReceiver reactions, [[signal guid, time]] of the
+    SignalEmitter markers in a timeline). Read by their fields, text or binary."""
+    if not data or (b"m_Signals" not in data and b"m_EmitOnce" not in data): return [], []
+    try: res = objs or read_objects(data)
+    except Exception: res = None
+    if not res: return [], []
+    ext, objs = res
+    names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+    recv, emit = [], []
+    for pid, cid, t, v in objs:
+        if not isinstance(v, dict): continue
+        ev = v.get("m_Events")
+        if isinstance(ev, dict) and isinstance(ev.get("m_Signals"), list):
+            go = v.get("m_GameObject")
+            obj = str(names.get(go.get("m_PathID") if isinstance(go, dict) else None, "") or "")
+            evs = ev.get("m_Events") if isinstance(ev.get("m_Events"), list) else []
+            for i, sig in enumerate(ev["m_Signals"]):
+                recv.append([guid_of(sig, ext) or "", _calls(evs[i]) if i < len(evs) else [], obj])
+        if "m_EmitOnce" in v and "m_Asset" in v and "m_Time" in v:
+            t_ = v.get("m_Time")
+            emit.append([guid_of(v.get("m_Asset"), ext) or "", round(t_, 3) if isinstance(t_, (int, float)) else 0])
+    return sorted(recv), sorted(emit)
+
+
+# ---------------------------------------------------------------- UI Toolkit
+_UXML_TAG = re.compile(r"<([A-Za-z_][\w:.]*)\b([^<>]*?)/?>", re.S)
+_UXML_ATTR = re.compile(r"\b(name|class)\s*=\s*\"([^\"]*)\"")
+
+
+def uxml_names(data):
+    """-> (element names, class names) in a .uxml file (Q("name") and Q(className: "c") find these). Templates and
+    styles aren't elements."""
+    text = to_utf8(data).decode("utf-8", "replace") if isinstance(data, bytes) else (data or "")
+    names, classes = set(), set()
+    for tag, attrs in _UXML_TAG.findall(text):
+        if tag.split(":")[-1].split(".")[-1] in ("Template", "Style", "UXML", "AttributeOverrides"): continue
+        for k, v in _UXML_ATTR.findall(attrs):
+            if k == "name" and v: names.add(v)
+            elif k == "class": classes |= set(v.split())
+    return names, classes
+
+
+def ui_documents(data, objs=None):
+    """[[.uxml guid, object name]] of the UIDocument components in a scene or prefab."""
+    if not data or b"m_PanelSettings" not in data: return []
+    try: res = objs or read_objects(data)
+    except Exception: res = None
+    if not res: return []
+    ext, objs = res
+    names = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+    out = []
+    for pid, cid, t, v in objs:
+        if isinstance(v, dict) and "m_PanelSettings" in v and "m_SourceAsset" in v:
+            go = v.get("m_GameObject")
+            out.append([guid_of(v.get("m_SourceAsset"), ext) or "",
+                        str(names.get(go.get("m_PathID") if isinstance(go, dict) else None, "") or "")])
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- Visual Scripting
+_VS_MEMBER = re.compile(rb'"member"\s*:\s*\{')
+
+
+def graph_members(data):
+    """[[class, member]] that Visual Scripting graphs saved in this file (script and state graph assets, or graphs
+    embedded in a scene or prefab) call or read: each unit's "member" (name and target type, saved as JSON)."""
+    if not data or b'"member"' not in data: return []
+    out = set()
+    for m in _VS_MEMBER.finditer(data):
+        i, depth, j = m.end() - 1, 0, m.end() - 1
+        while j < len(data) and j - i < 4000:
+            c = data[j:j + 1]
+            if c == b"{": depth += 1
+            elif c == b"}":
+                depth -= 1
+                if depth == 0: break
+            elif c == b'"':   # skip a JSON string
+                j += 1
+                while j < len(data) and data[j:j + 1] != b'"':
+                    j += 2 if data[j:j + 1] == b"\\" else 1
+            j += 1
+        try: d = json.loads(data[i:j + 1].decode("utf-8", "replace").replace("''", "'"))
+        except ValueError: continue
+        if isinstance(d, dict) and isinstance(d.get("name"), str) and d["name"]:
+            t = d.get("targetType") or d.get("targetTypeName") or ""
+            if isinstance(t, str) and t: out.add((_short_cls(t), d["name"]))
+    return sorted([list(x) for x in out])
+
+
+# ---------------------------------------------------------------- Localization string and asset tables
+def loc_tables(data):
+    """-> (table collection name, [keys]) of a Localization table's shared data asset, or None."""
+    if not data or b"m_TableCollectionName" not in data: return None
+    try: res = read_objects(data)
+    except Exception: res = None
+    if not res: return None
+    for pid, cid, t, v in res[1]:
+        if isinstance(v, dict) and "m_TableCollectionName" in v and isinstance(v.get("m_Entries"), list):
+            keys = [str(e.get("m_Key")) for e in v["m_Entries"] if isinstance(e, dict) and e.get("m_Key") not in (None, "")]
+            return str(v.get("m_TableCollectionName") or ""), keys
+    return None
+
+
 # ---------------------------------------------------------------- every asset's guid
 _assets = {}
 
@@ -1098,7 +1284,7 @@ class Prefetch:
 
 
 # ---------------------------------------------------------------- what each scene, prefab and asset refers to
-SCAN_VERSION = 4
+SCAN_VERSION = 5   # 5: PlayerInput ("i"), signal receivers and emitters ("sr", "se"), UIDocuments ("u"), graph members ("v")
 _GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")   # what hex_guids() finds, faster
 _NOT_HEX = bytes(c if c in b"0123456789abcdef" else 32 for c in range(256))
 
@@ -1157,6 +1343,16 @@ def summarize(data, is_meta=False):
         for pid, cid, typ, v in objs: walk(v)
     out = {k: sorted(v) for k, v in (("g", g), ("m", m), ("t", t), ("r", r), ("p", pm)) if v}
     if own: out["o"] = own
+    if not is_meta:
+        pi = player_inputs(data)
+        if pi: out["i"] = pi
+        recv, emit = signal_parts(data)
+        if recv: out["sr"] = recv
+        if emit: out["se"] = emit
+        ud = ui_documents(data)
+        if ud: out["u"] = ud
+        vs = graph_members(data)
+        if vs: out["v"] = vs
     return out
 
 

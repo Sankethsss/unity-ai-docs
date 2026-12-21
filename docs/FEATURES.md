@@ -185,6 +185,19 @@ For projects built with PlayMaker (visual scripting), whose logic lives in state
 - `refs <action class>` lists the state machines and states that use a PlayMaker action;
 - the guard blocks renaming or deleting an action class that state machines use, and renaming a GameObject that a `FindChild` / `GetChild` action names.
 
+## 11c. Input System actions
+For projects that use the Input System. An `.inputactions` file holds maps of actions and control schemes. Code finds them by name (`FindAction("Jump")`, `actions["Player/Jump"]`, `SwitchCurrentActionMap("UI")`). A PlayerInput component keeps its default map and control scheme by name, and when set to Send or Broadcast Messages it calls `On<Action>` methods (`OnJump`, `OnMove`) on its object's scripts. Renaming an action keeps its id, so references to the asset survive, but none of those names do. The kit:
+- lists each actions file (maps, actions, control schemes) and each PlayerInput (its actions, how it notifies, the `On<Action>` methods it sends, its default map and scheme) in `unity-facts.md`;
+- `refs <action>` (or `refs <Map>/<Action>`, `refs <Map>/`, `refs <scheme>`) lists the code that finds it by name, the PlayerInput components that use it, and the methods PlayerInput calls for it; `refs <Class>.On<Action>` says which PlayerInput calls that method;
+- the guard blocks the renames that break these silently. Names are compared without regard to case, as the Input System does.
+
+## 11d. Timeline signals, UI Toolkit, Localization and Visual Scripting
+Four more places where Unity finds things by name at runtime:
+- **Timeline signals:** a timeline's signal emitters fire a signal asset, and SignalReceiver components call methods for it (saved like button calls, so the guard already blocks renaming such a method or deleting a signal that is still used). `unity-facts.md` lists each signal with the timelines that emit it (and when) and the methods its receivers call; `refs <file>.signal` shows both sides.
+- **UI Toolkit:** code finds elements by name or class (`root.Q<Button>("play")`, `Query(className: "menu")`, `Q<Label>(name: "title")`). The guard blocks renaming or removing an element name or class in a `.uxml` file while code still queries it (unless the code sets that name or class itself), and notes new code that queries a name no `.uxml` has. The facts list each UI document's named elements and classes and the UIDocument components that show it; `refs <name>` shows the code that queries it.
+- **Localization:** code loads tables by name (`GetTable("UI Text")`) and looks entries up by key, often from a `key` string field saved on a component. The guard blocks renaming or removing a key while a component whose script uses Localization (or a PlayMaker state machine) saves it, or code names it, and renaming a table that code loads by name. The facts list each table with its key count, key groups and locales; `refs <key>` shows every saved use. (Localize String Event and other components keep the entry's id, which survives a rename.)
+- **Visual Scripting:** graphs (script and state graph assets, or graphs embedded in scenes and prefabs) call methods and read fields and properties by class and member name. The guard blocks renaming or removing a member or class that a graph uses (`[RenamedFrom]` keeps the graph working); the facts list each graph with the project members it uses; `refs <Class.Member>` and `refs <Class>` list the graphs.
+
 ## 12. Guard: references a change breaks
 ```bash
 bash .ai/bin/ai-log.sh guard
@@ -206,6 +219,11 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A PlayMaker action class renamed or deleted while state machines use it | Rename it back, or replace the action in PlayMaker |
 | An asset under `Resources/` moved or renamed (the guid survives, but `Resources.Load("old/path")` and paths built from the folder name don't) | Change the path in the code |
 | An Animator parameter, layer or state removed or renamed (text or binary controller, sub-state machines and full paths included) while code uses it by name (`SetTrigger("…")`, `Play("Base Layer.Idle")`, `StringToHash`, a string constant) | Rename it in the code too |
+| An Input System action, action map or control scheme renamed or removed while code finds it by name, a PlayerInput has it as its default map or scheme, or (Send or Broadcast Messages) a script on that PlayerInput's scene or prefab has its `On<Action>` method | Use the new name there too (the message gives the new `On<Action>` name) |
+| An `On<Action>` method renamed or removed while a PlayerInput in the same scene or prefab calls it | Name it `On<Action>` again, or rename the action to match |
+| A UI Toolkit element name or class renamed or removed in a `.uxml` while code queries it (`Q`, `Query`) | Use the new name in the code too |
+| A Localization key renamed or removed while a component saves it or code names it; a table renamed while code loads it by name | Use the new name there too |
+| A method, field, property or class renamed or removed while Visual Scripting graphs use it | Rename it back, or add `[RenamedFrom("Old")]` |
 | A class renamed or moved to another namespace while `[SerializeReference]` data names it (text or binary; nested classes, several or file-scoped namespaces) | `[MovedFrom(...)]` on the class (the message gives it) |
 | A new file or folder whose `.meta` exists but isn't in the commit | `git add` the `.meta` |
 

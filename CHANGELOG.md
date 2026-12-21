@@ -6,6 +6,36 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.24.0 (2026-12-21)
+
+Five Unity features the kit didn't see before: the Input System, Timeline signals, UI Toolkit, Localization and Visual Scripting.
+
+**Input System support.** Code finds Input System actions, maps and control schemes by name, and PlayerInput calls `On<Action>` methods by name. Renaming an action keeps its id, so references to the asset survive, but every one of those names breaks without a compile error. The kit now sees them.
+
+- **The guard** blocks an action, action map or control scheme renamed or removed in an `.inputactions` file while any of these still uses the old name:
+  - code that finds it by name: `FindAction("Jump")`, `actions["Player/Jump"]`, `SwitchCurrentActionMap("UI")`, `FindControlScheme("Gamepad")`;
+  - a PlayerInput that has it as its default action map or control scheme;
+  - for an action, the `On<Action>` method that a PlayerInput set to Send or Broadcast Messages calls on a script in the same scene or prefab. The message gives the new method name, and a detected rename is named.
+- **The guard** also blocks an `On<Action>` method renamed or removed while a messaging PlayerInput in the same scene or prefab calls it. A script attached where no such PlayerInput is can rename its `OnJump` freely.
+- **A note** when new code finds an action, map or scheme by a name no `.inputactions` file has (a typo).
+- **The facts** get an "Input actions" section: each actions file's maps, actions and control schemes, and each PlayerInput with its actions file, how it notifies (with the `On<Action>` methods it sends), and its default map and scheme.
+- **`refs`** answers for an action (`refs Jump`, `refs Player/Jump`), a map (`refs Player/`) or a control scheme: the code that finds it by name, the PlayerInput components that use it, and the methods PlayerInput calls for it. `refs Hero.OnJump` says that PlayerInput calls it. When a script or file has the same name, `refs` shows that one and says how to ask for the input name.
+- Names are compared without regard to case, as the Input System does, so changing only the case passes. Indexers count only on variables named like actions (`actions`, `actionMap`, `actionAsset`, `controls`): a dictionary such as `boneMap["parent"]` is not taken for an action. Across 21 projects' code, the pattern matches nothing that isn't an Input System lookup.
+- **Not tested on a binary scene with a PlayerInput** (no project here has one): PlayerInput is read through the same reader as other binary components.
+
+**Timeline signals, UI Toolkit, Localization and Visual Scripting.** Four more places where Unity finds things by name at runtime.
+
+- **UI Toolkit:** the guard blocks renaming or removing an element name or class in a `.uxml` file while code queries it (`Q<Button>("play")`, `Query(className: "menu")`, `Q<Label>(name: "title")`), unless the code sets that name or class itself; a detected rename is named. New code that queries a name no `.uxml` has gets a note. The facts list each UI document's named elements and classes, and the UIDocument components that show it. `refs <name>` shows the code that queries it.
+- **Localization:** the guard blocks renaming or removing a table entry's key while a component saves it in a string field (when the component's script uses Localization) or a PlayMaker state machine has it, or code names it next to a Localization call; and renaming a table that code loads by name. The facts list each table with its key count, key groups (`Menu/ 12`) and locales. `refs <key>` lists every saved use. On a real project, renaming one key in a 335-key table was caught in six prefabs in 0.5 s.
+- **Visual Scripting:** the guard blocks renaming or removing a method, field, property or class that a graph uses (graph assets, and graphs embedded in scenes and prefabs; the units are read from the saved JSON). The message suggests `[RenamedFrom]`. The facts list each graph with the project members it uses; `refs <Class.Member>` and `refs <Class>` list the graphs.
+- **Timeline signals:** the facts list each signal with the timelines that emit it (and when) and the methods its SignalReceivers call; `refs <file>.signal` shows both. Renaming such a method, or deleting a signal still in use, was already blocked (saved calls and guids); tests now confirm it.
+- **Not tried on real files:** no project here uses Timeline signals or Visual Scripting; those are tested with files written in Unity's format. UI Toolkit was checked against a real plug-in's `.uxml` and code, and Localization against a real project's tables and prefabs.
+- The Stop hook takes the same time as before: the extra checks read the project's graphs only when a script lost a member, and the tables only when a table changed.
+
+**Upgrade note:** the scan and facts caches in `.ai/.state/` are rebuilt once after the upgrade (they now record PlayerInput components, signals, UI documents and graph members); the first `refs`, guard or facts run takes a little longer.
+
+---
+
 ## 0.23.0 (2026-12-18)
 
 Three improvements found by upgrading a 41-scene project to v0.22.0, and faster first runs of `refs` and the facts.
