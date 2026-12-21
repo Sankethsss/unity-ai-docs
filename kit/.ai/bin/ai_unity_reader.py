@@ -930,6 +930,50 @@ def loc_tables(data):
     return None
 
 
+# ---------------------------------------------------------------- names kept in settings: Addressables, tags and layers
+BUILTIN_TAGS = {"Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController"}
+
+
+def addr_entries(data):
+    """[(asset guid, address, [labels])] of an Addressables group asset, or None if it isn't one."""
+    if not data or b"m_SerializeEntries" not in data: return None
+    try: res = read_objects(data)
+    except Exception: res = None
+    if not res: return None
+    for pid, cid, t, v in res[1]:
+        if isinstance(v, dict) and isinstance(v.get("m_SerializeEntries"), list):
+            return [(str(e.get("m_GUID") or ""), str(e.get("m_Address") or ""),
+                     [str(l) for l in e.get("m_SerializedLabels") or [] if l not in (None, "")])
+                    for e in v["m_SerializeEntries"] if isinstance(e, dict)]
+    return None
+
+
+def addr_label_table(data):
+    """The labels defined in AddressableAssetSettings (m_LabelTable), or None."""
+    if not data or b"m_LabelTable" not in data: return None
+    try: res = read_objects(data)
+    except Exception: res = None
+    for pid, cid, t, v in (res or ([], []))[1]:
+        if isinstance(v, dict) and isinstance(v.get("m_LabelTable"), dict):
+            return [str(l) for l in v["m_LabelTable"].get("m_LabelNames") or [] if l not in (None, "")]
+    return None
+
+
+def tag_manager(data):
+    """{"tags": [...], "layers": [32 names, "" for unnamed], "sorting": [(name, uniqueID)]} of
+    ProjectSettings/TagManager.asset, or None."""
+    if not data: return None
+    try: res = read_objects(data)
+    except Exception: res = None
+    for pid, cid, t, v in (res or ([], []))[1]:
+        if isinstance(v, dict) and ("tags" in v or "layers" in v):
+            tags = [str(x) for x in v.get("tags") or [] if x not in (None, "")]
+            layers = ["" if x is None else str(x) for x in v.get("layers") or []]
+            sorting = [(str(x.get("name") or ""), x.get("uniqueID")) for x in v.get("m_SortingLayers") or [] if isinstance(x, dict)]
+            return {"tags": tags, "layers": layers, "sorting": sorting}
+    return None
+
+
 # ---------------------------------------------------------------- every asset's guid
 _assets = {}
 

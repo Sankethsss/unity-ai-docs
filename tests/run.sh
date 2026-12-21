@@ -3346,6 +3346,165 @@ YAML
   has  "...and the method its receiver calls"           "$out" '`Assets/Scenes/Show.unity` › `FxRoot`: `Fx.Explode()`'
 fi
 
+# ---------------------------------------------------------------- names from settings: scenes loaded by name, Addressables
+# addresses and labels, tags, layers and sorting layers
+
+section "settingnames"
+if ! skip; then
+  P=$(new_project settingnames)
+  mkdir -p "$P/Assets/Levels" "$P/Assets/AddressableAssetsData/AssetGroups" "$P/Assets/Enemies" "$P/Assets/Prefabs"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  for n in Forest Cave; do printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Root\n  m_TagString: Untagged\n  m_Layer: 0\n' > "$P/Assets/Levels/$n.unity"; done
+  meta Assets/Levels/Forest.unity 0000000000000000000000000000a101; meta Assets/Levels/Cave.unity 0000000000000000000000000000a102
+  printf '%%YAML 1.1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Levels/Forest.unity\n    guid: 0000000000000000000000000000a101\n  - enabled: 1\n    path: Assets/Levels/Cave.unity\n    guid: 0000000000000000000000000000a102\n' > "$P/ProjectSettings/EditorBuildSettings.asset"
+  cat > "$P/ProjectSettings/TagManager.asset" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!78 &1
+TagManager:
+  serializedVersion: 2
+  tags:
+  - Enemy
+  - Coin
+  layers:
+  - Default
+  - TransparentFX
+  - Ignore Raycast
+  - 
+  - Water
+  - UI
+  - 
+  - 
+  - Ground
+  - Hazard
+  m_SortingLayers:
+  - name: Default
+    uniqueID: 0
+    locked: 0
+  - name: Foreground
+    uniqueID: 3021
+    locked: 0
+YAML
+  printf 'using UnityEngine;\npublic class Boss : MonoBehaviour { }\n' > "$P/Assets/Enemies/Boss.cs"; meta Assets/Enemies/Boss.cs 0000000000000000000000000000a201
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Boss\n  m_TagString: Enemy\n  m_Layer: 9\n' > "$P/Assets/Enemies/Boss.prefab"; meta Assets/Enemies/Boss.prefab 0000000000000000000000000000a202
+  cat > "$P/Assets/AddressableAssetsData/AssetGroups/Enemies.asset" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_Name: Enemies
+  m_GroupName: Enemies
+  m_SerializeEntries:
+  - m_GUID: 0000000000000000000000000000a202
+    m_Address: Enemies/Boss
+    m_ReadOnly: 0
+    m_SerializedLabels:
+    - bosses
+    FlaggedDuringContentUpdateRestriction: 0
+  - m_GUID: 0000000000000000000000000000a102
+    m_Address: CaveScene
+    m_ReadOnly: 0
+    m_SerializedLabels: []
+    FlaggedDuringContentUpdateRestriction: 0
+YAML
+  meta Assets/AddressableAssetsData/AssetGroups/Enemies.asset 0000000000000000000000000000a301
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Spawner\n  m_TagString: Untagged\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000a103, type: 3}\n  waveLabel:\n    m_LabelString: bosses\n' > "$P/Assets/Prefabs/Spawner.prefab"
+  meta Assets/Prefabs/Spawner.prefab 0000000000000000000000000000a302
+  cat > "$P/Assets/Scripts/Flow.cs" <<'CS'
+using UnityEngine;
+using UnityEngine.SceneManagement;
+using UnityEngine.AddressableAssets;
+public class Flow : MonoBehaviour {
+    void Next() { SceneManager.LoadScene("Forest"); }
+    void Back() { SceneManager.LoadSceneAsync("Assets/Levels/Cave.unity"); }
+    void Spawn() { Addressables.InstantiateAsync("Enemies/Boss"); Addressables.LoadAssetsAsync<GameObject>("bosses", null); Addressables.LoadSceneAsync("CaveScene"); }
+    void OnTriggerEnter(Collider c) {
+        if (c.CompareTag("Enemy")) { }
+        int mask = LayerMask.GetMask("Ground", "Hazard");
+        GetComponent<SpriteRenderer>().sortingLayerName = "Foreground";
+    }
+}
+CS
+  meta Assets/Scripts/Flow.cs 0000000000000000000000000000a103
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  TM="$P/ProjectSettings/TagManager.asset"; GR="$P/Assets/AddressableAssetsData/AssetGroups/Enemies.asset"
+  equals "settings: the project starts clean"           "$(cli "$P" guard | head -n1)" "OK"
+
+  # ---- scenes
+  ( cd "$P" && git mv Assets/Levels/Forest.unity Assets/Levels/Woods.unity && git mv Assets/Levels/Forest.unity.meta Assets/Levels/Woods.unity.meta )
+  out="$(cli "$P" guard)"
+  has  "scenes: renamed while code loads it by name"    "$out" 'The scene `Assets/Levels/Forest.unity` was renamed to `Assets/Levels/Woods.unity`'
+  has  "...the line that loads it"                      "$out" 'SceneManager.LoadScene("Forest")'
+  ( cd "$P" && git reset -q --hard )
+  ( cd "$P" && git mv Assets/Levels Assets/Maps )
+  out="$(cli "$P" guard)"
+  has  "scenes: a folder moved while code loads a scene by path" "$out" 'SceneManager.LoadSceneAsync("Assets/Levels/Cave.unity")'
+  hasnt "...not a scene loaded by name only"            "$out" 'LoadScene("Forest")'
+  hasnt "...not Addressables, which loads by address"   "$out" 'LoadSceneAsync("CaveScene")'
+  ( cd "$P" && git reset -q --hard )
+  ( cd "$P" && mkdir -p Assets/Other && git mv Assets/Levels/Cave.unity Assets/Other/Cave.unity && git mv Assets/Levels/Cave.unity.meta Assets/Other/Cave.unity.meta )
+  perl -pi -e 's/Assets\/Levels\/Cave.unity/Assets\/Other\/Cave.unity/' "$P/Assets/Scripts/Flow.cs"
+  equals "scenes: moved, with the code updated: passes" "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git reset -q --hard && git clean -qfd Assets )
+
+  # ---- Addressables
+  perl -pi -e 's/m_Address: Enemies\/Boss/m_Address: Enemies\/BigBoss/' "$GR"
+  out="$(cli "$P" guard)"
+  has  "addressables: an address code loads, renamed"   "$out" 'The Addressables address `Enemies/Boss` was renamed to `Enemies/BigBoss`'
+  has  "...the line that loads it"                      "$out" 'Addressables.InstantiateAsync("Enemies/Boss")'
+  ( cd "$P" && git checkout -q -- . )
+  perl -0pi -e 's/    m_SerializedLabels:\n    - bosses\n/    m_SerializedLabels: []\n/' "$GR"
+  out="$(cli "$P" guard)"
+  has  "addressables: a label code loads, removed"      "$out" 'The Addressables label `bosses` was removed or renamed'
+  has  "...and an AssetLabelReference that saves it"    "$out" '`Assets/Prefabs/Spawner.prefab` (an AssetLabelReference field)'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/m_Address: CaveScene/m_Address: Cave/' "$GR"
+  has  "addressables: a scene address, renamed"         "$(cli "$P" guard)" 'The Addressables address `CaveScene` was renamed to `Cave`'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- tags, layers, sorting layers
+  perl -pi -e 's/^  - Enemy$/  - Foe/' "$TM"
+  out="$(cli "$P" guard)"
+  has  "tags: a tag code compares, renamed"             "$out" 'The tag `Enemy` was renamed to `Foe`'
+  has  "...the code"                                    "$out" 'c.CompareTag("Enemy")'
+  has  "...and the objects saved with it"               "$out" '`Assets/Enemies/Boss.prefab` › `Boss` (saved with this tag)'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^  - Coin$/  - Gem/' "$TM"
+  equals "tags: renaming a tag nothing uses passes"     "$(cli "$P" guard | head -n1)" "OK"
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^  - Ground$/  - Floor/' "$TM"
+  has  "layers: a layer GetMask names, renamed"         "$(cli "$P" guard)" 'The layer `Ground` was renamed to `Floor`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/^  - Hazard$/  - /' "$TM"
+  out="$(cli "$P" guard)"
+  has  "layers: a layer removed while code names it"    "$out" 'The layer `Hazard` was removed or renamed'
+  has  "...a note for objects still on it"              "$out" 'Layer 9 (`Hazard`) has no name now, but objects are still on it: `Assets/Enemies/Boss.prefab` › `Boss`'
+  ( cd "$P" && git checkout -q -- . )
+  perl -pi -e 's/name: Foreground/name: Front/' "$TM"
+  has  "sorting layers: renamed while code sets it by name" "$(cli "$P" guard)" 'The sorting layer `Foreground` was renamed to `Front`'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- new code that names something that doesn't exist
+  perl -pi -e 's/void Next\(\) \{/void Next() { SceneManager.LoadScene("Forrest"); gameObject.CompareTag("Enemmy"); LayerMask.NameToLayer("Grund"); Addressables.LoadAssetAsync<GameObject>("Enemies\/Bos"); gameObject.CompareTag("Player");/' "$P/Assets/Scripts/Flow.cs"
+  out="$(cli "$P" guard)"
+  has  "typos: a scene no project scene is"             "$out" 'loads the scene `Forrest`, but no scene in the project has that name or path'
+  has  "typos: a tag not in the Tags list"              "$out" 'uses the tag `Enemmy`, but it isn'"'"'t in the Tags list'
+  has  "typos: a layer"                                 "$out" 'uses the layer `Grund`'
+  has  "typos: an Addressables address"                 "$out" 'loads the Addressables address or label `Enemies/Bos`'
+  hasnt "...not a built-in tag"                         "$out" '`Player`, but'
+  ( cd "$P" && git checkout -q -- . )
+
+  # ---- refs
+  has  "refs: a tag a class shares a name with: a hint"  "$(cli "$P" refs Enemy)" '(`Enemy` is also a tag: `refs tag:Enemy`.)'
+  out="$(cli "$P" refs tag:Enemy)"
+  has  "refs: tag:<name>: the code"                     "$out" 'c.CompareTag("Enemy")'
+  has  "...and the objects with it"                     "$out" '`Assets/Enemies/Boss.prefab` › `Boss`'
+  has  "refs: a layer: the objects on it"               "$(cli "$P" refs Hazard)" 'Objects on this layer'
+  out="$(cli "$P" refs Enemies/Boss)"
+  has  "refs: an Addressables address: the entry"       "$out" '`Assets/Enemies/Boss.prefab` (group `Enemies`)'
+  has  "...and the code that loads it"                  "$out" 'Addressables.InstantiateAsync("Enemies/Boss")'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -1217,6 +1217,208 @@ def vs_checks(st, staged, files, code):
     return problems, notes
 
 
+# ---------------------------------------------------------------- names kept in settings: scenes, Addressables, tags, layers
+# (a string followed by + is the start of a name built at runtime, not a name)
+SCENE_CALL = (r'\b(?<!Addressables\.)(?:LoadScene|LoadSceneAsync|UnloadSceneAsync|GetSceneByName|GetSceneByPath|LoadLevel|'
+              r'LoadLevelAsync|LoadLevelAdditive|LoadLevelAdditiveAsync)\s*\(\s*"(%s)"(?!\s*\+)')   # Addressables loads by address
+ADDR_CALL = (r'\bAddressables\s*\.\s*(?:LoadAssetAsync|LoadAssetsAsync|InstantiateAsync|LoadSceneAsync|DownloadDependenciesAsync|'
+             r'GetDownloadSizeAsync|LoadResourceLocationsAsync|ClearDependencyCacheAsync)\s*(?:<[^>()]*>)?\s*\(\s*"(%s)"(?!\s*\+)')
+TAG_CALL = r'(?:\b(?:CompareTag|FindWithTag|FindGameObjectWithTag|FindGameObjectsWithTag)\s*\(\s*|\.tag\s*(?:[!=]=|=)\s*)"(%s)"(?!\s*\+)'
+LAYER_CALL = r'\bLayerMask\s*\.\s*(?:NameToLayer\s*\(\s*|GetMask\s*\((?:\s*"[^"]*"\s*,)*\s*)"(%s)"(?!\s*\+)'
+SORT_CALL = r'(?:\bsortingLayerName\s*=\s*|\bSortingLayer\s*\.\s*(?:NameToID|GetLayerValueFromName)\s*\(\s*)"(%s)"(?!\s*\+)'
+TAG_FILE = "ProjectSettings/TagManager.asset"
+
+
+def is_group(p): return "AddressableAssetsData/AssetGroups/" in p and p.endswith(".asset")
+def is_addr_settings(p): return p.endswith("AddressableAssetsData/AddressableAssetSettings.asset")
+
+
+def addr_now(files, st, staged):   # {group file: entries} of every Addressables group now
+    out = {}
+    for f in files:
+        if is_group(f):
+            e = addr_entries(target_file(f, staged) if f in st else read_bytes(f))
+            if e is not None: out[f] = e
+    return out
+
+
+def objects_where(files, test, needle, limit=15):
+    """["`file` › `object`"] of the GameObjects in scenes and prefabs for which test(GameObject value) is true; only files
+    whose bytes contain `needle` are read."""
+    out = []
+    for f in files:
+        if not f.endswith((".unity", ".prefab")) or third_party(f): continue
+        data = read_bytes(f)
+        if not data or (needle and needle not in data): continue
+        try: res = read_objects(data)
+        except Exception: res = None
+        for pid, cid, t, v in (res or ([], []))[1]:
+            if cid == 1 and isinstance(v, dict) and test(v):
+                out.append(f"`{f}` › `{v.get('m_Name', '')}`")
+                if len(out) >= limit: return out
+    return out
+
+
+def renderers_on_sorting_layer(files, uid, limit=10):
+    out = []
+    for f in files:
+        if not f.endswith((".unity", ".prefab")) or third_party(f): continue
+        data = read_bytes(f)
+        if not data or str(uid).encode() not in data: continue
+        if re.search(rb"m_SortingLayerID: " + str(uid).encode() + rb"\b", data): out.append(f"`{f}`")
+        if len(out) >= limit: break
+    return out
+
+
+def settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched):
+    """Scenes loaded by name or path, Addressables addresses and labels, tags, layers and sorting layers: names that
+    code and saved data use, renamed or removed. -> (problems, notes)."""
+    problems, notes = [], []
+    acc = accepted_now()
+    def block(what, n, to, lines, key, fix="Use the new name there too, or put it back."):
+        if not lines or key in acc: return
+        problems.append(f"{what} `{n}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
+                        + ", but these still use the old name (it fails only at runtime):\n" + "\n".join(f"    - {l}" for l in lines[:15])
+                        + f"\n  {fix} If intended: `bash .ai/bin/ai-log.sh guard accept \"{key}\"`.")
+
+    # ---- scenes renamed or moved (with their .meta, so the guid and Build Settings follow) while code names the old one
+    moved = {p: idx[head_guid[p]] for p in deleted if p.endswith(".unity") and head_guid.get(p) and idx.get(head_guid[p], p) != p}
+    if moved:
+        s_, d_, b_ = code()
+        names_now = {stem(f) for f in files if f.endswith(".unity")}
+        for old, new in sorted(moved.items()):
+            forms = [old, old[:-6]] + ["/".join(old[:-6].split("/")[i:]) for i in range(1, old.count("/"))]
+            if stem(old) != stem(new) and stem(old) not in names_now: forms.append(stem(old))
+            lines = []
+            for n in dict.fromkeys(forms):
+                lines += code_hits(s_, SCENE_CALL % re.escape(n))
+            if stem(old) != stem(new):
+                secs = find_uses(files, s_, d_, {head_guid[old]: stem(old)}, [], None, None, old, head_guid[old])
+                lines += secs.get("Scene name in saved data", [])
+            block("The scene", old, new, list(dict.fromkeys(lines)), old,
+                  "Load it by its new name or path there too (a constant or `nameof`-style helper keeps them in step), or move it back.")
+
+    # ---- Addressables addresses and labels
+    if any(is_group(p) or is_addr_settings(p) for p in st):
+        now = addr_now(files, st, staged)
+        now_addr = {a for e in now.values() for g, a, l in e}
+        now_lab = {x for e in now.values() for g, a, l in e for x in l}
+        s_ = code()[0]
+        for p in sorted(x for x in st if is_group(x)):
+            old = addr_entries(head_file(p)) or []
+            new = now.get(p, [])
+            by_guid = {g: a for g, a, l in new}
+            for g, a, l in old:
+                if not a or a in now_addr: continue
+                to = by_guid.get(g) or next((x for e in now.values() for gg, x, ll in e if gg == g), None)
+                block("The Addressables address", a, to, code_hits(s_, ADDR_CALL % re.escape(a)), f"{p}:{a}",
+                      "Load it by the new address in the code too, or set the address back.")
+            for lab in sorted({x for g, a, l in old for x in l} - now_lab):
+                users = code_hits(s_, ADDR_CALL % re.escape(lab))
+                for f in files:
+                    if f.endswith((".unity", ".prefab", ".asset")) and not third_party(f):
+                        d = read_bytes(f)
+                        if d and b"m_LabelString: " + lab.encode() in d: users.append(f"`{f}` (an AssetLabelReference field)")
+                block("The Addressables label", lab, None, users, f"{p}:{lab}", "Put the label back on the entries, or change these.")
+
+    # ---- tags, layers and sorting layers
+    if TAG_FILE in st and st[TAG_FILE] == "M":
+        old, new = tag_manager(head_file(TAG_FILE)), tag_manager(target_file(TAG_FILE, staged))
+        if old and new:
+            s_ = code()[0]
+            for i, t in enumerate(old["tags"]):
+                if t in new["tags"] or t in BUILTIN_TAGS: continue
+                to = new["tags"][i] if i < len(new["tags"]) and new["tags"][i] not in old["tags"] else None
+                lines = code_hits(s_, TAG_CALL % re.escape(t))
+                lines += [o + " (saved with this tag)" for o in objects_where(files, lambda v, t=t: v.get("m_TagString") == t, t.encode())]
+                block("The tag", t, to, lines, f"tag:{t}", "Use the new tag there too (objects need it set again in the Inspector), or put it back.")
+            for i, l in enumerate(old["layers"]):
+                if not l or l in new["layers"]: continue
+                to = new["layers"][i] if i < len(new["layers"]) and new["layers"][i] else None
+                block("The layer", l, to, code_hits(s_, LAYER_CALL % re.escape(l)), f"layer:{l}")
+                if not to:
+                    on = objects_where(files, lambda v, i=i: v.get("m_Layer") == i, None if i else None, limit=5)
+                    if on: notes.append(f"Layer {i} (`{l}`) has no name now, but objects are still on it: "
+                                        + ", ".join(on) + (" and more" if len(on) >= 5 else "") + ".")
+            new_ids = {u: n for n, u in new["sorting"]}
+            new_names = {n for n, u in new["sorting"]}
+            for n, u in old["sorting"]:
+                if n in new_names: continue
+                to = new_ids.get(u)
+                block("The sorting layer", n, to, code_hits(s_, SORT_CALL % re.escape(n)), f"sorting:{n}")
+                if u not in new_ids:
+                    on = renderers_on_sorting_layer(files, u)
+                    if on: notes.append(f"The sorting layer `{n}` was removed, but renderers in these files still use it "
+                                        f"(Unity draws them on Default): " + ", ".join(on) + ".")
+
+    # ---- new code that names a scene, tag, layer, sorting layer or address that doesn't exist
+    if cs_touched:
+        tm = tag_manager(target_file(TAG_FILE, staged) if TAG_FILE in st else read_bytes(TAG_FILE))
+        groups = None
+        scenes_now = None
+        for p in sorted(cs_touched):
+            new_t = strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))
+            old_t = strip_comments((head_file(p) or b"").decode("utf-8", "replace"))
+            fresh = lambda pat: sorted(set(re.findall(pat % r'[^"\n]+', new_t)) - set(re.findall(pat % r'[^"\n]+', old_t)))
+            if tm:
+                for t in fresh(TAG_CALL):
+                    if t not in tm["tags"] and t not in BUILTIN_TAGS and f"tag:{t}" not in acc:
+                        notes.append(f"`{p}` uses the tag `{t}`, but it isn't in the Tags list (Unity throws when it runs): a typo?")
+                for l in fresh(LAYER_CALL):
+                    if l not in tm["layers"]: notes.append(f"`{p}` uses the layer `{l}`, but no layer has that name (NameToLayer gives -1).")
+                for n in fresh(SORT_CALL):
+                    if n not in {x for x, u in tm["sorting"]}: notes.append(f"`{p}` uses the sorting layer `{n}`, but there's none by that name.")
+            for n in fresh(SCENE_CALL):
+                if scenes_now is None: scenes_now = [f for f in files if f.endswith(".unity")]
+                if not any(n in (stem(f), f, f[:-6]) or f[:-6].endswith("/" + n) for f in scenes_now):
+                    notes.append(f"`{p}` loads the scene `{n}`, but no scene in the project has that name or path.")
+            ad = fresh(ADDR_CALL)
+            if ad:
+                if groups is None: groups = addr_now(files, st, staged)
+                if groups:
+                    known = {a for e in groups.values() for g, a, l in e} | {x for e in groups.values() for g, a, l in e for x in l}
+                    for a in ad:
+                        if a not in known: notes.append(f"`{p}` loads the Addressables address or label `{a}`, but no group entry has it.")
+    return problems, notes
+
+
+def settings_refs(q, files, src):
+    """refs for a tag, layer, sorting layer, Addressables address or label. -> True if the name is one."""
+    tm = tag_manager(read_bytes(TAG_FILE)) or {"tags": [], "layers": [], "sorting": []}
+    only = None
+    m = re.match(r"(tag|layer|sorting):(.+)$", q)   # "tag:Enemy" when a class or file has the name too
+    if m: only, q = {"tag": "tag", "layer": "layer", "sorting": "sorting layer"}[m.group(1)], m.group(2)
+    groups = {f: e for f, e in ((f, addr_entries(read_bytes(f))) for f in files if is_group(f)) if e} if not only else {}
+    kinds = []
+    if q in tm["tags"] or q in BUILTIN_TAGS: kinds.append("tag")
+    if q in tm["layers"] and q: kinds.append("layer")
+    if q in {n for n, u in tm["sorting"]}: kinds.append("sorting layer")
+    if only: kinds = [k for k in kinds if k == only]
+    addr = [(f, g) for f, e in groups.items() for g, a, l in e if a == q]
+    label = [(f, g) for f, e in groups.items() for g, a, l in e if q in l]
+    if addr: kinds.append("Addressables address")
+    if label: kinds.append("Addressables label")
+    if not kinds: return False
+    print(f"What uses `{q}` (" + ", ".join(kinds) + ")")
+    secs = {}
+    if "tag" in kinds:
+        secs["Code that uses the tag"] = code_hits(src, TAG_CALL % re.escape(q))
+        secs["Objects with this tag"] = objects_where(files, lambda v: v.get("m_TagString") == q, q.encode(), limit=40)
+    if "layer" in kinds:
+        i = tm["layers"].index(q)
+        secs[f"Code that uses the layer (layer {i})"] = code_hits(src, LAYER_CALL % re.escape(q))
+        secs["Objects on this layer"] = objects_where(files, lambda v: v.get("m_Layer") == i, None, limit=40)
+    if "sorting layer" in kinds:
+        secs["Code that uses the sorting layer"] = code_hits(src, SORT_CALL % re.escape(q))
+    if addr or label:
+        idx = index()
+        secs["Addressables entries"] = [f"`{idx.get(g, g)}` (group `{stem(f)}`)" for f, g in (addr + label)]
+        secs["Code that loads it"] = code_hits(src, ADDR_CALL % re.escape(q))
+    if not print_sections({k: v for k, v in secs.items() if v}):
+        print("\nNothing uses it by name.")
+    return True
+
+
 _ACCEPTED = set()
 
 
@@ -1475,10 +1677,15 @@ def refs(args):
         elif len(hits) > 1:
             print(f"`{q}` matches {len(hits)} files; give one of these paths:"); [print(f"- `{f}`") for f in hits[:40]]; return 1
         elif q in decl: cls = q
-        elif input_refs(q, files, src) or ui_refs(q, files, src) or loc_refs(q, files, src): return 0
+        elif input_refs(q, files, src) or ui_refs(q, files, src) or loc_refs(q, files, src) or settings_refs(q, files, src): return 0
         else:
             print(f"Nothing named `{q}`: no asset, script or class with that name under Assets/."); return 1
     if (target_path or cls) and not member and "/" not in q:
+        tm = tag_manager(read_bytes(TAG_FILE)) or {"tags": [], "layers": [], "sorting": []}
+        also = [(k, f"`refs {k}:{q}`") for k, have in (("tag", q in tm["tags"]), ("layer", q in tm["layers"]),
+                ("sorting", q in {n for n, u in tm["sorting"]})) if have]
+        if also: print(f"(`{q}` is also a " + " and a ".join({"tag": "tag", "layer": "layer", "sorting": "sorting layer"}[k]
+                                                                for k, _ in also) + ": " + ", ".join(c for _, c in also) + ".)")
         kinds = sorted({k for f, info in project_inputs(files).items() for n, k in input_names(info).items() if n.lower() == q.lower()})
         if kinds:
             print(f"(`{q}` is also an input " + " and ".join({"action": "action", "path": "action", "map": "action map",
@@ -1800,9 +2007,10 @@ def save_guard_state(st):
 
 
 def changes(staged):
-    """-> (status {path: A/M/D}) of files under Assets/ compared with HEAD (or the index with staged)."""
+    """-> (status {path: A/M/D}) of files under Assets/ (and the tag and layer settings) compared with HEAD (or the
+    index with staged)."""
     st = {}
-    args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + [BASE, "--", "Assets"]
+    args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + [BASE, "--", "Assets", TAG_FILE]
     out = git_out(*args) or ""
     for line in out.splitlines():
         parts = line.split("\t")
@@ -2270,6 +2478,12 @@ def analyse_guard(staged=False):
     if any(p.endswith(".cs") and c in "MD" for p, c in st.items()):
         if not files: files = project_files()
         problems_, notes_ = vs_checks(st, staged, files, code); problems += problems_; notes += notes_
+    if any(p.endswith(".unity") and c == "D" for p, c in st.items()) or TAG_FILE in st or cs_touched or \
+            any(is_group(p) or is_addr_settings(p) for p in st):
+        if not files: files = project_files()
+        if not idx and any(p.endswith(".unity") and c == "D" for p, c in st.items()): idx = index()
+        problems_, notes_ = settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched)
+        problems += problems_; notes += notes_
 
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
     cs_any = [p for p, c in st.items() if p.endswith(".cs")]

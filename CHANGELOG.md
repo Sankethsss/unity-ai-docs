@@ -6,6 +6,19 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.25.0 (2026-12-21)
+
+**Names kept in settings.** Scene names, Addressables addresses and labels, tags, layers and sorting layers are strings in code and saved data; renaming one compiles and fails only when it runs.
+
+- **Scenes:** the guard blocks renaming or moving a scene (with its `.meta`, so references and Build Settings follow) while code loads it by its old name or path, including the shorter paths Unity accepts and string constants, or saved data names it (a button's string argument, a `sceneName` field). Before, the guard passed this; `refs` and the facts already listed the uses. `Addressables.LoadSceneAsync` loads by address, which a move doesn't change, so it isn't counted.
+- **Addressables:** the guard blocks an address renamed or removed in a group while code loads it (`Addressables.LoadAssetAsync<T>("…")`, `InstantiateAsync`, `LoadSceneAsync`, `DownloadDependenciesAsync`, ...), naming the new address when the entry is still there; and a label no entry has any more while code loads it or an AssetLabelReference saves it.
+- **Tags, layers and sorting layers** (`ProjectSettings/TagManager.asset`, text or binary): the guard blocks a tag renamed or removed while code uses it (`CompareTag`, `FindWithTag`, `.tag == "…"`) or objects are saved with it; a layer while `LayerMask.NameToLayer` or `GetMask` names it; a sorting layer while code sets it by name. Objects keep their layer number and renderers their sorting layer id, so for a layer or sorting layer removed outright, the objects still on it are a note.
+- **Typos in new code:** a scene, tag, layer, sorting layer or Addressables address that doesn't exist gets a note. A string followed by `+` (`LoadScene("Page" + n)`) is the start of a name built at runtime and isn't checked.
+- **`refs`** answers for a tag, layer, sorting layer, address or label. When a class or file has the same name, it says so and `refs tag:<name>` (or `layer:`, `sorting:`) picks the setting.
+- **On real projects:** renaming a 41-scene project's title scene was caught in four code lines (one through a string constant), two buttons' saved arguments and a carousel button's `sceneName` field, in 1.9 s. Renaming a tag in its binary TagManager was caught in three `FindWithTag` lines and the scenes' tagged objects, in 0.7 s. Across 21 projects' code, every scene, tag, layer and address name that the checks call missing really is missing (shared scripts naming scenes a project doesn't have, a tag not in the Tags list). The Stop hook takes the same time as before.
+
+---
+
 ## 0.24.0 (2026-12-21)
 
 Five Unity features the kit didn't see before: the Input System, Timeline signals, UI Toolkit, Localization and Visual Scripting.
