@@ -471,8 +471,10 @@ Unity moved the saved values of your renamed field and logged it in .ai/AI_CHANG
 }
 
 unity_facts() {  # regenerate the facts file if it's missing or assets changed since it was written
+  # (everything the facts are read from; folders too: a branch switch that only deletes files leaves nothing newer but them)
   [ "$1" = "force" ] || [ ! -f "$FACTS" ] || [ -n "$(find "$ROOT/Assets" "$ROOT/ProjectSettings" \
-      \( -name '*.unity' -o -name '*.prefab' -o -name '*.cs' -o -name 'EditorBuildSettings.asset' \) \
+      \( -type d -o -name '*.unity' -o -name '*.prefab' -o -name '*.cs' -o -name '*.asset' -o -name '*.meta' \
+         -o -name '*.playable' -o -name '*.signal' -o -name '*.uxml' -o -name '*.inputactions' \) \
       -newer "$FACTS" -print 2>/dev/null | head -n1)" ] || return 0
   [ -d "$ROOT/Assets" ] && [ -f "$HOOKS_DIR/ai-unity-facts.py" ] || return 0
   py="$(python_cmd)" || { echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; }
@@ -825,13 +827,13 @@ is_new_file() {  # not in the last commit (or no git to tell): only new files ar
   ! git -C "$ROOT" cat-file -e "HEAD:$(git_prefix)$1" 2>/dev/null
 }
 
-file_stamps() {  # "time size path" of each existing file given (one process)
+file_stamps() {  # "times size path" of each existing file given (one process); the change time can't be faked or kept
   [ $# -eq 0 ] && return 0
   if [ -z "${STAT_KIND:-}" ]; then
     if stat -f '%Fm' "$AI" >/dev/null 2>&1; then STAT_KIND=bsd; else STAT_KIND=gnu; fi
   fi
-  if [ "$STAT_KIND" = bsd ]; then stat -f '%Fm %z %N' -- "$@" 2>/dev/null
-  else stat -c '%.9Y %s %n' -- "$@" 2>/dev/null || stat -c '%Y %s %n' -- "$@" 2>/dev/null; fi
+  if [ "$STAT_KIND" = bsd ]; then stat -f '%Fm %Fc %z %N' -- "$@" 2>/dev/null
+  else stat -c '%.9Y %.9Z %s %n' -- "$@" 2>/dev/null || stat -c '%Y %Z %s %n' -- "$@" 2>/dev/null; fi
   return 0
 }
 
@@ -842,11 +844,18 @@ eval_key() {  # what evaluate's answer depends on: the changed files and their t
 eval_files_key() {  # the files part of eval_key
   local f paths=()
   for f in "${FILES[@]+"${FILES[@]}"}"; do [ -e "$ROOT/$f" ] && paths+=("$ROOT/$f"); done
+  # the guard and the fields check compare everything uncommitted with HEAD, whoever changed it: a teammate or the
+  # Unity Editor can break or fix a reference while the agent's own files stay the same
+  local dirty=()
+  local pre; pre="$(git_prefix)"
+  while IFS= read -r -d '' f; do   # "XY path", from the top of the repository
+    dirty+=("$f"); f="${f:3}"; f="$ROOT/${f#"$pre"}"; [ -e "$f" ] && paths+=("$f")
+  done < <(git --no-optional-locks -C "$ROOT" status --porcelain -z --no-renames --untracked-files=all -- Assets ProjectSettings 2>/dev/null)
   while IFS= read -r f; do paths+=("$f"); done < <(map_files)
   for f in "$CHANGELOG" "$AI/config" "$AI/lint-ignore.txt" "$AI/checks.json" "$AI/.state/guard.json" "$AI/.state/fields.json" \
            "$AI/.state/migrations" "$AI/.state/compile-gave-up"; do [ -e "$f" ] && paths+=("$f"); done
   {
-    printf '%s\n' "$MODE $STATE $AGENT_NAME" "${FILES[@]+"${FILES[@]}"}" "--" "${GEN[@]+"${GEN[@]}"}" "--" "$NEWTEXT" "--"
+    printf '%s\n' "$MODE $STATE $AGENT_NAME" "${FILES[@]+"${FILES[@]}"}" "--" "${GEN[@]+"${GEN[@]}"}" "--" "$NEWTEXT" "--" "${dirty[@]+"${dirty[@]}"}" "--"
     git -C "$ROOT" rev-parse HEAD 2>/dev/null
     ls "$AI/.state/migrations" 2>/dev/null
     file_stamps "${paths[@]}"

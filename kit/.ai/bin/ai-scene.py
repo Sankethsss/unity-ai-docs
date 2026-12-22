@@ -1105,40 +1105,256 @@ def saved_string_uses(files, value, script_ok, limit=15):
     return out
 
 
+def hit_file(h): return re.match(r"`([^`]+?):\d+`", h).group(1)
+
+
+# the component that holds each kind of asset: (the field it keeps it in, is this component one?)
+HOLDERS = {"UIDocument": ("m_SourceAsset", lambda cid, v: "m_PanelSettings" in v and "m_SourceAsset" in v),
+           "PlayerInput": ("m_Actions", lambda cid, v: "m_NotificationBehavior" in v and "m_Actions" in v),
+           "Animator": ("m_Controller", lambda cid, v: cid == 95)}
+
+
+class AssetLinks:
+    """Which of several assets (UI documents, .inputactions files, Animator controllers) a script's lookups go to. The
+    same name in another asset doesn't help a script that never sees it. `paths`: {guid: path} of the assets; `kind`:
+    the component that holds one (HOLDERS); `inside(path)`: the assets that are part of this one (UXML templates, an
+    override controller's base), itself included."""
+
+    def __init__(s, files, code, paths, kind, inside=lambda p: {p}):
+        s.files, s.paths, s.inside, s.memo, s.read = files, paths, inside, {}, {}
+        s.field, s.is_holder = HOLDERS[kind]
+        s.src, s.decl, s.bases = code()
+        s.idx = index()
+        s.guid = {p: g for g, p in s.idx.items()}
+        s.overrides = None
+        # code that takes the component from a child, a parent, another object or anywhere in the scene
+        s.wide = re.compile(r"(?:\bGetComponents?In(?:Children|Parent)|\b(?:FindObjects?OfType|FindFirstObjectByType|FindAnyObjectByType|"
+                            r"FindObjectsByType)|(?<!\bthis)(?<!\bgameObject)(?<!\btransform)\s*\.\s*(?:Try)?GetComponents?)\s*<\s*%s\b" % kind)
+
+    def objects(s, f):
+        """(externals, {id: (class id, object)}, {id of a holder: asset or None}, {GameObject id: [holder ids]}) of a file."""
+        if f not in s.read:
+            try: res = read_objects(read_bytes(f) or b"")
+            except Exception: res = None
+            ext, objs = res or ([], [])
+            by_id, held, on_go = {}, {}, {}
+            for pid, cid, t, v in objs:
+                if not isinstance(v, dict): continue
+                by_id[pid] = (cid, v)
+                if not v.get("__stripped") and s.is_holder(cid, v):
+                    a = v.get(s.field)
+                    if not (guid_of(a, ext) or local_id(a)) and guid_of(v.get("m_CorrespondingSourceObject"), ext): continue   # (a
+                    # stand-in for a prefab instance's object, which binary files don't mark: its values are in the prefab)
+                    held[pid] = s.paths.get(guid_of(a, ext))
+                    on_go.setdefault(local_id(v.get("m_GameObject")), []).append(pid)
+            s.read[f] = (ext, by_id, held, on_go)
+        return s.read[f]
+
+    def swapped(s, f, pid):
+        """Assets that prefab instances and variants put in place of the one this prefab's component holds."""
+        if s.overrides is None:
+            s.overrides = {}
+            prop = s.field.encode()
+            rx = re.compile(rb"- target: \{fileID: (-?\d+), guid: ([0-9a-f]{32}),\s*type: \d+\}\s*propertyPath: " + prop
+                            + rb"\s*value:[^\n]*\n\s*objectReference: \{fileID: -?\d+, guid: ([0-9a-f]{32})")
+            for g, sm in scanned(s.files).items():
+                if not g.endswith((".unity", ".prefab")) or not s.paths.keys() & set(sm.get("g", ())): continue
+                data = read_bytes(g) or b""
+                if prop not in data: continue
+                if data[:1] == b"%": found = [(int(i), t.decode(), a.decode()) for i, t, a in rx.findall(data)]
+                else:
+                    ext, by_id, _, _ = s.objects(g)
+                    found = [((m.get("target") or {}).get("m_PathID"), guid_of(m.get("target"), ext), guid_of(m.get("objectReference"), ext))
+                             for cid, v in by_id.values() if cid == 1001
+                             for m in ((v.get("m_Modification") or {}).get("m_Modifications") or [])
+                             if isinstance(m, dict) and m.get("propertyPath") == s.field]
+                for i, t, a in found:
+                    if a in s.paths: s.overrides.setdefault((t, i), set()).add(s.paths[a])
+        return s.overrides.get((s.guid.get(f), pid), set())
+
+    def source(s, f, pid):   # a stand-in for an object of a prefab instance -> (the prefab, the object's id there)
+        ext, by_id, _, _ = s.objects(f)
+        c = by_id.get(pid, (0, {}))[1].get("m_CorrespondingSourceObject")
+        g = guid_of(c, ext)
+        return (s.idx[g], c.get("m_PathID")) if g in s.idx else None
+
+    def held_by(s, f, pid, depth=0):   # [(asset or None, {assets put in its place})] of a UIDocument, PlayerInput or Animator
+        if not pid or depth > 8: return []
+        held = s.objects(f)[2]
+        if pid in held: return [(held[pid], s.swapped(f, pid))]
+        src = s.source(f, pid)
+        return s.held_by(*src, depth + 1) if src else []
+
+    def on_object(s, f, go, depth=0):   # the same for the holders on a GameObject, a prefab instance's too
+        if not go or depth > 8: return []
+        out = [x for h in s.objects(f)[3].get(go, ()) for x in s.held_by(f, h)]
+        src = s.source(f, go)
+        return out + (s.on_object(*src, depth + 1) if src else [])
+
+    def of(s, script):
+        """[({assets}, sure?)] for each place the script is attached: those that the UIDocument, PlayerInput or Animator on
+        its object holds and those its fields point to (sure), else all in that scene or prefab (a guess: a field left
+        empty there says nothing about the others). A prefab counts once more for each asset an instance or variant puts
+        in. Assets the script loads by path count everywhere."""
+        if script in s.memo: return s.memo[script]
+        t = strip_comments(s.src.get(script, ""))
+        loads = {p for p in s.paths.values() if re.search(
+            r'\bLoad\w*\s*(?:<[^>()]*>)?\s*\(\s*"(?:[^"\n]*/)?%s(?:\.\w+)?"' % re.escape(stem(p)), t)}
+        defaults = (read_bytes(script + ".meta") or b"").decode("utf-8", "replace")   # references set on the script itself
+        loads |= {p for g, p in s.paths.items() if g in defaults}
+        mine = ({s.guid.get(script)} | {s.guid.get(s.decl.get(c)) for c in descendants(stem(script), s.bases)}) - {None}
+        out = []
+        def add(x, sure=True):
+            if x and (x, sure) not in out: out.append((x, sure))
+        for f, sm in scanned(s.files).items():
+            if not mine & set(sm.get("g", ())): continue
+            if f in s.guid and s.guid[f] in s.paths: add({f}); continue   # a StateMachineBehaviour, in its own controller
+            if not f.endswith((".unity", ".prefab", ".asset")): continue
+            ext, by_id, held, on_go = s.objects(f)
+            every = {a for a in held.values() if a}
+            for cid, v in list(by_id.values()):
+                if cid != 114 or guid_of(v.get("m_Script"), ext) not in mine: continue
+                own, sites, fields = s.on_object(f, local_id(v.get("m_GameObject"))), [], set()
+                pptr_sites(v, "", sites)
+                for field, pp in sites:
+                    g = guid_of(pp, ext)
+                    if g in s.paths: fields.add(s.paths[g])
+                    elif g: own += s.held_by(s.idx[g], pp.get("m_PathID")) if s.idx.get(g, "").endswith(".prefab") else []
+                    else: own += s.held_by(f, local_id(pp))
+                base = {a for a, _ in own if a} | fields | loads
+                add(base or every, bool(base))
+                for a, swaps in own:
+                    for x in swaps: add(base - {a} | {x})
+                if s.wide.search(t): add(base | every, False)
+        s.memo[script] = out or ([(loads, True)] if loads else [])
+        return s.memo[script]
+
+    def verdict(s, script, changed, has, sets=None):
+        """What losing a name from `changed` does to the script's lookup, when other assets still have it
+        (has(path)): "broken", "unclear" (it can't be told which asset it looks in), or "fine"."""
+        found = lambda a: any(has(x) for x in s.inside(a))
+        out = "fine"
+        sets = s.of(script) if sets is None else sets
+        if not sets: return "unclear"
+        for assets, sure in sets:
+            here = any(found(a) for a in assets)
+            if any(changed in s.inside(a) and not found(a) for a in assets):
+                if sure and not here: return "broken"
+                out = "unclear"
+            elif not here: out = "unclear"   # nothing it holds has the name: it looks in another object's
+        return out
+
+    def lacks(s, script, has):   # the assets the script uses, when it's known and none of them has the name
+        used = set().union(*[a for a, sure in s.of(script)]) if s.of(script) else set()
+        return sorted(used) if used and all(sure for a, sure in s.of(script)) \
+            and not any(has(x) for a in used for x in s.inside(a)) else []
+
+
+def asset_guids(paths, changed, idx):   # {guid: path}, with the guids that deleted or changed files had
+    out = {g: p for g, p in idx.items() if p in paths}
+    for p in changed:
+        g = meta_guid_of(head_file(p + ".meta"))
+        if g: out.setdefault(g, p)
+    return out
+
+
+def unclear_note(what, n, p, to, others, hits):
+    return (f"{what} `{n}` in `{p}` was " + (f"renamed to `{to}`" if to else "removed or renamed") + "; "
+            + ", ".join(f"`{x}`" for x in others[:3]) + (" and others" if len(others) > 3 else "") + " still "
+            + ("has" if len(others) == 1 else "have") + " that name. Check which one this code looks in:\n"
+            + "\n".join(f"    - {h}" for h in hits[:10]))
+
+
+def base_controllers(files):
+    """inside(path) for Animator controllers: an override controller has its base controller's parameters and states."""
+    idx, memo = index(), {}
+    def inside(p):
+        if p not in memo:
+            memo[p] = {p}
+            if p.endswith(".overrideController"):
+                try: ext, objs = read_objects(read_bytes(p) or b"") or ([], [])
+                except Exception: ext, objs = [], []
+                for pid, cid, t, v in objs:
+                    base = idx.get(guid_of(v.get("m_Controller"), ext) or "") if isinstance(v, dict) and cid == 221 else None
+                    if base: memo[p] = {p} | inside(base)
+        return memo[p]
+    return inside
+
+
+def uxml_parts(now):
+    """inside(path) for UI documents: the file and every .uxml it includes with <Template src=...>."""
+    by_guid = {g: p for g, p in index().items() if p in now}
+    memo = {}
+    def direct(p):
+        t = to_utf8(read_bytes(p) or b"").decode("utf-8", "replace")
+        out = set()
+        for tag, attrs in re.findall(r"<([\w:.]*Template)\b([^<>]*)>", t):
+            m = re.search(r"guid=([0-9a-f]{32})", attrs)
+            if m and m.group(1) in by_guid: out.add(by_guid[m.group(1)]); continue
+            m = re.search(r'\b(?:src|path)\s*=\s*"([^"?]+)', attrs)
+            if m: out |= {q for q in now if stem(q) == stem(m.group(1))}
+        return out
+    def inside(p):
+        if p not in memo:
+            seen, todo = {p}, [p]
+            while todo:
+                for q in direct(todo.pop()) - seen: seen.add(q); todo.append(q)
+            memo[p] = seen
+        return memo[p]
+    return inside
+
+
 def ui_checks(st, staged, files, cs_touched, code):
     problems, notes = [], []
     ux_changed = [p for p, c in st.items() if p.endswith(".uxml") and c in "MD" and not third_party(p)]
     now = project_uxml(files)
     if not now and not ux_changed: return problems, notes
-    s_ = None
-    all_n = set().union(*[n for n, c in now.values()]) if now else set()
-    all_c = set().union(*[c for n, c in now.values()]) if now else set()
+    links = None
+    def linked():
+        nonlocal links
+        if links is None:
+            links = AssetLinks(files, code, asset_guids(now, ux_changed, index()),
+                               "UIDocument", uxml_parts(now))
+        return links
+    KINDS = (("element name", UI_NAME_CALL, 0), ("class", UI_CLASS_CALL, 1))
     for p in sorted(ux_changed):
-        on, oc = uxml_names(head_file(p) or b"")
-        nn, nc = uxml_names(target_file(p, staged) or b"") if st[p] == "M" else (set(), set())
-        if s_ is None: s_ = code()[0]
-        for kind, gone, call in (("element name", on - nn - all_n, UI_NAME_CALL), ("class", oc - nc - all_c, UI_CLASS_CALL)):
-            added = (nn - on) if kind == "element name" else (nc - oc)
+        old = uxml_names(head_file(p) or b"")
+        new = uxml_names(target_file(p, staged) or b"") if st[p] == "M" else (set(), set())
+        for kind, call, k in KINDS:
+            gone, added = old[k] - new[k], new[k] - old[k]
             for n in sorted(gone):
                 if f"{p}:{n}" in accepted_now(): continue
-                if code_hits(s_, UI_MADE % re.escape(n)): continue   # code makes it itself
+                s_ = code()[0]
                 hits = code_hits(s_, call % re.escape(n))
-                if not hits: continue
+                if not hits or code_hits(s_, UI_MADE % re.escape(n)): continue   # (code makes it itself)
                 to = next(iter(added)) if len(gone) == 1 and len(added) == 1 else None
+                others = sorted(q for q in now if q != p and n in now[q][k])
+                if others:   # the same name in a document this code never sees doesn't help it
+                    has = lambda q: q in now and n in now[q][k]
+                    how = {f: linked().verdict(f, p, has) for f in {hit_file(h) for h in hits}}
+                    unclear = [h for h in hits if how[hit_file(h)] == "unclear"]
+                    if unclear: notes.append(unclear_note(f"The {kind}", n, p, to, others, unclear))
+                    hits = [h for h in hits if how[hit_file(h)] == "broken"]
+                    if not hits: continue
                 problems.append(f"The {kind} `{n}` in `{p}` was " + (f"renamed to `{to}`" if to else "removed or renamed")
                                 + ", but code still queries it by the old name (`Q` returns null, and the error comes later):\n"
                                 + "\n".join(f"    - {h}" for h in hits[:10]) + f"\n  Use the new name in the code too, or put it back. "
                                 f"If intended: `bash .ai/bin/ai-log.sh guard accept \"{p}:{n}\"`.")
     if cs_touched and now:
         for p in sorted(cs_touched):
-            for kind, call, have in (("element", UI_NAME_CALL, all_n), ("class", UI_CLASS_CALL, all_c)):
+            for kind, call, k in KINDS:
                 rx = call % r'[^"\n]+'
                 newl = set(re.findall(rx, strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
                 oldl = set(re.findall(rx, strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
-                for n in sorted(newl - oldl - have):
-                    if s_ is None: s_ = code()[0]
-                    if f"{p}:{n}" in accepted_now() or code_hits(s_, UI_MADE % re.escape(n)): continue
-                    notes.append(f"`{p}` queries the UI {kind} `{n}`, but no .uxml file in the project has it (a typo, or made in code?).")
+                for n in sorted(newl - oldl):
+                    has = lambda q: q in now and n in now[q][k]
+                    where = "no .uxml file in the project has it"
+                    if any(has(q) for q in now):
+                        used = linked().lacks(p, has)
+                        if not used: continue
+                        where = "the document it uses doesn't have it (" + ", ".join(f"`{q}`" for q in used[:3]) + ")"
+                    if f"{p}:{n}" in accepted_now() or code_hits(code()[0], UI_MADE % re.escape(n)): continue
+                    notes.append(f"`{p}` queries the UI {'class' if k else 'element'} `{n}`, but {where} (a typo, or made in code?).")
     return problems, notes
 
 
@@ -1210,7 +1426,7 @@ def vs_checks(st, staged, files, code):
             if gone_cls:
                 where = sorted({f for f, c, mm in uses if c == cls})
                 if where:
-                    problems.append(f"The class `{cls}` was renamed or removed, but Visual Scripting graphs use its members:\n"
+                    problems.append(f"The class `{cls}` was renamed or removed, but Visual Scripting graphs use it:\n"
                                     + "\n".join(f"    - `{f}`" for f in where[:10])
                                     + f"\n  Rename it back, or add `[RenamedFrom(\"{cls}\")]` (with its namespace) to the new class. "
                                     f"If intended: `bash .ai/bin/ai-log.sh guard accept {cls}`.")
@@ -1259,15 +1475,117 @@ def objects_where(files, test, needle, limit=15):
     return out
 
 
-def renderers_on_sorting_layer(files, uid, limit=10):
-    out = []
-    for f in files:
-        if not f.endswith((".unity", ".prefab")) or third_party(f): continue
-        data = read_bytes(f)
-        if not data or str(uid).encode() not in data: continue
-        if re.search(rb"m_SortingLayerID: " + str(uid).encode() + rb"\b", data): out.append(f"`{f}`")
-        if len(out) >= limit: break
+_SORT_ID = re.compile(rb"(?:\w*SortingLayerID: |propertyPath: \w*SortingLayerID\r?\n\s+value: )(-?\d+)")
+
+
+def int32(n):   # TagManager saves a sorting layer's id unsigned (4011280219), renderers save it signed (-283687077)
+    if not isinstance(n, int): return None
+    return (n + 0x80000000) % 0x100000000 - 0x80000000
+
+
+def sorting_ids(data):
+    """The sorting layer ids (signed) that renderers, sorting groups, canvases and prefab overrides save in a scene or
+    prefab, text or binary."""
+    if not data or b"SortingLayerID" not in data: return set()
+    if data[:1] == b"%": return {int32(int(x)) for x in _SORT_ID.findall(data)}
+    out = set()
+    def walk(v):
+        if isinstance(v, dict):
+            if str(v.get("propertyPath", "")).endswith("SortingLayerID") and re.fullmatch(r"-?\d+", str(v.get("value", ""))):
+                out.add(int32(int(v["value"])))
+            for k, x in v.items():
+                if isinstance(x, (dict, list)): walk(x)
+                elif str(k).endswith("SortingLayerID") and isinstance(x, int): out.add(int32(x))
+        elif isinstance(v, list):
+            for x in v:
+                if isinstance(x, (dict, list)): walk(x)
+    try: res = read_objects(data)
+    except Exception: res = None
+    for pid, cid, t, v in (res or ([], []))[1]: walk(v)
     return out
+
+
+def on_sorting_layers(files, ids, limit=10):
+    """{id: ["`file`"]} of the scenes and prefabs with something on one of these sorting layers (signed ids)."""
+    out = {}
+    for f in files if ids else ():
+        if not f.endswith((".unity", ".prefab")) or third_party(f): continue
+        for i in sorting_ids(read_bytes(f)) & ids:
+            if len(out.setdefault(i, [])) < limit: out[i].append(f"`{f}`")
+    return out
+
+
+# ---- Addressables: who loads an address or label
+_ADDR_FN = (r'\bAddressables\s*\.\s*(?:LoadAssetAsync|LoadAssetsAsync|InstantiateAsync|LoadSceneAsync|DownloadDependenciesAsync|'
+            r'GetDownloadSizeAsync|LoadResourceLocationsAsync|ClearDependencyCacheAsync)\s*(?:<[^>()]*>)?\s*\(')
+_ADDR_ARG = re.compile(_ADDR_FN + r'\s*(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*)\s*[,)]')   # the variable passed as the key
+_addr_vars = {}
+
+
+def addr_vars(f, src):   # names of the fields, constants and variables a script passes to Addressables calls
+    if f not in _addr_vars:
+        t = src.get(f, "")
+        _addr_vars[f] = set(_ADDR_ARG.findall(strip_comments(t))) if "Addressables" in t else set()
+    return _addr_vars[f]
+
+
+def addr_uses(names, files, src, max_saved=40):
+    """{name: (sure, maybe)}: what loads each Addressables address or label. Sure: a string in an Addressables call
+    (calls that span lines and lists of labels too), a variable passed to one that is given the name, in code or in the
+    value a component saves for it, and AssetLabelReference fields. Maybe: the same string elsewhere in project code, or
+    saved in a field that looks like a key. Saved data is searched for the first `max_saved` names only."""
+    out = {n: ([], []) for n in names}
+    if not names: return out
+    for f, t in src.items():
+        if third_party(f) or '"' not in t: continue
+        present = [n for n in names if '"' + n + '"' in t or (CONSTS and "Addressables" in t)]
+        if not present: continue
+        clean = strip_comments(t)
+        lines, solved = clean.split("\n"), with_consts(clean) if "Addressables" in t else clean
+        at = lambda n: f"`{f}:{n}`: `{short(lines[n - 1].strip(), 100)}`"
+        for n in present:
+            q = '"' + re.escape(n) + r'"(?!\s*\+)'
+            sure = set()
+            if "Addressables" in t or "labelString" in t:
+                pats = [_ADDR_FN + r'(?:[^;()]|\(\s*\))*' + q, r'\blabelString\s*=\s*' + q]
+                vs = addr_vars(f, src)
+                if vs: pats.append(r'\b(?:%s)\s*=\s*%s' % ("|".join(sorted(map(re.escape, vs))), q))
+                for pat in pats:
+                    for m in re.finditer(pat, solved): sure.add(solved.count("\n", 0, m.end()) + 1)
+            out[n][0].extend(at(k) for k in sorted(sure) if k <= len(lines))
+            out[n][1].extend(at(k) for k, l in enumerate(lines, 1) if k not in sure and re.search(q, l))
+    idx = index()
+    want = {n: n.encode("utf-8") for n in list(names)[:max_saved]}
+    for f in files:
+        if not f.endswith((".unity", ".prefab", ".asset")) or third_party(f) or "AddressableAssetsData/" in f: continue
+        data = read_bytes(f)
+        present = {n for n, b in want.items() if data and b in data}
+        if not present: continue
+        try: res = read_objects(data)
+        except Exception: res = None
+        if not res: continue
+        ext, objs = res
+        gos = {pid: v.get("m_Name", "") for pid, cid, t, v in objs if cid == 1 and isinstance(v, dict)}
+        for pid, cid, t, v in objs:
+            if cid != 114 or not isinstance(v, dict): continue
+            hits = []
+            string_sites(v, "", present, hits)
+            if not hits: continue
+            script = idx.get(guid_of(v.get("m_Script"), ext) or "", "")
+            go = v.get("m_GameObject")
+            obj = gos.get(go.get("m_PathID") if isinstance(go, dict) else None, "") or v.get("m_Name", "")
+            for path, val in hits:
+                field = path.rsplit(".", 1)[-1]
+                label = field == "m_LabelString"
+                line = f"`{f}`" + (f" › `{obj}`" if obj else "") + f" › {stem(script) or 'component'} › `{path}`" + \
+                    (" (an AssetLabelReference field)" if label else "")
+                if label or any(x in addr_vars(script, src) for x in path.split(".")): out[val][0].append(line)
+                elif "Addressables" in src.get(script, "") or re.search(r"addr|label|key", field, re.I): out[val][1].append(line)
+    return out
+
+
+def uses_localization():
+    return b'"com.unity.localization"' in (read_bytes("Packages/manifest.json") or b"")
 
 
 def settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched):
@@ -1299,27 +1617,53 @@ def settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched
                   "Load it by its new name or path there too (a constant or `nameof`-style helper keeps them in step), or move it back.")
 
     # ---- Addressables addresses and labels
-    if any(is_group(p) or is_addr_settings(p) for p in st):
+    # (a build clears a label that isn't in the settings' label table from every entry, so a label counts only when it's
+    # in the table and on an entry: Unity's "remove label" changes the table alone)
+    groups = sorted(p for p in st if is_group(p))
+    table_file = next((p for p in sorted(st) if is_addr_settings(p)), None) or next((f for f in files if is_addr_settings(f)), None)
+    if groups or table_file in st:
         now = addr_now(files, st, staged)
-        now_addr = {a for e in now.values() for g, a, l in e}
-        now_lab = {x for e in now.values() for g, a, l in e for x in l}
-        s_ = code()[0]
-        for p in sorted(x for x in st if is_group(x)):
-            old = addr_entries(head_file(p)) or []
-            new = now.get(p, [])
-            by_guid = {g: a for g, a, l in new}
-            for g, a, l in old:
-                if not a or a in now_addr: continue
-                to = by_guid.get(g) or next((x for e in now.values() for gg, x, ll in e if gg == g), None)
-                block("The Addressables address", a, to, code_hits(s_, ADDR_CALL % re.escape(a)), f"{p}:{a}",
-                      "Load it by the new address in the code too, or set the address back.")
-            for lab in sorted({x for g, a, l in old for x in l} - now_lab):
-                users = code_hits(s_, ADDR_CALL % re.escape(lab))
-                for f in files:
-                    if f.endswith((".unity", ".prefab", ".asset")) and not third_party(f):
-                        d = read_bytes(f)
-                        if d and b"m_LabelString: " + lab.encode() in d: users.append(f"`{f}` (an AssetLabelReference field)")
-                block("The Addressables label", lab, None, users, f"{p}:{lab}", "Put the label back on the entries, or change these.")
+        table = (addr_label_table(target_file(table_file, staged) if table_file in st else read_bytes(table_file)) if table_file else None)
+        table_was = addr_label_table(head_file(table_file)) if table_file in st else table
+        live = lambda l, t: [x for x in l if t is None or x in t]
+        was = {p: addr_entries(head_file(p)) or [] for p in groups}
+        was.update({p: e for p, e in now.items() if p not in st})
+        was = {p: [(g, a, live(l, table_was)) for g, a, l in e] for p, e in was.items()}
+        at = {g: (a, live(l, table)) for e in now.values() for g, a, l in e}   # asset guid -> its address and labels now
+        now_addr = {a for a, l in at.values()}
+        now_lab = {x for a, l in at.values() for x in l}
+        all_lab = {x for e in was.values() for g, a, l in e for x in l}
+        gone_a, gone_l = {}, {}   # name -> where it was
+        for p, e in sorted(was.items()):
+            for g, a, l in e:
+                if a and a not in now_addr: gone_a.setdefault(a, (p, g))
+                for x in l:
+                    if x not in now_lab: gone_l.setdefault(x, {}).setdefault(p if p in st else table_file, []).append((g, l))
+        uses = addr_uses(list(gone_l) + [a for a in gone_a if a not in gone_l], files, code()[0]) if gone_a or gone_l else {}
+        def report(what, n, to, keys, fix, extra=()):
+            if any(k in acc for k in keys): return
+            sure, maybe = uses[n]
+            sure = list(extra) + list(dict.fromkeys(sure))
+            block(what, n, to, sure, keys[0], fix)
+            maybe = [x for x in dict.fromkeys(maybe) if x not in sure]
+            if maybe: notes.append(f"{what} `{n}` was " + (f"renamed to `{to}`" if to else "removed or renamed") + "; the same text is "
+                                   "here too (check whether it loads it):\n" + "\n".join(f"    - {l}" for l in maybe[:10]))
+        for a, (p, g) in sorted(gone_a.items()):
+            report("The Addressables address", a, (at.get(g) or ("",))[0] or None, [f"{p}:{a}"],
+                   "Load it by the new address there too, or set the address back.")
+        for lab, by_file in sorted(gone_l.items()):
+            had = [(g, l) for v in by_file.values() for g, l in v]
+            gained = [set(at[g][1]) - set(l) - all_lab for g, l in had if g in at]   # new labels on the entries that had it
+            same = set.intersection(*gained) if gained else set()
+            extra = []
+            if gained and uses_localization() and (lab == "Locale" or lab.startswith("Locale-")):
+                extra = ["Unity's Localization package " + ("finds the project's locales by this label" if lab == "Locale" else
+                         f"preloads the `{lab[7:]}` tables by this label")]
+            report("The Addressables label", lab, next(iter(same)) if len(same) == 1 else None, [f"{p}:{lab}" for p in sorted(by_file)],
+                   "Use the new label there too, or put it back on the entries." if table is None or lab in table or lab not in
+                   {x for e in now.values() for g, a, l in e for x in l} else "Add it to the label list again (Addressables Groups > "
+                   "Labels; entries keep it until the next build clears it), or change these.", extra)
+        if len(uses) > 40: notes.append(f"{len(uses)} Addressables addresses or labels are gone; saved fields were searched for the first 40 only.")
 
     # ---- tags, layers and sorting layers
     if TAG_FILE in st and st[TAG_FILE] == "M":
@@ -1340,16 +1684,15 @@ def settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched
                     on = objects_where(files, lambda v, i=i: v.get("m_Layer") == i, None if i else None, limit=5)
                     if on: notes.append(f"Layer {i} (`{l}`) has no name now, but objects are still on it: "
                                         + ", ".join(on) + (" and more" if len(on) >= 5 else "") + ".")
-            new_ids = {u: n for n, u in new["sorting"]}
+            new_ids = {int32(u): n for n, u in new["sorting"]}
             new_names = {n for n, u in new["sorting"]}
+            on = on_sorting_layers(files, {int32(u) for n, u in old["sorting"]} - set(new_ids) - {None})
             for n, u in old["sorting"]:
-                if n in new_names: continue
-                to = new_ids.get(u)
-                block("The sorting layer", n, to, code_hits(s_, SORT_CALL % re.escape(n)), f"sorting:{n}")
-                if u not in new_ids:
-                    on = renderers_on_sorting_layer(files, u)
-                    if on: notes.append(f"The sorting layer `{n}` was removed, but renderers in these files still use it "
-                                        f"(Unity draws them on Default): " + ", ".join(on) + ".")
+                if n not in new_names: block("The sorting layer", n, new_ids.get(int32(u)), code_hits(s_, SORT_CALL % re.escape(n)), f"sorting:{n}")
+                if on.get(int32(u)):   # renderers keep the id: a layer added again under the same name has another one
+                    notes.append(f"The sorting layer `{n}` was removed" + (" and added again with a new id" if n in new_names else "")
+                                 + ", but renderers in these files still use the old one (Unity draws them on Default): "
+                                 + ", ".join(on[int32(u)]) + ".")
 
     # ---- new code that names a scene, tag, layer, sorting layer or address that doesn't exist
     if cs_touched:
@@ -1413,7 +1756,9 @@ def settings_refs(q, files, src):
     if addr or label:
         idx = index()
         secs["Addressables entries"] = [f"`{idx.get(g, g)}` (group `{stem(f)}`)" for f, g in (addr + label)]
-        secs["Code that loads it"] = code_hits(src, ADDR_CALL % re.escape(q))
+        sure, maybe = addr_uses([q], files, src)[q]
+        secs["Code and saved fields that load it"] = list(dict.fromkeys(sure))
+        secs["The same text elsewhere (may load it)"] = [x for x in dict.fromkeys(maybe) if x not in sure]
     if not print_sections({k: v for k, v in secs.items() if v}):
         print("\nNothing uses it by name.")
     return True
@@ -1515,13 +1860,27 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
         for m, acts in (info or {}).get("maps", []):
             for a, _ in acts: now_msgs.setdefault(input_message(a), []).append((f, m + "/" + a))
     _users = {}
+    s_new = lambda p: (target_file(p, staged) or b"").decode("utf-8", "replace")
 
     def users(g):   # PlayerInputs that use the actions file with guid g: [(scene or prefab, entry)]
         if g not in _users:
             _users[g] = sorted((f, e) for f, sm in scanned(files).items() for e in sm.get("i", ()) if g and e[0] == g)
         return _users[g]
 
-    # an .inputactions file changed or was deleted: what used the names that are gone (from every actions file)
+    links = None
+    def linked():
+        nonlocal links
+        if links is None:
+            links = AssetLinks(files, code, asset_guids(now_info, ia_changed, idx),
+                               "PlayerInput")
+        return links
+    lower = {f: {x.lower() for x in input_names(info)} for f, info in now_info.items()}   # the Input System ignores case
+    msgs_of = {f: {input_message(a) for m, acts in (info or {}).get("maps", []) for a, _ in acts} for f, info in now_info.items()}
+    # `InputSystem.actions` is the project-wide asset, set in Project Settings
+    m_ = re.search(rb"com\.unity\.input\.settings\.actions: *\{[^}]*guid: ([0-9a-f]{32})", read_bytes("ProjectSettings/EditorBuildSettings.asset") or b"")
+    project_wide = {idx.get(m_.group(1).decode(), "")} - {""} if m_ else set()
+
+    # an .inputactions file changed or was deleted: what used the names that are gone from it
     for p in sorted(ia_changed):
         old = input_actions(head_file(p))
         if old is None: continue
@@ -1530,10 +1889,8 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
             notes.append(f"`{p}` can't be read as an actions file (JSON) any more: a merge conflict, or a hand edit gone wrong?")
             continue
         oldn, newn = input_names(old), input_names(new)
-        other = {}
-        for f, info in now_info.items():
-            if f != p: other.update(input_names(info))
-        have = {x.lower() for x in newn} | {x.lower() for x in other}   # the Input System ignores case in names
+        have = {x.lower() for x in newn}
+        new_msgs = {input_message(a) for m, acts in new["maps"] for a, _ in acts}
         gone = {n: k for n, k in oldn.items() if n.lower() not in have}
         if not gone: continue
         s_, d_, b_ = code()
@@ -1561,7 +1918,15 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
         for n, kind in sorted(gone.items()):
             if f"{p}:{n}" in accepted: continue
             to = renamed_to(n, kind)
-            lines = [f"    - {h}" for h in code_hits(s_, INPUT_CALL % ("(?i:" + re.escape(n) + ")"))[:10]]
+            hits = code_hits(s_, INPUT_CALL % ("(?i:" + re.escape(n) + ")"))
+            others = sorted(f for f in now_info if f != p and n.lower() in lower[f])
+            if others and hits:   # another actions file has the name: does this code look there?
+                how = {h: linked().verdict(hit_file(h), p, lambda f: n.lower() in lower.get(f, ()),
+                                           [(project_wide, True)] if project_wide and "InputSystem.actions" in h else None) for h in hits}
+                unclear = [h for h in hits if how[h] == "unclear"]
+                if unclear: notes.append(unclear_note(f"The {what[kind]}", n, p, to, others, unclear))
+                hits = [h for h in hits if how[h] == "broken"]
+            lines = [f"    - {h}" for h in hits[:10]]
             if kind == "map":
                 lines += [f"    - {player_input_label(f, e)}: default action map" for f, e in us if e[2].lower() == n.lower()]
             if kind == "scheme":
@@ -1569,8 +1934,13 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
             if kind == "action":
                 msg = input_message(n)
                 talk = [(f, e) for f, e in us if e[1] in (0, 1)]
-                if talk and msg not in now_msgs:
+                if talk and msg not in new_msgs:
+                    others = sorted(f for f in now_info if f != p and msg in msgs_of[f])
                     for h, on in message_receivers(s_, msg, talk, idx):
+                        if others:   # the other file's PlayerInput may be the one that calls this script
+                            how = linked().verdict(hit_file(h), p, lambda f: msg in msgs_of.get(f, ()))
+                            if how == "unclear": notes.append(unclear_note(f"The {what[kind]}", n, p, to, others, [h + f": `{msg}`"]))
+                            if how != "broken": continue
                         lines.append(f"    - {h}" + (" (on " + ", ".join(f"`{u}`" for u in on[:3]) + ")" if on else "")
                                      + f": PlayerInput calls `{msg}` for this action" + (f"; now `{input_message(to)}`" if to else ""))
             if not lines: continue
@@ -1613,16 +1983,19 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
                                     f"`bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
 
     # code that now finds an action, map or control scheme by a name no actions file has
-    lower_names = {n.lower() for n in now_names}
     if cs_touched and now_names and all(i is not None for i in now_info.values()):
         for p in sorted(cs_touched):
             rx = INPUT_CALL % r'[^"\n]+'
             newl = set(re.findall(rx, strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
             oldl = set(re.findall(rx, strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
             for n in sorted(newl - oldl):
-                if n.lower() in lower_names or re.fullmatch(r"[0-9a-f-]{32,36}", n) or f"{p}:{n}" in accepted: continue
-                notes.append(f"`{p}` finds the input action, map or control scheme `{n}` by name, but no .inputactions file "
-                             "in the project has it (a typo?).")
+                if re.fullmatch(r"[0-9a-f-]{32,36}", n) or f"{p}:{n}" in accepted: continue
+                where = "no .inputactions file in the project has it"
+                if any(n.lower() in x for x in lower.values()):
+                    used = [] if "InputSystem.actions" in s_new(p) else linked().lacks(p, lambda f: n.lower() in lower.get(f, ()))
+                    if not used: continue
+                    where = "the actions file it uses doesn't have it (" + ", ".join(f"`{f}`" for f in used[:3]) + ")"
+                notes.append(f"`{p}` finds the input action, map or control scheme `{n}` by name, but {where} (a typo?).")
     return problems, notes
 
 
@@ -1724,7 +2097,7 @@ def refs(args):
     if cls:   # Visual Scripting graphs name members by class and member name
         summ_all = scanned(files)
         fam = {c for c, _ in family}
-        g_ = sorted({f + (f" (`{c}.{m}`)" if not member else "") for f, sm in summ_all.items() for c, m in sm.get("v", ())
+        g_ = sorted({f"`{f}`" + ("" if member else f" (`{c}.{m}`)" if m else f" (`{c}`)") for f, sm in summ_all.items() for c, m in sm.get("v", ())
                      if c in fam and (not member or m == member)})
         if g_: sections["Visual Scripting graphs"] = g_
     if target_path and target_path.endswith(".signal") and guid:   # a Timeline signal: who fires it, what it calls
@@ -2417,44 +2790,58 @@ def analyse_guard(staged=False):
 
     # ---- Animator parameters and states that code sets by name, removed or renamed in a controller
     ctrl = [p for p, c in st.items() if p.endswith(".controller") and c in "MD"]
+    ctrl_now, ctrl_links = None, None
+    def controllers():   # {controller: its names now}
+        nonlocal ctrl_now, files
+        if ctrl_now is None:
+            if not files: files = project_files()
+            ctrl_now = {f: controller_names(target_file(f, staged) if f in st else read_bytes(f)) for f in files if f.endswith(".controller")}
+        return ctrl_now
+    def anim_links():
+        nonlocal ctrl_links
+        if ctrl_links is None:
+            paths = set(controllers()) | {f for f in files if f.endswith(".overrideController")}
+            ctrl_links = AssetLinks(files, code, asset_guids(paths, ctrl, index()), "Animator", base_controllers(files))
+        return ctrl_links
     if ctrl:
-        if not files: files = project_files()
+        now = controllers()
         s_, d_, b_ = code()
-        now_names = set()
-        for f in files:
-            if f.endswith((".controller", ".overrideController")):
-                now_names |= controller_names(target_file(f, staged) if f in st else read_bytes(f))
         for p in sorted(ctrl):
-            gone_n = controller_names(head_file(p)) - controller_names(target_file(p, staged) if st[p] == "M" else b"") - now_names
-            for n in sorted(gone_n):
+            old, new = controller_names(head_file(p)), controller_names(target_file(p, staged)) if st[p] == "M" else set()
+            for n in sorted(old - new):
                 if f"{p}:{n}" in accepted: continue
                 hits = code_hits(s_, ANIM_CALL % re.escape(n))
+                others = sorted(f for f in now if f != p and n in now[f])
+                which = " (or any other controller)"
+                if hits and others:   # another controller has the name: does this code's Animator use that one?
+                    how = {f: anim_links().verdict(f, p, lambda x: n in now.get(x, ())) for f in {hit_file(h) for h in hits}}
+                    unclear = [h for h in hits if how[hit_file(h)] == "unclear"]
+                    if unclear: notes.append(unclear_note("The Animator parameter or state", n, p, None, others, unclear))
+                    hits = [h for h in hits if how[hit_file(h)] == "broken"]
+                    which = ", the controller this code's Animator uses (others still have it)"
                 if hits:
-                    problems.append(f"`{n}` is no longer a parameter or state of `{p}` (or any other controller), but code still uses it by name "
+                    problems.append(f"`{n}` is no longer a parameter or state of `{p}`{which}, but code still uses it by name "
                                     "(Unity only logs a warning when it runs):\n" + "\n".join(f"    - {h}" for h in hits[:10])
                                     + f"\n  Rename it in the code too, or put it back. If intended: `bash .ai/bin/ai-log.sh guard accept {p}:{n}`.")
-                elif "." not in n:
+                elif "." not in n and not others:
                     built = built_hits(s_, ANIM_CALL, n)
                     if built:
                         notes.append(f"`{n}` is no longer a parameter or state of `{p}`; code builds Animator names at runtime "
                                      "that may produce it (check these):\n" + "\n".join(f"    - {h}" for h in built))
     cs_touched = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
-    if cs_touched:
-        names_all = None
-        for p in sorted(cs_touched):
-            newl = set(re.findall(ANIM_CALL % r'[A-Za-z_][\w .-]*', strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
-            oldl = set(re.findall(ANIM_CALL % r'[A-Za-z_][\w .-]*', strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
-            fresh_l = newl - oldl
-            if not fresh_l: continue
-            if names_all is None:
-                if not files: files = project_files()
-                names_all = set()
-                for f in files:
-                    if f.endswith((".controller", ".overrideController")): names_all |= controller_names(read_bytes(f))
-                if not names_all: break   # no text controllers to check against (binary, or none)
-            for n in sorted(fresh_l - names_all):
-                notes.append(f"`{p}` uses Animator parameter or state `{n}` by name, but no controller in the project has it "
-                             "(a typo, or a controller from a package?).")
+    for p in sorted(cs_touched):
+        rx = ANIM_CALL % r'[A-Za-z_][\w .-]*'
+        newl = set(re.findall(rx, strip_comments((target_file(p, staged) or b"").decode("utf-8", "replace"))))
+        oldl = set(re.findall(rx, strip_comments((head_file(p) or b"").decode("utf-8", "replace"))))
+        for n in sorted(newl - oldl):
+            now = controllers()
+            if not any(now.values()): break   # no controllers to check against
+            where = "no controller in the project has it (a typo, or a controller from a package?)"
+            if any(n in x for x in now.values()):
+                used = anim_links().lacks(p, lambda x: n in now.get(x, ()))
+                if not used: continue
+                where = "the controller its Animator uses doesn't have it (" + ", ".join(f"`{x}`" for x in used[:3]) + "): a typo?"
+            notes.append(f"`{p}` uses Animator parameter or state `{n}` by name, but {where}.")
 
     # ---- the Input System: names that code and PlayerInput use, gone from .inputactions files; On<Action> methods
     ia_changed = [p for p, c in st.items() if p.endswith(".inputactions") and c in "MD"]

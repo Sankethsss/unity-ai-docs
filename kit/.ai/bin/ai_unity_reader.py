@@ -888,13 +888,16 @@ def ui_documents(data, objs=None):
 
 # ---------------------------------------------------------------- Visual Scripting
 _VS_MEMBER = re.compile(rb'"member"\s*:\s*\{')
+_VS_TYPE = re.compile(rb'"type"\s*:\s*"([\w.+`]+)"')   # a unit that names only a class (Expose, Literal)
 
 
 def graph_members(data):
     """[[class, member]] that Visual Scripting graphs saved in this file (script and state graph assets, or graphs
-    embedded in a scene or prefab) call or read: each unit's "member" (name and target type, saved as JSON)."""
-    if not data or b'"member"' not in data: return []
-    out = set()
+    embedded in a scene or prefab) call or read: each unit's "member" (name and target type, saved as JSON). A class that
+    a unit names without a member has "" as the member."""
+    if not data or b"Unity.VisualScripting." not in data and b'"member"' not in data: return []
+    out = {(_short_cls(t.decode()), "") for t in _VS_TYPE.findall(data)
+           if not re.match(rb"(?:System|UnityEngine|UnityEditor|Unity)\.", t)}
     for m in _VS_MEMBER.finditer(data):
         i, depth, j = m.end() - 1, 0, m.end() - 1
         while j < len(data) and j - i < 4000:
@@ -972,6 +975,12 @@ def tag_manager(data):
             sorting = [(str(x.get("name") or ""), x.get("uniqueID")) for x in v.get("m_SortingLayers") or [] if isinstance(x, dict)]
             return {"tags": tags, "layers": layers, "sorting": sorting}
     return None
+
+
+def file_key(st):
+    """What the caches in .ai/.state/ know a file by: size, modification time and change time. The change time can't be
+    set, so a file replaced by one with the same size and time (a restored backup) is read again too."""
+    return f"{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
 
 
 # ---------------------------------------------------------------- every asset's guid
@@ -1187,7 +1196,7 @@ def _asset_index(root):
                 else:
                     try: st = os.stat(full)
                     except OSError: continue
-                    key = f"{st.st_size}:{st.st_mtime_ns}"
+                    key = file_key(st)
                     hit = cache.get(r)
                     found.append((r, key, hit[1] if hit and hit[0] == key else None))
         todo = [r for r, key, g in found if g is None]
@@ -1328,7 +1337,8 @@ class Prefetch:
 
 
 # ---------------------------------------------------------------- what each scene, prefab and asset refers to
-SCAN_VERSION = 5   # 5: PlayerInput ("i"), signal receivers and emitters ("sr", "se"), UIDocuments ("u"), graph members ("v")
+SCAN_VERSION = 6   # 6: classes that graph units name without a member
+# 5: PlayerInput ("i"), signal receivers and emitters ("sr", "se"), UIDocuments ("u"), graph members ("v")
 _GUID_TXT = re.compile(rb"(?<![0-9a-f])([0-9a-f]{32})(?![0-9a-f])")   # what hex_guids() finds, faster
 _NOT_HEX = bytes(c if c in b"0123456789abcdef" else 32 for c in range(256))
 
@@ -1418,7 +1428,7 @@ def scan_index(root, files):
     for f in files:
         try: st = os.stat(os.path.join(root, f))
         except OSError: continue
-        key = f"{st.st_size}:{st.st_mtime_ns}"
+        key = file_key(st)
         hit = old.get(f)
         todo.append((f, key, hit[1] if hit and hit[0] == key else None))
     pf = Prefetch(os.path.join(root, f) for f, key, summ in todo if summ is None)

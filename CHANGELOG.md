@@ -6,6 +6,45 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.25.1 (2026-12-22)
+
+Fixes for v0.24 and v0.25, found with files that Unity itself wrote and with real projects' data.
+
+**Sorting layers**
+- **A removed sorting layer is found on the renderers that still use it.** `TagManager.asset` has a layer's id unsigned (`4011280219`) and renderers have it signed (`-283687077`), so the check missed every id above 2^31, about half of them. It also reads binary scenes and prefabs now, and prefab instances that override the layer.
+- A layer removed and added again under the same name has a new id, so renderers lose it: that's a note too.
+
+**Addressables labels and addresses**
+- **A label removed in Unity is caught.** Unity takes it off the settings' label list only; the entries keep it until the next build clears it. The guard looked at the entries alone. A label now counts when it is in the list and on an entry.
+- **Names that reach the call through a variable are caught:** a field or constant passed to an `Addressables` call, in code or in the value a component saves for it. So are calls that span lines, and lists of labels. Real projects load by variable far more often than by a string in the call.
+- The same text elsewhere, with nothing to show that it loads the entry, is a note.
+- A renamed label is reported once, with its new name, however many groups had it. `boss` no longer matches a saved `bosses`. An AssetLabelReference in a binary file is read, and the message names its object and field.
+- In projects with Unity's Localization package, removing or renaming a `Locale` or `Locale-<code>` label is blocked: the package loads locales and preloads tables by them.
+
+**Caches**
+- **The facts are refreshed after every kind of change they're read from.** A session refreshed them only for a changed scene, prefab, script or Build Settings, so they stayed out of date after a change to a `.uxml`, `.inputactions`, `.asset`, `.playable`, `.signal` or `.meta` file, or a branch switch that only deleted files.
+- **The Stop hook's reused answer depends on everyone's uncommitted changes, not just the agent's.** If a teammate or the Unity Editor fixed (or broke) a reference, the hook repeated its old answer. This costs about 0.1 s per check on a 37-scene project (0.73 s to 0.84 s).
+- A file swapped for one of the same size and time (a restored backup) is read again.
+- Facts written while files were changing (a branch switch during a background refresh) are refreshed at the next session.
+
+**The same name in two assets**
+- **UI Toolkit, the Input System and Animators:** a name that is gone from one `.uxml` file, `.inputactions` file or Animator controller is no longer hidden by an unrelated one that still has it. The guard works out which one a script uses: the UIDocument, PlayerInput or Animator on its object, the ones its fields point to, assets it loads by path, and the project-wide actions for `InputSystem.actions`. It follows prefab instances, and the asset an instance or variant puts in place of the prefab's own.
+- UXML templates count as part of the documents that include them, an override controller has its base controller's names, and a StateMachineBehaviour uses the controller it is in.
+- A script that uses the changed file is blocked, and one that uses another isn't mentioned. When the kit can't tell (a component taken from a child or another object, a field left empty, a script attached nowhere), the lookup is a note.
+- PlayerInput's default map and scheme, and the `On<Action>` methods it calls, are checked against its own actions file only.
+- New code that looks up a name its own document, actions file or controller doesn't have gets a note, even if another has it.
+
+**Visual Scripting**
+- A class that a graph only names, without calling a member (an Expose unit), counts as used: renaming it is blocked, and `refs` lists the graph.
+
+**Checked with real files**
+- Binary PlayerInput components, script and state graphs, graphs embedded in scenes, Timeline signals and label references saved by Unity 2022.3 and 6000.3 read the same as their text versions. Some of those files are now test fixtures.
+- After 13 branch switches, merges, reverts and stashes in a real project, the guard, `refs` and `verify` gave the answers a run without caches gives.
+
+**Upgrade note:** the scan and facts caches are rebuilt once after the upgrade.
+
+---
+
 ## 0.25.0 (2026-12-21)
 
 **Names kept in settings.** Scene names, Addressables addresses and labels, tags, layers and sorting layers are strings in code and saved data; renaming one compiles and fails only when it runs.

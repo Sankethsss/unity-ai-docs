@@ -3456,7 +3456,7 @@ CS
   perl -0pi -e 's/    m_SerializedLabels:\n    - bosses\n/    m_SerializedLabels: []\n/' "$GR"
   out="$(cli "$P" guard)"
   has  "addressables: a label code loads, removed"      "$out" 'The Addressables label `bosses` was removed or renamed'
-  has  "...and an AssetLabelReference that saves it"    "$out" '`Assets/Prefabs/Spawner.prefab` (an AssetLabelReference field)'
+  has  "...and an AssetLabelReference that saves it"    "$out" '`Assets/Prefabs/Spawner.prefab` › `Spawner` › Flow › `waveLabel.m_LabelString` (an AssetLabelReference field)'
   ( cd "$P" && git checkout -q -- . )
   perl -pi -e 's/m_Address: CaveScene/m_Address: Cave/' "$GR"
   has  "addressables: a scene address, renamed"         "$(cli "$P" guard)" 'The Addressables address `CaveScene` was renamed to `Cave`'
@@ -3503,6 +3503,440 @@ CS
   out="$(cli "$P" refs Enemies/Boss)"
   has  "refs: an Addressables address: the entry"       "$out" '`Assets/Enemies/Boss.prefab` (group `Enemies`)'
   has  "...and the code that loads it"                  "$out" 'Addressables.InstantiateAsync("Enemies/Boss")'
+fi
+
+# ---------------------------------------------------------------- binary files that Unity itself wrote (2022.3 and 6000.3):
+# PlayerInput, Visual Scripting graphs, sorting layers, Addressables labels
+
+section "unityfiles"
+if ! skip; then
+  P=$(new_project unityfiles); FX="$HERE/fixtures/binary/unity"
+  AD="Assets/AddressableAssetsData"; mkdir -p "$P/$AD/AssetGroups" "$P/Assets/Input" "$P/Assets/Graphs" "$P/Assets/Prefabs"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  put() { cp "$FX/$1" "$P/$2"; meta "$2" "$3"; }
+  put Arena.unity Assets/Scenes/Arena.unity 0000000000000000000000000000b001
+  put Arena6000.unity Assets/Scenes/Arena6000.unity 0000000000000000000000000000b002
+  put Override.unity Assets/Scenes/Override.unity 0000000000000000000000000000b003
+  put HeroGraph.asset Assets/Graphs/HeroGraph.asset 0000000000000000000000000000b004
+  put HeroStates.asset Assets/Graphs/HeroStates.asset 0000000000000000000000000000b005
+  put HeroGraph6000.asset Assets/Graphs/HeroGraph6000.asset 0000000000000000000000000000b006
+  put ExposeOnly.asset Assets/Graphs/ExposeOnly.asset 0000000000000000000000000000b007
+  put Sprite.prefab Assets/Prefabs/Sprite.prefab 0000000000000000000000000000b008
+  put Spawner.prefab Assets/Prefabs/Spawner.prefab 0000000000000000000000000000b009
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: T\n--- !u!212 &2\nSpriteRenderer:\n  m_GameObject: {fileID: 1}\n  m_SortingLayerID: -659823797\n' > "$P/Assets/Prefabs/TextSprite.prefab"; meta Assets/Prefabs/TextSprite.prefab 0000000000000000000000000000b013
+  put Group-Enemies.asset "$AD/AssetGroups/Enemies.asset" 0000000000000000000000000000b010
+  put Group-More.asset "$AD/AssetGroups/More.asset" 0000000000000000000000000000b011
+  put Settings-1-start.asset "$AD/AddressableAssetSettings.asset" 0000000000000000000000000000b012
+  cp "$FX/TagManager.asset" "$P/ProjectSettings/TagManager.asset"
+  printf '{ "name": "Controls", "maps": [ { "name": "Player", "id": "a", "actions": [ { "name": "Jump", "type": "Button", "id": "b" }, { "name": "Primary Fire", "type": "Button", "id": "c" } ], "bindings": [] } ], "controlSchemes": [ { "name": "Keyboard", "bindingGroup": "Keyboard", "devices": [] } ] }\n' > "$P/Assets/Input/Controls.inputactions"
+  meta Assets/Input/Controls.inputactions 46747891950d14ec6bb4087efd64ee40
+  printf 'using UnityEngine;\npublic class Hero : MonoBehaviour {\n    public float speed = 3;\n    public int Lives { get; set; }\n    public void OnJump() { }\n    public void Jump() { }\n    public void Say(string text) { }\n}\n' > "$P/Assets/Scripts/Hero.cs"
+  meta Assets/Scripts/Hero.cs 796602bc7a0f74279b76dee2c3ba591e
+  printf 'using UnityEngine;\nusing UnityEngine.AddressableAssets;\npublic class Spawner : MonoBehaviour { public AssetLabelReference wave; }\n' > "$P/Assets/Scripts/Spawner.cs"
+  meta Assets/Scripts/Spawner.cs 29907f554e81646b7abe32a2600e692c
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  back() { ( cd "$P" && git checkout -q HEAD -- . ); }
+  equals "unity files: the project starts clean"        "$(cli "$P" guard | head -n1)" "OK"
+
+  # PlayerInput in binary scenes
+  perl -pi -e 's/"name": "Jump"/"name": "Leap"/' "$P/Assets/Input/Controls.inputactions"
+  out="$(cli "$P" guard)"
+  has  "binary PlayerInput: its message method (2022.3)" "$out" '(on `Assets/Scenes/Arena.unity`, `Assets/Scenes/Arena6000.unity`)'
+  back; perl -pi -e 's/"name": "Player"/"name": "Hero"/; s/"name": "Keyboard"/"name": "Keys"/' "$P/Assets/Input/Controls.inputactions"
+  out="$(cli "$P" guard)"
+  has  "binary PlayerInput: the default map"            "$out" '`Assets/Scenes/Arena.unity` › `Player` (Send Messages): default action map'
+  has  "...and scheme, in a 6000.3 scene"               "$out" '`Assets/Scenes/Arena6000.unity` › `Player` (Send Messages): default control scheme'
+  back; sed 's/"Controls"/"Other"/' "$P/Assets/Input/Controls.inputactions" > "$P/Assets/Input/Other.inputactions"; meta Assets/Input/Other.inputactions 0000000000000000000000000000b014
+  perl -pi -e 's/"name": "Jump"/"name": "Leap"/; s/"name": "Player"/"name": "Hero"/' "$P/Assets/Input/Controls.inputactions"
+  out="$(cli "$P" guard)"
+  has  "binary PlayerInput: another file with the same action doesn't hide it" "$out" 'PlayerInput calls `OnJump` for this action'
+  has  "...nor its default map"                         "$out" '`Assets/Scenes/Arena.unity` › `Player` (Send Messages): default action map'
+  rm "$P/Assets/Input/Other.inputactions" "$P/Assets/Input/Other.inputactions.meta"
+  back; perl -pi -e 's/void OnJump/void OnHop/' "$P/Assets/Scripts/Hero.cs"
+  has  "binary PlayerInput: an On<Action> method renamed" "$(cli "$P" guard)" '`Hero.OnJump` was renamed to `OnHop`, but PlayerInput calls `OnJump`'
+
+  # Visual Scripting in binary graph assets, state graphs and scenes
+  back; perl -pi -e 's/float speed/float pace/' "$P/Assets/Scripts/Hero.cs"
+  out="$(cli "$P" guard)"
+  has  "binary graphs: a field a graph reads, renamed"  "$out" '`Hero.speed` was renamed to `pace`, but Visual Scripting graphs use it'
+  for f in Graphs/HeroGraph.asset Graphs/HeroStates.asset Graphs/HeroGraph6000.asset Scenes/Arena.unity Scenes/Arena6000.unity; do
+    has "...in $f"                                      "$out" "\`Assets/$f\`"
+  done
+  back; ( cd "$P" && git mv Assets/Scripts/Hero.cs Assets/Scripts/Knight.cs && git mv Assets/Scripts/Hero.cs.meta Assets/Scripts/Knight.cs.meta )
+  perl -pi -e 's/class Hero/class Knight/' "$P/Assets/Scripts/Knight.cs"
+  has  "binary graphs: a class an Expose unit names, renamed" "$(cli "$P" guard)" '`Assets/Graphs/ExposeOnly.asset`'
+  ( cd "$P" && git mv Assets/Scripts/Knight.cs Assets/Scripts/Hero.cs && git mv Assets/Scripts/Knight.cs.meta Assets/Scripts/Hero.cs.meta ); back
+  has  "refs: a class lists the graphs that name it"    "$(cli "$P" refs Hero)" '`Assets/Graphs/ExposeOnly.asset` (`Hero`)'
+
+  # a sorting layer removed: TagManager has the id unsigned (3635143499), renderers have it signed (-659823797)
+  cat > "$P/ProjectSettings/TagManager.asset" <<'YAML'
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!78 &1
+TagManager:
+  serializedVersion: 2
+  tags: []
+  layers:
+  - Default
+  - TransparentFX
+  - Ignore Raycast
+  - 
+  - Water
+  - UI
+  m_SortingLayers:
+  - name: Default
+    uniqueID: 0
+    locked: 0
+  - name: New Layer 1
+    uniqueID: 1209527723
+    locked: 0
+YAML
+  out="$(cli "$P" guard)"
+  has  "sorting layers: removed, an id over 2^31: binary renderers" "$out" 'The sorting layer `New Layer 2` was removed, but renderers in these files still use the old one'
+  has  "...a prefab"                                    "$out" '`Assets/Prefabs/Sprite.prefab`'
+  has  "...a text prefab"                               "$out" '`Assets/Prefabs/TextSprite.prefab`'
+  has  "...a prefab instance's override"                "$out" '`Assets/Scenes/Override.unity`'
+  hasnt "...not one whose layers are all there"         "$out" 'Arena6000'
+  perl -0pi -e 's/  - name: New Layer 1\n    uniqueID: 1209527723/  - name: New Layer 1\n    uniqueID: 77/' "$P/ProjectSettings/TagManager.asset"
+  has  "sorting layers: added again under its name: a new id" "$(cli "$P" guard)" 'The sorting layer `New Layer 1` was removed and added again with a new id'
+  back
+
+  # Addressables labels, as Unity renames and removes them
+  for f in Enemies More; do cp "$FX/Group-$f-renamed.asset" "$P/$AD/AssetGroups/$f.asset"; done; cp "$FX/Settings-2-renamed.asset" "$P/$AD/AddressableAssetSettings.asset"
+  out="$(cli "$P" guard)"
+  has  "labels: renamed by Unity: the new name"         "$out" 'The Addressables label `bosses` was renamed to `giants`'
+  has  "...the AssetLabelReference in a binary prefab"  "$out" '`Assets/Prefabs/Spawner.prefab` › `Spawner` › Spawner › `wave.m_LabelString`'
+  equals "...reported once, though two groups had it"   "$(printf '%s\n' "$out" | grep -c 'label `bosses` was')" "1"
+  back; cp "$FX/Settings-3-removed.asset" "$P/$AD/AddressableAssetSettings.asset"
+  out="$(cli "$P" guard)"
+  has  "labels: removed by Unity (from the label list only)" "$out" 'The Addressables label `bosses` was removed'
+  has  "...says how to put it back"                     "$out" 'Add it to the label list again'
+  back
+fi
+
+# ---------------------------------------------------------------- Addressables names that reach the call through a variable
+
+section "addrvars"
+if ! skip; then
+  P=$(new_project addrvars); AD="Assets/AddressableAssetsData"; mkdir -p "$P/$AD/AssetGroups" "$P/Packages"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  group() { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: %s\n  m_SerializeEntries:\n%s' "$1" "$2" > "$P/$AD/AssetGroups/$1.asset"; meta "$AD/AssetGroups/$1.asset" "$3"; }
+  entry() { printf '  - m_GUID: %s\n    m_Address: %s\n    m_ReadOnly: 0\n    m_SerializedLabels:\n' "$1" "$2"; shift 2; for l in "$@"; do printf '    - %s\n' "$l"; done; }
+  group Main "$(entry 0000000000000000000000000000c001 tutorial Content boss)
+$(entry 0000000000000000000000000000c002 menu Content Locale-en)
+" 0000000000000000000000000000c101
+  group Extra "$(entry 0000000000000000000000000000c003 extra Content bosses)
+" 0000000000000000000000000000c102
+  printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: AddressableAssetSettings\n  m_LabelTable:\n    m_LabelNames:\n    - Content\n    - boss\n    - bosses\n    - Locale-en\n' > "$P/$AD/AddressableAssetSettings.asset"
+  meta "$AD/AddressableAssetSettings.asset" 0000000000000000000000000000c103
+  printf '{ "dependencies": { "com.unity.localization": "1.5.5" } }\n' > "$P/Packages/manifest.json"
+  cat > "$P/Assets/Scripts/Updater.cs" <<'CS'
+using UnityEngine;
+using UnityEngine.AddressableAssets;
+public class Updater : MonoBehaviour {
+    [SerializeField] private string contentLabel = "Content";
+    void Start() {
+        Addressables.DownloadDependenciesAsync(contentLabel, false);
+        Addressables.LoadAssetAsync<GameObject>(
+            "tutorial");
+        Addressables.LoadAssetsAsync<GameObject>(new List<string>() { "extra", "bosses" }, null, Addressables.MergeMode.Union);
+        if (CompareTag("menu")) { }
+    }
+}
+CS
+  meta Assets/Scripts/Updater.cs 0000000000000000000000000000c104
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Boot\n--- !u!114 &2\nMonoBehaviour:\n  m_GameObject: {fileID: 1}\n  m_Script: {fileID: 11500000, guid: 0000000000000000000000000000c104, type: 3}\n  contentLabel: Content\n' > "$P/Assets/Scenes/Boot.unity"
+  meta Assets/Scenes/Boot.unity 0000000000000000000000000000c105
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  back() { ( cd "$P" && git checkout -q HEAD -- . ); }
+  equals "addr: the project starts clean"               "$(cli "$P" guard | head -n1)" "OK"
+  perl -pi -e 's/- Content$/- Core/' "$P/$AD/AssetGroups/"*.asset "$P/$AD/AddressableAssetSettings.asset"
+  out="$(cli "$P" guard)"
+  has  "addr: a label in a field passed to the call, renamed" "$out" 'The Addressables label `Content` was renamed to `Core`'
+  has  "...the field's value in code"                   "$out" 'contentLabel = "Content"'
+  has  "...and saved in a scene"                        "$out" '`Assets/Scenes/Boot.unity` › `Boot` › Updater › `contentLabel`'
+  back; perl -ni -e 'print unless /- Content$/ && !$d++' "$P/$AD/AssetGroups/Main.asset"
+  equals "addr: a label taken off one entry, still on others: passes" "$(cli "$P" guard | head -n1)" "OK"
+  back; perl -pi -e 's/m_Address: tutorial/m_Address: intro/' "$P/$AD/AssetGroups/Main.asset"
+  has  "addr: a call that spans two lines"              "$(cli "$P" guard)" 'Assets/Scripts/Updater.cs:8'
+  back; perl -pi -e 's/- bosses$/- giants/' "$P/$AD/AssetGroups/"*.asset "$P/$AD/AddressableAssetSettings.asset"
+  has  "addr: a list of labels"                         "$(cli "$P" guard)" 'new List<string>() { "extra", "bosses" }'
+  back; perl -pi -e 's/- boss$/- chief/' "$P/$AD/AssetGroups/"*.asset "$P/$AD/AddressableAssetSettings.asset"
+  equals "addr: a label that only starts like one in use: passes" "$(cli "$P" guard | head -n1)" "OK"
+  back; perl -pi -e 's/m_Address: menu/m_Address: home/' "$P/$AD/AssetGroups/Main.asset"
+  out="$(cli "$P" guard)"
+  equals "addr: the same text in an unrelated call doesn't block" "$(printf '%s\n' "$out" | head -n1)" "OK"
+  has  "...it's a note"                                 "$out" 'the same text is here too'
+  back; perl -ni -e 'print unless /- Locale-en$/' "$P/$AD/AddressableAssetSettings.asset"
+  has  "addr: a label the Localization package loads by" "$(cli "$P" guard)" 'preloads the `en` tables by this label'
+  back
+fi
+
+# ---------------------------------------------------------------- caches across branch switches, reverts and other people's
+# changes: warm answers must be the ones a run without caches gives
+
+section "caches"
+if ! skip; then
+  P=$(new_project caches); mkdir -p "$P/Assets/UI" "$P/Assets/Prefabs"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  for n in 1 2 3; do meta "Assets/Scenes/Level$n.unity" "0000000000000000000000000000900$n"; done
+  printf '<ui:UXML xmlns:ui="UnityEngine.UIElements"><ui:Button name="play" /></ui:UXML>\n' > "$P/Assets/UI/Menu.uxml"; meta Assets/UI/Menu.uxml 00000000000000000000000000009010
+  printf '%%YAML 1.1\n--- !u!78 &1\nTagManager:\n  tags:\n  - Enemy\n  layers:\n  - Default\n' > "$P/ProjectSettings/TagManager.asset"
+  printf 'using UnityEngine;\nusing UnityEngine.SceneManagement;\npublic class Flow : MonoBehaviour { void A() { SceneManager.LoadScene("Level2"); if (CompareTag("Enemy")) { } } }\n' > "$P/Assets/Scripts/Flow.cs"
+  meta Assets/Scripts/Flow.cs 00000000000000000000000000009011
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; write_map "$P"
+  cli "$P" unity-facts >/dev/null; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  g() { ( cd "$P" && git "$@" ) >/dev/null 2>&1; }
+  g switch -c ui;      perl -pi -e 's/name="play"/name="start"/' "$P/Assets/UI/Menu.uxml"; g commit -am ui --no-verify; g switch main
+  g switch -c deletes; g rm Assets/Scenes/Level3.unity Assets/Scenes/Level3.unity.meta; g commit -m deletes --no-verify; g switch main
+  g switch -c renames; g mv Assets/Scenes/Level1.unity Assets/Scenes/First.unity; g mv Assets/Scenes/Level1.unity.meta Assets/Scenes/First.unity.meta
+  perl -pi -e 's/^guid: 2222/guid: aaaa/' "$P/Assets/Scripts/Player/Enemy.cs.meta"; g commit -am renames --no-verify; g switch main
+  answers() { cli "$P" guard; for q in Level2 Enemy Level1 First tag:Enemy play start; do cli "$P" refs "$q"; done; }
+  facts() { sed -E 's/ on 20[0-9-]+ [0-9:]+\././' "$P/.ai/generated/unity-facts.md"; }
+  same() {  # $1 = what just happened
+    local w wf; hook "$P" session '{"session_id":"s","hook_event_name":"SessionStart"}' >/dev/null 2>&1; wf="$(facts)"; w="$(answers 2>&1)"
+    rm -rf "$P/.ai/.state"; cli "$P" unity-facts >/dev/null 2>&1
+    equals "caches: $1: facts"   "$wf" "$(facts)"
+    equals "caches: $1: answers" "$w" "$(answers 2>&1)"
+    g checkout -- .ai/generated
+  }
+  same "at the start"
+  g switch ui;               same "a branch that changed a .uxml only"
+  g switch main;             same "back"
+  g switch deletes;          same "a branch that only deleted a scene"
+  g switch main;             same "back again"
+  g switch renames;          same "a branch with a renamed scene and another guid"
+  g switch main; g merge --no-ff --no-edit renames; same "merged"
+  g revert -m 1 --no-edit HEAD; same "the merge reverted"
+  perl -pi -e 's/  - Enemy/  - Foe/' "$P/ProjectSettings/TagManager.asset"; same "an uncommitted tag rename"
+  g stash;                   same "stashed"
+  g stash pop;               same "popped"
+  g checkout -- ProjectSettings; same "reverted"
+
+  # a file replaced by one of the same size and time (a restored backup)
+  cli "$P" refs Enemy >/dev/null; F="$P/Assets/Scripts/Player/Enemy.cs.meta"; cp -p "$F" "$TMP/caches.bak"
+  perl -pi -e 's/^guid: 2222/guid: bbbb/' "$F"; touch -r "$TMP/caches.bak" "$F"
+  has  "caches: a .meta swapped for one of the same size and time" "$(cli "$P" refs Enemy)" 'guid `bbbb2222'
+  cp -p "$TMP/caches.bak" "$F"
+
+  # the Stop hook's reused answer: a file someone else changes, while the agent's own files stay the same
+  turn "$P"; echo "// x" >> "$P/Assets/Scripts/Util.cs"; edited "$P" Assets/Scripts/Util.cs
+  cli "$P" log "Note" --change "Assets/Scripts/Util.cs: a comment" >/dev/null 2>&1
+  hasnt "caches: Stop hook: nothing broken yet"         "$(check "$P")" 'The tag `Enemy`'
+  perl -pi -e 's/  - Enemy/  - Foe/' "$P/ProjectSettings/TagManager.asset"
+  has  "caches: Stop hook: a tag someone else renamed"  "$(check "$P")" 'The tag `Enemy` was renamed to `Foe`'
+  perl -pi -e 's/  - Foe/  - Enemy/' "$P/ProjectSettings/TagManager.asset"
+  hasnt "caches: Stop hook: they put it back"           "$(check "$P")" 'The tag `Enemy`'
+  g checkout -- Assets ProjectSettings
+
+  # a branch switch while the facts are being read (a background run): the next session reads them again
+  mkdir -p "$TMP/switchpy"; printf 'import builtins, os\n_o = builtins.open\ndef _open(p, *a, **k):\n    if str(p).endswith("unity-facts.md") and os.environ.get("AI_TOUCH"): _o(os.environ.pop("AI_TOUCH"), "a").write("\\n")\n    return _o(p, *a, **k)\nbuiltins.open = _open\n' > "$TMP/switchpy/sitecustomize.py"
+  ( cd "$P" && PYTHONPATH="$TMP/switchpy" AI_TOUCH="$P/Assets/Scenes/Level2.unity" python3 .ai/bin/ai-unity-facts.py "$P" "$P/.ai/generated/unity-facts.md" >/dev/null )
+  equals "caches: a file changed while the facts were read is newer than them" \
+    "$(find "$P/Assets/Scenes/Level2.unity" -newer "$P/.ai/generated/unity-facts.md" | wc -l | tr -d ' ')" "1"
+fi
+
+# ---------------------------------------------------------------- the same name in two assets: a name left in another UI document or
+# actions file doesn't hide that it's gone from the one the script uses, and scripts that use the other one aren't blamed
+
+section "twoassets"
+if ! skip; then
+  P=$(new_project twoassets); mkdir -p "$P/Assets/UI" "$P/Assets/Input"
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  G=0000000000000000000000000000
+  uxml() { printf '<ui:UXML xmlns:ui="UnityEngine.UIElements">\n%s\n</ui:UXML>\n' "$2" > "$P/Assets/UI/$1.uxml"; meta "Assets/UI/$1.uxml" "$3"; }
+  BTN='<ui:Button name="play" class="big" />'
+  uxml Menu "$BTN
+<ui:Label name=\"title\" />
+<ui:Template name=\"Row\" src=\"project://database/Assets/UI/Row.uxml?fileID=9197481963319205126&amp;guid=${G}d003&amp;type=3#Row\" />" ${G}d001
+  uxml Other "$BTN
+<ui:Label name=\"title\" />
+<ui:Label name=\"score\" />
+<ui:Label name=\"cell\" />" ${G}d002
+  uxml Row '<ui:Label name="cell" />' ${G}d003
+  script() { printf '%s\n' "$2" > "$P/Assets/Scripts/$1.cs"; meta "Assets/Scripts/$1.cs" "$3"; }
+  view() { echo "using UnityEngine; using UnityEngine.UIElements;
+public class $1 : MonoBehaviour {
+    ${2:-}
+    void OnEnable() {
+        var a = root.Q<Button>(\"play\"); // $1
+        var b = root.Q(className: \"big\"); // $1
+        var c = root.Q(\"cell\"); // $1
+    }
+}"; }
+  script MenuView "$(view MenuView)" ${G}d011; script OtherView "$(view OtherView)" ${G}d012
+  script Popup "$(view Popup '[SerializeField] VisualTreeAsset tree;')" ${G}d013
+  script Finder "$(view Finder)" ${G}d014; script Loose "$(view Loose)" ${G}d015
+  acts() { printf '{"name":"%s","maps":[{"name":"Player","id":"a","actions":[{"name":"Jump","type":"Button","id":"b"},{"name":"Fire","type":"Button","id":"c"}%s],"bindings":[]}],"controlSchemes":[{"name":"Keyboard","bindingGroup":"Keyboard","devices":[]}]}\n' "$1" "$2" > "$P/Assets/Input/$1.inputactions"; meta "Assets/Input/$1.inputactions" "$3"; }
+  acts Controls "" ${G}d021; acts Pad ',{"name":"Dash","type":"Button","id":"d"}' ${G}d022
+  pilot() { echo "using UnityEngine; using UnityEngine.InputSystem;
+public class $1 : MonoBehaviour {
+    ${2:-}
+    void OnJump() { }
+    void Start() { var f = ${3:-GetComponent<PlayerInput>().actions}[\"Fire\"]; }
+}"; }
+  script Hero "$(pilot Hero)" ${G}d031; script Rival "$(pilot Rival)" ${G}d032
+  script Shop "$(pilot Shop 'public InputActionAsset actions;' actions)" ${G}d033
+  script Global "$(pilot Global '' InputSystem.actions)" ${G}d034
+  obj() {  # $1 id, $2 name, then components: "script <guid> [extra line]" | "doc <guid>" | "input <guid>"
+    printf -- '--- !u!1 &%s\nGameObject:\n  m_Name: %s\n' "$1" "$2"; local go=$1 k=1 c; shift 2
+    for c in "$@"; do
+      set -- $c; printf -- '--- !u!114 &%s\nMonoBehaviour:\n  m_GameObject: {fileID: %s}\n  m_Enabled: 1\n' "$go$k" "$go"; k=$((k + 1))
+      case "$1" in
+        script) printf '  m_Script: {fileID: 11500000, guid: %s, type: 3}\n' "$2"; [ -n "${3:-}" ] && printf '  %s: {fileID: 1, guid: %s, type: 3}\n' "$3" "$4" ;;
+        doc)    printf '  m_Script: {fileID: 19102, guid: 0000000000000000e000000000000000, type: 0}\n  m_PanelSettings: {fileID: 0}\n  m_SourceAsset: {fileID: 9197481963319205126, guid: %s, type: 3}\n' "$2" ;;
+        input)  printf '  m_Script: {fileID: 11500000, guid: 62899f850307741f2a39c98a8b639597, type: 3}\n  m_Actions: {fileID: -944628639613478452, guid: %s, type: 3}\n  m_NotificationBehavior: 0\n  m_DefaultControlScheme: Keyboard\n  m_DefaultActionMap: Player\n' "$2" ;;
+      esac
+    done
+  }
+  { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n'
+    obj 100 MenuUI "doc ${G}d001" "script ${G}d011"; obj 200 OtherUI "doc ${G}d002" "script ${G}d012"
+    obj 300 PopupUI "script ${G}d013 tree ${G}d002"; obj 400 FinderObj "script ${G}d014"
+    obj 500 HeroObj "input ${G}d021" "script ${G}d031"; obj 600 RivalObj "input ${G}d022" "script ${G}d032"
+    obj 700 ShopObj "script ${G}d033 actions ${G}d022"; obj 800 GlobalObj "script ${G}d034"; } > "$P/Assets/Scenes/Two.unity"
+  meta Assets/Scenes/Two.unity ${G}d041
+  # a prefab with the first document and actions file; an instance of it has the other ones
+  script Panel "$(view Panel)" ${G}d016; script Clone "$(pilot Clone)" ${G}d035; mkdir -p "$P/Assets/Prefabs"
+  { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n'; obj 100 Both "doc ${G}d001" "script ${G}d016" "input ${G}d021" "script ${G}d035"; } > "$P/Assets/Prefabs/Both.prefab"; meta Assets/Prefabs/Both.prefab ${G}d042
+  mod() { printf '    - target: {fileID: %s, guid: %s, type: 3}\n      propertyPath: %s\n      value: \n      objectReference: {fileID: 1, guid: %s, type: 3}\n' "$1" ${G}d042 "$2" "$3"; }
+  { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &900\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n'; mod 1001 m_SourceAsset ${G}d002; mod 1003 m_Actions ${G}d022; printf '    m_RemovedComponents: []\n  m_SourcePrefab: {fileID: 100100000, guid: %s, type: 3}\n' ${G}d042; } > "$P/Assets/Scenes/Swap.unity"; meta Assets/Scenes/Swap.unity ${G}d043
+  printf '%%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes: []\n  m_configObjects:\n    com.unity.input.settings.actions: {fileID: -944628639613478452, guid: %s, type: 3}\n' "${G}d022" > "$P/ProjectSettings/EditorBuildSettings.asset"
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  back() { ( cd "$P" && git checkout -q HEAD -- . ); }
+  run() { out="$(cli "$P" guard)"; blocks="$(printf '%s\n' "$out" | sed '/^--- notes$/,$d')"; notes="$(printf '%s\n' "$out" | sed -n '/^--- notes$/,$p')"; }
+  equals "two: the project starts clean"                "$(cli "$P" guard | head -n1)" "OK"
+
+  # ---- UI Toolkit
+  perl -pi -e 's/name="play"/name="start"/' "$P/Assets/UI/Menu.uxml"; run
+  has  "two ui: a name gone from a document, still in an unrelated one" "$blocks" 'The element name `play` in `Assets/UI/Menu.uxml` was renamed to `start`'
+  has  "...the script on that document's object"        "$blocks" 'Assets/Scripts/MenuView.cs:5'
+  hasnt "...not the other document's script"            "$out" 'OtherView.cs'
+  hasnt "...nor one whose field has the other document" "$out" 'Popup.cs'
+  has  "...a script that could use either: a note"      "$notes" 'Assets/Scripts/Finder.cs:5'
+  hasnt "...which doesn't block"                        "$blocks" 'Finder.cs'
+  has  "...a script attached nowhere: a note"           "$notes" 'Assets/Scripts/Loose.cs:5'
+  back; perl -pi -e 's/class="big"/class="huge"/' "$P/Assets/UI/Menu.uxml"; run
+  has  "two ui: a class gone from a document"           "$blocks" 'Assets/Scripts/MenuView.cs:6'
+  hasnt "...not the other document's script"            "$out" 'OtherView.cs'
+  back; perl -pi -e 's/name="play"/name="start"/' "$P/Assets/UI/Other.uxml"; run
+  has  "two ui: gone from the other document"           "$blocks" 'Assets/Scripts/OtherView.cs:5'
+  has  "...a VisualTreeAsset field"                     "$blocks" 'Assets/Scripts/Popup.cs:5'
+  has  "...a document put on a prefab instance"         "$blocks" 'Assets/Scripts/Panel.cs:5'
+  hasnt "...not the first document's script"            "$out" 'MenuView.cs'
+  back; perl -pi -e 's/name="cell"/name="box"/' "$P/Assets/UI/Row.uxml"; run
+  has  "two ui: gone from a template the document includes" "$blocks" 'Assets/Scripts/MenuView.cs:7'
+  back; perl -ni -e 'print unless /name="play"/' "$P/Assets/UI/Menu.uxml"; perl -pi -e 's/<ui:Label name="cell"/<ui:Button name="play" class="big" \/><ui:Label name="cell"/' "$P/Assets/UI/Row.uxml"; run
+  hasnt "two ui: moved into a template the document includes: found" "$out" 'MenuView.cs'
+  back; ( cd "$P" && rm Assets/UI/Menu.uxml Assets/UI/Menu.uxml.meta ); run
+  has  "two ui: the document deleted"                   "$blocks" 'Assets/Scripts/MenuView.cs:5'
+  hasnt "...not the other document's script"            "$out" 'OtherView.cs'
+  back; perl -pi -e 's/var a =/root.Q("score"); root.Q("title"); var a =/' "$P/Assets/Scripts/MenuView.cs"; run
+  has  "two ui: new code queries a name only another document has" "$notes" "queries the UI element \`score\`, but the document it uses doesn't have it (\`Assets/UI/Menu.uxml\`)"
+  hasnt "...not one its document has"                   "$out" '`title`'
+  back
+
+  # ---- Input System
+  perl -pi -e 's/"name":"Jump"/"name":"Leap"/' "$P/Assets/Input/Controls.inputactions"; run
+  has  "two input: an action gone, still in an unrelated file" "$blocks" 'The action `Jump` in `Assets/Input/Controls.inputactions` was renamed to `Leap`'
+  has  "...its PlayerInput's script"                    "$blocks" 'Assets/Scripts/Hero.cs:4'
+  hasnt "...not the other PlayerInput's, in the same scene" "$out" 'Rival.cs'
+  back; perl -pi -e 's/"name":"Fire"/"name":"Shoot"/' "$P/Assets/Input/Controls.inputactions"; run
+  has  "two input: an action code finds by name"        "$blocks" 'Assets/Scripts/Hero.cs:5'
+  hasnt "...not in the other PlayerInput's script"      "$out" 'Rival.cs'
+  hasnt "...not in one whose field has the other file"  "$out" 'Shop.cs'
+  hasnt "...not through the project-wide actions"       "$out" 'Global.cs'
+  back; perl -pi -e 's/"name":"Fire"/"name":"Shoot"/' "$P/Assets/Input/Pad.inputactions"; run
+  has  "two input: gone from the other file"            "$blocks" 'Assets/Scripts/Rival.cs:5'
+  has  "...an InputActionAsset field"                   "$blocks" 'Assets/Scripts/Shop.cs:5'
+  has  "...an actions file put on a prefab instance"    "$blocks" 'Assets/Scripts/Clone.cs:5'
+  has  "...InputSystem.actions, the project-wide file"  "$blocks" 'Assets/Scripts/Global.cs:5'
+  hasnt "...not the first PlayerInput's script"         "$out" 'Hero.cs'
+  back; perl -pi -e 's/"name":"Player"/"name":"Pilot"/; s/"name":"Keyboard"/"name":"Keys"/' "$P/Assets/Input/Controls.inputactions"; run
+  has  "two input: PlayerInput's default map"           "$blocks" '`Assets/Scenes/Two.unity` › `HeroObj` (Send Messages): default action map'
+  has  "...and control scheme"                          "$blocks" '`HeroObj` (Send Messages): default control scheme'
+  hasnt "...not the other PlayerInput's"                "$out" 'RivalObj'
+  back; perl -pi -e 's/"name":"Fire"/"name":"fire"/' "$P/Assets/Input/Controls.inputactions"
+  equals "two input: a change of case only passes"      "$(cli "$P" guard | head -n1)" "OK"
+  back; perl -pi -e 's/var f =/var d = GetComponent<PlayerInput>().actions["Dash"]; var f =/' "$P/Assets/Scripts/Hero.cs"; run
+  has  "two input: new code finds a name only another file has" "$notes" "\`Dash\` by name, but the actions file it uses doesn't have it (\`Assets/Input/Controls.inputactions\`)"
+  back
+fi
+
+# ---------------------------------------------------------------- the same for Animator controllers: a parameter left in another
+# controller doesn't hide that it's gone from the one a script's Animator uses
+
+section "twocontrollers"
+if ! skip; then
+  P=$(new_project twocontrollers); mkdir -p "$P/Assets/Anim" "$P/Assets/Prefabs"; G=0000000000000000000000000000; H='%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:'
+  meta() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  ctl() { local f="Assets/Anim/$1.controller" g=$2 x; shift 2; { printf '%s\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: C\n  m_AnimatorParameters:\n' "$H"; for x in "$@"; do printf '  - m_Name: %s\n    m_Type: 9\n' "$x"; done; printf '  m_AnimatorLayers: []\n'; } > "$P/$f"; meta "$f" "$g"; }
+  ctl Hero ${G}e001 Open Duck; ctl Door ${G}e002 Open; ctl Gate ${G}e003 Open; ctl Lamp ${G}e004 Open
+  printf '%s\n--- !u!91 &9100000\nAnimatorController:\n  m_Name: Boss\n  m_AnimatorParameters:\n  - m_Name: Open\n    m_Type: 9\n  m_AnimatorLayers: []\n--- !u!114 &5\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: %s, type: 3}\n' "$H" ${G}e016 > "$P/Assets/Anim/Boss.controller"; meta Assets/Anim/Boss.controller ${G}e005
+  printf '%s\n--- !u!221 &22100000\nAnimatorOverrideController:\n  m_Name: GateNight\n  m_Controller: {fileID: 9100000, guid: %s, type: 2}\n  m_Clips: []\n' "$H" ${G}e003 > "$P/Assets/Anim/GateNight.overrideController"; meta Assets/Anim/GateNight.overrideController ${G}e006
+  script() { printf 'using UnityEngine;\npublic class %s : %s {\n    %s\n    void Go() { %s.SetTrigger("Open"); }\n}\n' "$1" "$3" "$4" "$5" > "$P/Assets/Scripts/$1.cs"; meta "Assets/Scripts/$1.cs" "$2"; }
+  script Hero ${G}e011 MonoBehaviour '' 'GetComponent<Animator>()'
+  script Doorman ${G}e012 MonoBehaviour 'public Animator door;' door
+  script Guard ${G}e013 MonoBehaviour '' 'GetComponent<Animator>()'
+  script Porter ${G}e014 MonoBehaviour '' 'GetComponentInChildren<Animator>()'
+  script Empty ${G}e015 MonoBehaviour 'public Animator pencil;' pencil
+  script Phase ${G}e016 StateMachineBehaviour 'Animator animator;' animator
+  obj() {  # $1 id, $2 name, $3 controller guid or -, $4 script guid or -, $5 extra script line
+    printf -- '--- !u!1 &%s\nGameObject:\n  m_Name: %s\n' "$1" "$2"
+    [ "$3" = - ] || printf -- '--- !u!95 &%s1\nAnimator:\n  m_GameObject: {fileID: %s}\n  m_Controller: {fileID: 9100000, guid: %s, type: 2}\n' "$1" "$1" "$3"
+    [ "$4" = - ] || printf -- '--- !u!114 &%s2\nMonoBehaviour:\n  m_GameObject: {fileID: %s}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: %s, type: 3}\n%s' "$1" "$1" "$4" "${5:+  $5
+}"
+  }
+  { echo "$H"; obj 100 Hero ${G}e001 ${G}e011; } > "$P/Assets/Prefabs/Hero.prefab"; meta Assets/Prefabs/Hero.prefab ${G}e021
+  { echo "$H"; obj 100 Guard ${G}e002 ${G}e013; } > "$P/Assets/Prefabs/Guard.prefab"; meta Assets/Prefabs/Guard.prefab ${G}e022
+  { echo "$H"; obj 100 Door ${G}e002 -; obj 200 Doorman - ${G}e012 'door: {fileID: 1001}'; obj 300 Porter - ${G}e014; obj 400 Empty - ${G}e015 'pencil: {fileID: 0}'; } > "$P/Assets/Scenes/Hall.unity"; meta Assets/Scenes/Hall.unity ${G}e023
+  # an instance of Guard.prefab whose Animator gets the night override controller
+  printf '%s\n--- !u!1001 &900\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 1001, guid: %s,\n        type: 3}\n      propertyPath: m_Controller\n      value: \n      objectReference: {fileID: 22100000, guid: %s, type: 2}\n    m_RemovedComponents: []\n  m_SourcePrefab: {fileID: 100100000, guid: %s, type: 3}\n' "$H" ${G}e022 ${G}e006 ${G}e022 > "$P/Assets/Scenes/Night.unity"; meta Assets/Scenes/Night.unity ${G}e024
+  ( cd "$P" && git add -A && git commit -qm game ); install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit --no-verify )
+  back() { ( cd "$P" && git checkout -q HEAD -- . ); }
+  lose() { back; perl -pi -e 's/m_Name: Open/m_Name: Unlock/' "$P/Assets/Anim/$1.controller"; out="$(cli "$P" guard)"; blocks="$(printf '%s\n' "$out" | sed '/^--- notes$/,$d')"; notes="$(printf '%s\n' "$out" | sed -n '/^--- notes$/,$p')"; }
+  equals "two anim: the project starts clean"           "$(cli "$P" guard | head -n1)" "OK"
+  lose Hero
+  has  "two anim: a parameter gone, still in other controllers" "$blocks" "\`Open\` is no longer a parameter or state of \`Assets/Anim/Hero.controller\`, the controller this code's Animator uses"
+  has  "...the script on that Animator's object"        "$blocks" 'Assets/Scripts/Hero.cs:4'
+  hasnt "...not scripts with another controller"        "$out" 'Guard.cs'
+  hasnt "...nor one whose field has another Animator"   "$out" 'Doorman.cs'
+  hasnt "...nor a StateMachineBehaviour in another controller" "$out" 'Phase.cs'
+  lose Door
+  has  "two anim: the Animator a field points to"       "$blocks" 'Assets/Scripts/Doorman.cs:4'
+  has  "...the one a prefab holds"                      "$blocks" 'Assets/Scripts/Guard.cs:4'
+  has  "...one taken from a child: a note"              "$notes" 'Assets/Scripts/Porter.cs:4'
+  has  "...a field left empty in that scene: a note"    "$notes" 'Assets/Scripts/Empty.cs:4'
+  hasnt "...which doesn't block"                        "$blocks" 'Empty.cs'
+  hasnt "...not the first controller's script"          "$out" 'Hero.cs'
+  lose Gate
+  has  "two anim: the base of an override controller, put on a prefab instance" "$blocks" 'Assets/Scripts/Guard.cs:4'
+  hasnt "...not a script it isn't put on"               "$out" 'Doorman.cs'
+  lose Boss
+  has  "two anim: a StateMachineBehaviour in its own controller" "$blocks" 'Assets/Scripts/Phase.cs:4'
+  lose Lamp
+  hasnt "two anim: a controller no script's Animator uses: no block" "$blocks" 'Open'
+  back; perl -pi -e 's/m_Name: Open/m_Name: Unlock/' "$P/Assets/Anim/"*.controller
+  has  "two anim: gone from every controller"           "$(cli "$P" guard)" '(or any other controller), but code still uses it by name'
+  back; ( cd "$P" && rm Assets/Anim/Hero.controller Assets/Anim/Hero.controller.meta )
+  has  "two anim: the controller deleted"               "$(cli "$P" guard)" "\`Open\` is no longer a parameter or state of \`Assets/Anim/Hero.controller\`, the controller this code's Animator uses"
+  back; perl -pi -e 's/void Go\(\) \{/void Go() { GetComponent<Animator>().SetTrigger("Duck");/' "$P/Assets/Scripts/Guard.cs" "$P/Assets/Scripts/Hero.cs"
+  out="$(cli "$P" guard)"
+  has  "two anim: new code uses a name only another controller has" "$out" "\`Assets/Scripts/Guard.cs\` uses Animator parameter or state \`Duck\` by name, but the controller its Animator uses doesn't have it"
+  hasnt "...not one its controller has"                 "$out" '`Assets/Scripts/Hero.cs` uses'
+  back
+
+  # binary files that Unity wrote: a field that points into a prefab instance, and an instance with an override controller
+  mkdir -p "$P/Assets/Bin"; cp "$HERE/fixtures/binary/unity/anim/"* "$P/Assets/Bin/"
+  printf 'using UnityEngine;\npublic class Doorman : MonoBehaviour { public Animator door; public void Go() { door.SetTrigger("Open"); } }\n' > "$P/Assets/Bin/Doorman.cs"
+  rm "$P/Assets/Scripts/Doorman.cs" "$P/Assets/Scripts/Doorman.cs.meta"; ( cd "$P" && git add -A && git commit -qm bin --no-verify )
+  perl -pi -e 's/Open/Opxn/g' "$P/Assets/Bin/Door.controller"
+  has  "two anim, binary: a prefab instance's Animator" "$(cli "$P" guard)" 'Assets/Bin/Doorman.cs:2'
+  back; perl -pi -e 's/Open/Opxn/g' "$P/Assets/Bin/Gate.controller"
+  has  "two anim, binary: an override controller on an instance" "$(cli "$P" guard)" 'Assets/Bin/Doorman.cs:2'
+  back; perl -pi -e 's/Open/Opxn/g' "$P/Assets/Bin/Spare.controller"
+  hasnt "two anim, binary: another object's controller" "$(cli "$P" guard)" 'Doorman.cs'
+  back
 fi
 
 # ---------------------------------------------------------------- summary
