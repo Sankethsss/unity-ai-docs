@@ -6,6 +6,19 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.25.2 (2026-12-22)
+
+Fixes for the missing scripts and references in the generated facts, found by the v0.25.1 benchmark.
+
+- **Package components are no longer called missing after a first import.** If the kit read `Library/PackageCache` while Unity (or a copy) was still filling it, it saved the partial list and kept using it until a package changed. Unity's own `Image`, `Button` and TextMesh Pro then showed up as missing scripts: 154 entries instead of 37 in one project. The kit now trusts and saves the list only once the folder hasn't changed for a minute (commands don't wait for it); until then it calls nothing unknown missing, and says why.
+- **A refresh without `Library/` keeps what was known.** On a fresh clone or in CI, regenerating the facts dropped nearly every missing script and broken reference (37 entries became 2). Entries found where the packages were known now stay until they are repaired. A new unknown reference still isn't guessed.
+- **The facts are completed once the packages are there:** the next session refreshes a facts file that was written without them.
+- **Benchmark:** results for v0.25.1 in `BENCHMARK.md`. The grader no longer sees folder names or mentions of `verify` that told it which answer had the docs.
+
+**Upgrade note:** partial lists saved by older versions are read again. Commit the refreshed `.ai/generated/unity-facts.md` from a machine where Unity has opened the project; entries are carried over only from facts written by this version or later.
+
+---
+
 ## 0.25.1 (2026-12-22)
 
 Fixes for v0.24 and v0.25, found with files that Unity itself wrote and with real projects' data.

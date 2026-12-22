@@ -475,7 +475,9 @@ unity_facts() {  # regenerate the facts file if it's missing or assets changed s
   [ "$1" = "force" ] || [ ! -f "$FACTS" ] || [ -n "$(find "$ROOT/Assets" "$ROOT/ProjectSettings" \
       \( -type d -o -name '*.unity' -o -name '*.prefab' -o -name '*.cs' -o -name '*.asset' -o -name '*.meta' \
          -o -name '*.playable' -o -name '*.signal' -o -name '*.uxml' -o -name '*.inputactions' \) \
-      -newer "$FACTS" -print 2>/dev/null | head -n1)" ] || return 0
+      -newer "$FACTS" -print 2>/dev/null | head -n1)" ] \
+    || { [ -d "$ROOT/Library/PackageCache" ] && grep -q '^`Library/PackageCache` is ' "$FACTS" 2>/dev/null; } || return 0
+    # (the last: written before Unity had the packages here, so its missing references are incomplete)
   [ -d "$ROOT/Assets" ] && [ -f "$HOOKS_DIR/ai-unity-facts.py" ] || return 0
   py="$(python_cmd)" || { echo "(python3 not found: .ai/generated/unity-facts.md was not updated)"; return 0; }
   # No per-file cache yet (a new clone of a big project: a first run can take half a minute) but a facts file to read

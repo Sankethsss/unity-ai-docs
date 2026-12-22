@@ -2,7 +2,7 @@
 
 Shared by ai-unity-facts.py and ai-fields.py.
 """
-import json, os, re, struct, subprocess, tempfile
+import json, os, re, struct, subprocess, tempfile, time
 
 
 # ================================================================ reading serialized Unity files
@@ -1161,6 +1161,29 @@ def package_cache_dir(root):
     return d
 
 
+_filling = {}   # {root: Library/PackageCache was changing while it was read}
+
+
+def _still_filling(cache_dir):
+    """Whether Library/PackageCache changed in the last minute: Unity (or a copy) may still be adding files to it, and
+    an asset that isn't there yet would look deleted. AI_DOCS_PACKAGES_SETTLE: seconds without a change to wait for."""
+    try: wait = float(os.environ.get("AI_DOCS_PACKAGES_SETTLE", "60"))
+    except ValueError: wait = 60.0
+    now = time.time(); newest = 0
+    for d, _, _ in os.walk(cache_dir):
+        try: st = os.stat(d)
+        except OSError: return True
+        newest = max([newest] + [t for t in (st.st_ctime, st.st_mtime) if t <= now + 1])   # a date in the future says nothing
+    return now - newest < wait
+
+
+def packages_known(root):
+    """Whether an unknown guid is really missing: all package assets are known (or the project has no packages)."""
+    if package_cache_dir(root) is None: return not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
+    asset_index(root)
+    return not _filling.get(root)
+
+
 def asset_index(root):   # once per process (the combined checks share it)
     if root not in _assets: _assets[root] = _asset_index(root)
     return _assets[root]
@@ -1217,7 +1240,7 @@ def _asset_index(root):
     cache_dir = package_cache_dir(root)
     if cache_dir:
         borrowed = os.path.dirname(os.path.dirname(cache_dir))   # the project the cache belongs to
-        sig = "|".join(sorted(os.listdir(cache_dir)))
+        sig = "complete|" + "|".join(sorted(os.listdir(cache_dir)))   # "complete": older kits could save a partial list
         cache_file = os.path.join(state, "package-guids.txt")
         pkg = {}
         try:
@@ -1229,10 +1252,13 @@ def _asset_index(root):
         if not pkg:
             scan(cache_dir); pkg = {g: os.path.relpath(os.path.join(root, p), borrowed).replace(os.sep, "/")
                                     for g, p in out.items()}
-            if can_cache:
+            _filling[root] = _still_filling(cache_dir)   # looked at after reading, so a change meanwhile counts too
+            if can_cache and not _filling[root]:
                 try:
                     os.makedirs(state, exist_ok=True)
-                    open(cache_file, "w").write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in pkg.items()))
+                    tmp = cache_file + f".{os.getpid()}"
+                    with open(tmp, "w") as fh: fh.write(sig + "\n" + "\n".join(f"{g} {p}" for g, p in pkg.items()))
+                    os.replace(tmp, cache_file)
                 except OSError:
                     pass
         out.update(pkg)

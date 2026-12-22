@@ -26,7 +26,9 @@ EXCLUDES = ["/Library", "/Temp", "/Logs", "/obj", "/UserSettings", "/.git", "/.i
 DOCS = ["/.ai", "/AGENTS.md", "/CLAUDE.md", "/.claude",   # the docs, and every other file the kit installs:
         "/GEMINI.md", "/.gemini", "/.cursor/rules/ai-docs.mdc", "/.cursor/commands", "/.cursor/hooks.json", "/.windsurf",
         "/.agents", "/.github/copilot-instructions.md", "/.github/prompts", "/.aider.conf.yml", "/Packages/com.ai-docs.bridge", "/AiDocs.Bridge.Editor.csproj"]
-DOC_LINE = re.compile(r"\.ai/|ai-log|AI_CHANGELOG|AGENTS\.md|changelog entry|PROJECT_MAP|project map|unity-facts|project notes|project docs|own notes|feature page|log command|--why", re.I)
+DOC_LINE = re.compile(r"\.ai/|ai-log|AI_CHANGELOG|AGENTS\.md|changelog entry|PROJECT_MAP|project map|unity-facts|project notes|project docs|own notes|feature page|log command|--why"
+                      r"|\bverify`? (?:check|command)|docs? (?:tool|command|kit)|\b(?:in|because) the map\b|working tree is clean|restored the committed|project's check", re.I)
+RUN_PATH = re.compile(r"/[^\s`'\"()]*/runs/[^/\s]+__(?:with|without)__\d+/[^/\s`]+/?")   # a session's own folder names its condition
 DESKTOP_CLI = os.path.expanduser("~/Library/Application Support/Claude/claude-code-fixed/a/claude.app/Contents/MacOS/claude")
 
 
@@ -106,7 +108,7 @@ def run(a):
 def blind(text):
     """The answer without what gives the condition away: sentences that mention the docs are removed, not whole lines
     (a line often holds the finding too, so dropping it would cost the "with" answer points it earned)."""
-    out = []
+    text = RUN_PATH.sub("", text); out = []
     for line in text.splitlines():
         if not DOC_LINE.search(line): out.append(line); continue
         line = re.sub(r"\s*\([^()]*\)", lambda m: "" if DOC_LINE.search(m.group(0)) else m.group(0), line)

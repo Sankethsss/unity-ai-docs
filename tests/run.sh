@@ -14,6 +14,7 @@ rm -rf "$TMP"; mkdir -p "$TMP"
 for tool in git jq python3; do command -v "$tool" >/dev/null || { echo "missing: $tool"; exit 1; }; done
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@local GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@local
 export GIT_CONFIG_NOSYSTEM=1 HOME="$TMP/home"; mkdir -p "$HOME"
+export AI_DOCS_PACKAGES_SETTLE=0   # fixtures make Library/PackageCache just before they use it (section "packages" tests the wait)
 
 PASS=0; FAIL=0; FAILED=(); SKIP_SECTION=""
 export AI_DOCS_NO_WARM=1   # no background cache builds while tests run (the warm tests unset it)
@@ -557,6 +558,42 @@ if ! skip; then
   cli "$P" unity-facts >/dev/null; F="$(cat "$P/.ai/generated/unity-facts.md")"
   hasnt "package assets are not missing"               "$F" "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   has  "package guids are cached"                      "$(head -1 "$P/.ai/.state/package-guids.txt")" "com.unity.ugui@1"
+fi
+
+section "packages"
+if ! skip; then
+  P=$(new_project packages); install_kit "$P"; PC="$P/Library/PackageCache/com.unity.x@1/Runtime"; FF="$P/.ai/generated/unity-facts.md"
+  A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; C=cccccccccccccccccccccccccccccccc; I=fe87c0e1cc204ed48ad3b37840f39efc
+  comp() { printf -- '--- !u!114 &%s\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: %s, type: 3}\n' "$1" "$2"; }
+  { printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Hero\n'; comp 11 $A; comp 12 $B; } > "$P/Assets/Scenes/Main.unity"
+  mkdir -p "$P/Packages" "$PC/Late"; printf '{"dependencies":{"com.unity.x":"1.0.0"}}\n' > "$P/Packages/manifest.json"
+  # the packages are still being added: script B isn't there yet
+  out="$(AI_DOCS_PACKAGES_SETTLE=60 cli "$P" unity-facts)"; F="$(cat "$FF")"
+  hasnt "packages still arriving: nothing is called missing" "$F" "has a missing script"
+  has  "...and the facts say why"                      "$F" "\`Library/PackageCache\` is still being filled"
+  has  "...as does refs/missing"                       "$(AI_DOCS_PACKAGES_SETTLE=60 cli "$P" fix-guid 2>&1)" "still being filled"
+  printf 'fileFormatVersion: 2\nguid: %s\n' $B > "$PC/Late/B.cs.meta"; : > "$PC/Late/B.cs"
+  AI_DOCS_NO_WARM=1 cli "$P" brief >/dev/null; F="$(cat "$FF")"
+  hasnt "a script that arrived later isn't missing"    "$F" "$B"
+  has  "...and the next session finds the real one"    "$F" "\`Hero\` has a missing script (guid \`$A\`)"
+  # a partial list saved by an older kit isn't trusted
+  printf 'com.unity.x@1\n%s Library/PackageCache/com.unity.x@1/Runtime/Other.cs\n' $C > "$P/.ai/.state/package-guids.txt"
+  cli "$P" unity-facts >/dev/null
+  hasnt "an older kit's partial list is read again"    "$(cat "$FF")" "$B"
+  # a fresh clone, without Library/: what was found missing stays listed, what is unknown isn't guessed
+  mv "$P/Library" "$P/../packages-library"; rm -rf "$P/.ai/.state"; comp 13 $C >> "$P/Assets/Scenes/Main.unity"
+  cli "$P" unity-facts >/dev/null; F="$(cat "$FF")"
+  has  "without Library/, known missing scripts stay"  "$F" "\`Hero\` has a missing script (guid \`$A\`)"
+  hasnt "...a new unknown one isn't guessed"           "$F" "$C"
+  cli "$P" unity-facts >/dev/null
+  has  "...also after a second refresh"                "$(cat "$FF")" "$A"
+  sed -i.bak "s/guid: $A/guid: 11111111111111111111111111111111/" "$P/Assets/Scenes/Main.unity"; rm "$P/Assets/Scenes/Main.unity.bak"
+  cli "$P" unity-facts >/dev/null
+  hasnt "...until it is repaired"                      "$(cat "$FF")" "$A"
+  # a list that wasn't checked against the packages isn't carried over
+  comp 14 $A >> "$P/Assets/Scenes/Main.unity"; printf '\n- `X` has a missing script (guid `%s`)\n' $A > "$FF"
+  cli "$P" unity-facts >/dev/null
+  hasnt "an unchecked list isn't carried over"         "$(cat "$FF")" "$A"
 fi
 
 section "fields"
@@ -1390,6 +1427,18 @@ EOF
   out="$(CLAUDE_BIN="$FAKE" python3 "$ROOT/bench/bench.py" grade --tasks "$TMP/btasks" --out "$TMP/bout" 2>&1)"; rc=$?
   equals "bench grade doesn't crash"                  "$rc" "0"
   has  "errored pairs are skipped"                    "$out" "skipped"
+  # what the grader sees must not say which answer had the docs
+  out="$(python3 - "$ROOT/bench/bench.py" <<'EOF'
+import importlib.util, sys
+sp = importlib.util.spec_from_file_location("bench", sys.argv[1]); b = importlib.util.module_from_spec(sp); sp.loader.exec_module(b)
+print(b.blind("I added `/tmp/out/runs/T2-x__with__1/game/Assets/A.cs` for you.\nThe fix is one line. The project's `verify` check prints OK. Nothing is committed.\nTo verify it, press Play."))
+EOF
+)"
+  hasnt "blinding removes the session's folder"       "$out" "__with"
+  has  "...but keeps the file"                        "$out" "Assets/A.cs"
+  hasnt "blinding removes the verify check"           "$out" "prints OK"
+  has  "...but keeps the sentences around it"         "$out" "The fix is one line. Nothing is committed."
+  has  "...and ordinary uses of the word"             "$out" "To verify it, press Play."
 fi
 
 section "speed"

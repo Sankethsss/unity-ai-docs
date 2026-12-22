@@ -54,7 +54,7 @@ for d, dirs, files in os.walk(os.path.join(root, "Assets")):
         if f.endswith(".unity") and not is_third_party(root, rel(os.path.join(d, f))):
             scenes.append(rel(os.path.join(d, f)))
 scenes.sort()
-packages_known = package_cache_dir(root) is not None or not os.path.exists(os.path.join(root, "Packages", "manifest.json"))
+packages_known = packages_known(root)   # every package asset is known, so an unknown guid is a missing asset
 
 def swapped(g):  # binary serialization stores each hex pair nibble-swapped
     return bytes.fromhex("".join(g[i + 1] + g[i] for i in range(0, 32, 2)))
@@ -81,12 +81,24 @@ _new, _so_new = {}, {}   # _so: which .asset files are ScriptableObjects, {path:
 
 
 gone_before = {g: p for g, p in deleted_assets(root).items() if g not in assets}   # deleted project assets (git history)
+# Without the packages, an unknown guid can't be told from a package asset. The facts file being replaced can: if it was
+# written where the packages were known, the guids it lists as missing are still missing (unless they are back)
+PACKAGES_CHECKED = "Package assets were checked against `Library/PackageCache`."
+MISSING_KEPT = "listed with a guid were found when the packages were last known"
+gone_known = {}
+if not packages_known:
+    try: _before = open(out_path, encoding="utf-8").read()
+    except (OSError, ValueError): _before = ""
+    if PACKAGES_CHECKED in _before or MISSING_KEPT in _before:
+        gone_known = {g: "" for g in re.findall(r"\(guid `([0-9a-f]{32})`\)", _before)
+                      if g not in assets and g not in KNOWN_PACKAGE_SCRIPTS}
+gone = {**gone_known, **gone_before}
 
 
 def _resolve_key(gs):   # how the guids a file refers to resolve now (asset path, missing, or deleted in history)
     known = assets if packages_known else None
     h = hashlib.sha1(b"1" if known is not None else b"0")
-    for g in gs: h.update(f"{g}={known.get(g, '') if known is not None else ('D' if g in gone_before else '')};".encode())
+    for g in gs: h.update(f"{g}={known.get(g, '') if known is not None else ('D' if g in gone else '')};".encode())
     return h.hexdigest()[:16]
 
 
@@ -183,7 +195,7 @@ def file_info(path):
 def _cf(path, data):
     try:
         if data is None: data = _read(os.path.join(root, path))
-        res = component_fields(data, assets if packages_known else None, gone_before)
+        res = component_fields(data, assets if packages_known else None, gone)
     except Exception:
         res = None
     return [list(x) for x in res] if res is not None else None
@@ -526,9 +538,12 @@ for c in sorted(problems, key=lambda x: natural(x)):
         else: w(f"  - `{comp}.{f}` points to a deleted asset{gtxt}")
 if not problems:
     w(f"- none found in {len(scenes)} scenes and {len(proj_prefabs)} prefabs")
+if packages_known and package_cache_dir(root):
+    w("\n" + PACKAGES_CHECKED)
 if not packages_known:
-    w("\n`Library/PackageCache` is missing (Unity hasn't opened the project here), so references were checked only against "
-      "project assets deleted in git history; a reference to any other unknown asset can't be told apart from a package "
+    w("\n" + ("`Library/PackageCache` is still being filled" if package_cache_dir(root) else
+             "`Library/PackageCache` is missing (Unity hasn't opened the project here)") + ", so references were checked only against "
+      "project assets deleted in git history" + (f", and those {MISSING_KEPT}" if gone_known else "") + "; a reference to any other unknown asset can't be told apart from a package "
       "asset. Open the project in Unity once, then run `bash .ai/bin/ai-log.sh unity-facts`.")
 
 w("\n## Scenes named in code\n")

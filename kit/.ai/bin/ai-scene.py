@@ -13,7 +13,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, package_cache_dir, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -53,8 +53,7 @@ def index():
 
 
 def packages_known():
-    return (package_cache_dir(ROOT) is not None
-            or not os.path.exists(os.path.join(ROOT, "Packages", "manifest.json")))
+    return all_packages_known(ROOT)
 
 
 def nice_path(p):   # Library/PackageCache/com.x@1a2b3c/... -> Packages/com.x/... (the cache folder name changes)
@@ -2133,7 +2132,7 @@ def refs(args):
         print("\nNothing in the project's scenes, prefabs, assets, settings or code refers to it."
               + (" Code can still reach it by a name built at runtime." if target_path else ""))
     if not packages_known():
-        print("\n(`Library/PackageCache` is missing, so package scripts show as guids. Open the project in Unity once.)")
+        print("\n(`Library/PackageCache` is missing or still being filled, so package scripts show as guids. Open the project in Unity once.)")
     return 0
 
 
@@ -3264,7 +3263,7 @@ def repoint(old, target):
 def list_missing():
     idx = index()
     if not packages_known():
-        print("`Library/PackageCache` is missing, so package scripts can't be told from missing ones. Open the project in Unity once."); return 1
+        print("`Library/PackageCache` is missing or still being filled, so package scripts can't be told from missing ones. Open the project in Unity once."); return 1
     files = project_files()
     src, decl, bases = code_index(files)
     missing = {}

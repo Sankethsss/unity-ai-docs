@@ -17,7 +17,7 @@ AI coding agents forget everything between sessions, and they spend much of thei
 - **A Unity Editor bridge** (`Packages/com.ai-docs.bridge`): while Unity is open it compiles an agent's script changes in the background and tells the agent about compile errors before it finishes, and it writes exact Editor settings to `.ai/generated/unity-editor-facts.md`.
 - **Checks that enforce all this**: hooks in the agents that support them, a `verify` command for the ones that don't, and git checks for everyone.
 
-A small benchmark on one real project (kit v0.21.0, Sonnet, 5 tasks x 3 runs, subagents rather than real sessions) is in [BENCHMARK.md](../BENCHMARK.md). With the docs, agents used 17% fewer tokens (about 45% fewer on the large planning and diagnosis tasks; small code tasks cost more, because the agent keeps the docs current), finished 12% faster and scored 82/84 vs 77/84 on a blind rubric. It is evidence from one project, not a general performance claim: run `bench/` on your own project to measure it there.
+A small benchmark on one real project (kit v0.25.1, Sonnet 5.6, 5 tasks x 3 runs, subagents rather than real sessions) is in [BENCHMARK.md](../BENCHMARK.md). With the docs, agents used 27% fewer tokens and finished about 19% faster. Nearly all of that came from the large planning task (51% fewer tokens); the four smaller tasks cost about the same with or without the docs. Both sides got full marks on a blind rubric, so it shows no quality difference with this model; an earlier run with Sonnet 5.5 scored 82/84 vs 77/84. It is evidence from one project, not a general performance claim: run `bench/` on your own project to measure it there.
 
 ---
 
