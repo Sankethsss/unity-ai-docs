@@ -3906,6 +3906,30 @@ public class $1 : MonoBehaviour {
   hasnt "...not the other PlayerInput's"                "$out" 'RivalObj'
   back; perl -pi -e 's/"name":"Fire"/"name":"fire"/' "$P/Assets/Input/Controls.inputactions"
   equals "two input: a change of case only passes"      "$(cli "$P" guard | head -n1)" "OK"
+  # the callbacks: only the PlayerInput on the script's own object calls them (Broadcast Messages: a parent's too)
+  back; perl -pi -e 's/void OnJump/void OnHop/' "$P/Assets/Scripts/Hero.cs"; run
+  has  "two input: a method gone, its action still there" "$blocks" '`Hero.OnJump` was renamed to `OnHop`'
+  has  "...its own PlayerInput"                         "$blocks" '`HeroObj` (Send Messages): action `Player/Jump` in `Assets/Input/Controls.inputactions`'
+  hasnt "...not another object's"                       "$out" 'RivalObj'
+  back; perl -pi -e 's/"name":"Jump"/"name":"Leap"/' "$P/Assets/Input/Controls.inputactions"
+  for x in Hero Clone; do perl -pi -e 's/void OnJump/void OnLeap/' "$P/Assets/Scripts/$x.cs"; done; run
+  hasnt "two input: action and method renamed together" "$out" '`Hero.OnJump`'
+  has  "...a prefab whose instance has the other file"  "$blocks" '`Clone.OnJump` was renamed to `OnLeap`'
+  back; perl -ni -e 'print unless /void OnJump/' "$P/Assets/Scripts/Shop.cs"
+  equals "two input: a method no PlayerInput calls"     "$(cli "$P" guard | head -n1)" "OK"
+  back; perl -pi -e 's/void Start/void Add() { gameObject.AddComponent<Shop>(); } void Start/' "$P/Assets/Scripts/Global.cs"; ( cd "$P" && git commit -qam add --no-verify )
+  perl -ni -e 'print unless /void OnJump/' "$P/Assets/Scripts/Shop.cs"; run
+  has  "...unless code puts the script on objects"      "$blocks" '`Shop.OnJump` was removed'
+  back; ( cd "$P" && git reset -q --hard HEAD~1 )
+  tree() { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n'; obj 100 Parent "input ${G}d021"; obj 200 Kid "script ${G}d033"
+    printf -- '--- !u!4 &109\nTransform:\n  m_GameObject: {fileID: 100}\n  m_Father: {fileID: 0}\n--- !u!4 &209\nTransform:\n  m_GameObject: {fileID: 200}\n  m_Father: {fileID: 109}\n'; }
+  tree > "$P/Assets/Scenes/Tree.unity"; meta Assets/Scenes/Tree.unity ${G}d043; ( cd "$P" && git add -A && git commit -qm tree --no-verify )
+  perl -pi -e 's/void OnJump/void OnHop/' "$P/Assets/Scripts/Shop.cs"
+  equals "two input: Send Messages doesn't reach a child" "$(cli "$P" guard | head -n1)" "OK"
+  back; perl -pi -e 's/m_NotificationBehavior: 0/m_NotificationBehavior: 1/' "$P/Assets/Scenes/Tree.unity"; ( cd "$P" && git commit -qam cast --no-verify )
+  perl -pi -e 's/void OnJump/void OnHop/' "$P/Assets/Scripts/Shop.cs"; run
+  has  "...Broadcast Messages does"                     "$blocks" '`Parent` (Broadcast Messages): action `Player/Jump`'
+  back; ( cd "$P" && git reset -q --hard HEAD~2 )
   back; perl -pi -e 's/var f =/var d = GetComponent<PlayerInput>().actions["Dash"]; var f =/' "$P/Assets/Scripts/Hero.cs"; run
   has  "two input: new code finds a name only another file has" "$notes" "\`Dash\` by name, but the actions file it uses doesn't have it (\`Assets/Input/Controls.inputactions\`)"
   back

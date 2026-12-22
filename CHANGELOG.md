@@ -6,6 +6,16 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.25.3 (2026-12-22)
+
+Fixes for the guard's check of `On<Action>` methods (PlayerInput with Send or Broadcast Messages).
+
+- **Only the PlayerInput that calls the method counts:** the one on the script's own object, or on a parent with Broadcast Messages. Before, any PlayerInput in the same scene did, so renaming an action together with its method was blocked when another object's actions file still had the old name, and so was removing a method that no PlayerInput called.
+- **Prefab instances with another actions file:** removing a method is now reported when only the file set on an instance has its action.
+- If code adds the script to objects at runtime, or the object can't be followed, the check works as before.
+
+---
+
 ## 0.25.2 (2026-12-22)
 
 Fixes for the missing scripts and references in the generated facts, found by the v0.25.1 benchmark.

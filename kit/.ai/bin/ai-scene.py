@@ -1228,6 +1228,36 @@ class AssetLinks:
         s.memo[script] = out or ([(loads, True)] if loads else [])
         return s.memo[script]
 
+    def messaged(s, script, f):
+        """The actions files whose PlayerInput calls this script's On<Action> methods in scene or prefab f: the one on its
+        own object (Send Messages), or on a parent too (Broadcast Messages). None: it can't be told."""
+        if (script, f) in s.memo: return s.memo[script, f]
+        def look():
+            cls = stem(script)
+            if any(re.search(r"\bAddComponent\s*(?:<\s*(?:\w+\.)*|\(\s*typeof\s*\(\s*(?:\w+\.)*)%s\b" % re.escape(cls), t)
+                   for t in s.src.values()): return None   # put on objects at runtime
+            ext, by_id, held, on_go = s.objects(f)
+            g, out, seen = s.guid.get(script), set(), False
+            node = {local_id(v.get("m_GameObject")): v for cid, v in by_id.values() if cid in (4, 224)}
+            cast = any(e[1] == 1 for e in scanned(s.files).get(f, {}).get("i", ()))
+            for cid, v in list(by_id.values()):
+                if cid != 114 or not g or guid_of(v.get("m_Script"), ext) != g: continue
+                go, seen = local_id(v.get("m_GameObject")), True
+                if not go: return None
+                own = s.on_object(f, go)
+                up, steps = node.get(go), 0
+                while cast:   # the parents' PlayerInputs with Broadcast Messages
+                    if not up or up.get("__stripped") or "m_Father" not in up or steps > 200: return None
+                    up, steps = by_id.get(local_id(up["m_Father"]), (0, None))[1] if local_id(up["m_Father"]) else {}, steps + 1
+                    if up == {}: break
+                    if not up: return None
+                    for h in on_go.get(local_id(up.get("m_GameObject")), ()):
+                        if by_id[h][1].get("m_NotificationBehavior") in (1, "1"): own = own + s.held_by(f, h)
+                for a, swaps in own: out |= ({a} if a else set()) | set(swaps)
+            return out if seen else None
+        s.memo[script, f] = look()
+        return s.memo[script, f]
+
     def verdict(s, script, changed, has, sets=None):
         """What losing a name from `changed` does to the script's lookup, when other assets still have it
         (has(path)): "broken", "unclear" (it can't be told which asset it looks in), or "fine"."""
@@ -1936,7 +1966,12 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
                 if talk and msg not in new_msgs:
                     others = sorted(f for f in now_info if f != p and msg in msgs_of[f])
                     for h, on in message_receivers(s_, msg, talk, idx):
-                        if others:   # the other file's PlayerInput may be the one that calls this script
+                        reach = [linked().messaged(hit_file(h), u) for u in on]
+                        known = bool(reach) and None not in reach
+                        if known:
+                            on = [u for u, r in zip(on, reach) if p in r]
+                            if not on: continue   # its object has no PlayerInput that uses this file
+                        if others and not known:   # the other file's PlayerInput may be the one that calls this script
                             how = linked().verdict(hit_file(h), p, lambda f: msg in msgs_of.get(f, ()))
                             if how == "unclear": notes.append(unclear_note(f"The {what[kind]}", n, p, to, others, [h + f": `{msg}`"]))
                             if how != "broken": continue
@@ -1970,8 +2005,15 @@ def input_checks(st, staged, files, ia_changed, cs_mod, cs_touched, now_info, ac
                     if m in inherited or f"{cls}.{m}" in accepted: continue
                     talk = []
                     for iaf, path in now_msgs[m]:
-                        for uf, e in users(guid_of_ia.get(iaf)):
-                            if e[1] in (0, 1) and (not g or g in scanned(files).get(uf, {}).get("g", ())):
+                        ig = guid_of_ia.get(iaf)
+                        for uf, sm in scanned(files).items() if ig else ():
+                            es = [e for e in sm.get("i", ()) if e[1] in (0, 1)]
+                            if not es or g and g not in sm.get("g", ()): continue
+                            reach = linked().messaged(f, uf) if g else None   # another object's PlayerInput doesn't call it
+                            if reach is not None and iaf not in reach: continue
+                            here = [e for e in es if e[0] == ig]
+                            if not here and reach is not None: here = es   # an instance of the prefab puts this file in
+                            for e in here:
                                 talk.append(f"    - {player_input_label(uf, e)}: action `{path}` in `{iaf}`")
                     if not talk: continue
                     to = fresh[0] if len(fresh) == 1 else None
