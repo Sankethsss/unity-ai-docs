@@ -106,14 +106,15 @@ class Doc:
         s.tf_go, s.go_tf, s.father, s.stub_inst = {}, {}, {}, {}
         for pid, (cid, t, v) in s.obj.items():
             if s.is_stub(pid):
-                s.stub_inst[pid] = local_id(v.get("m_PrefabInstance") or {})
+                s.stub_inst[pid] = local_id(v.get("m_PrefabInstance") or v.get("m_PrefabInternal") or {})
             elif cid in (4, 224):
                 g = local_id(v.get("m_GameObject") or {})
                 s.tf_go[pid], s.go_tf[g], s.father[pid] = g, pid, local_id(v.get("m_Father") or {})
 
     def is_stub(s, pid):   # a stand-in for an object inside a prefab instance
         cid, t, v = s.obj[pid]
-        return bool(v.get("__stripped") or t == "EditorExtension" or local_id(v.get("m_PrefabInstance") or {}))
+        return bool(v.get("__stripped") or t == "EditorExtension" or local_id(v.get("m_PrefabInstance") or {})
+                    or (cid == 114 and "m_GameObject" not in v and local_id(v.get("m_PrefabInternal") or {})))   # before Unity 2018.3
 
     def instances(s):
         return [pid for pid in s.order if s.obj[pid][0] == 1001]
@@ -133,7 +134,7 @@ class Doc:
         if cid == 1: return ("go", pid)
         if cid == 1001: return ("pi", pid)
         g = local_id(v.get("m_GameObject") or {})
-        if g in s.stub_inst: return ("pi", s.stub_inst[g])
+        if g in s.stub_inst: return ("pi", s.stub_inst[g]) if s.stub_inst[g] in s.obj else None
         return ("go", g) if g in s.obj else None
 
     def parent(s, node):
@@ -1142,7 +1143,7 @@ class AssetLinks:
                 by_id[pid] = (cid, v)
                 if not v.get("__stripped") and s.is_holder(cid, v):
                     a = v.get(s.field)
-                    if not (guid_of(a, ext) or local_id(a)) and guid_of(v.get("m_CorrespondingSourceObject"), ext): continue   # (a
+                    if not (guid_of(a, ext) or local_id(a)) and guid_of(v.get("m_CorrespondingSourceObject") or v.get("m_PrefabParentObject"), ext): continue   # (a
                     # stand-in for a prefab instance's object, which binary files don't mark: its values are in the prefab)
                     held[pid] = s.paths.get(guid_of(a, ext))
                     on_go.setdefault(local_id(v.get("m_GameObject")), []).append(pid)
@@ -1173,7 +1174,8 @@ class AssetLinks:
 
     def source(s, f, pid):   # a stand-in for an object of a prefab instance -> (the prefab, the object's id there)
         ext, by_id, _, _ = s.objects(f)
-        c = by_id.get(pid, (0, {}))[1].get("m_CorrespondingSourceObject")
+        v = by_id.get(pid, (0, {}))[1]
+        c = v.get("m_CorrespondingSourceObject") or v.get("m_PrefabParentObject")   # (the second: before Unity 2018.3)
         g = guid_of(c, ext)
         return (s.idx[g], c.get("m_PathID")) if g in s.idx else None
 

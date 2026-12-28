@@ -90,7 +90,7 @@ if not packages_known:
     try: _before = open(out_path, encoding="utf-8").read()
     except (OSError, ValueError): _before = ""
     if PACKAGES_CHECKED in _before or MISSING_KEPT in _before:
-        gone_known = {g: "" for g in re.findall(r"\(guid `([0-9a-f]{32})`\)", _before)
+        gone_known = {g: was for was, g in re.findall(r"\((?:was `([^`]+)`, )?guid `([0-9a-f]{32})`\)", _before)
                       if g not in assets and g not in KNOWN_PACKAGE_SCRIPTS}
 gone = {**gone_known, **gone_before}
 
@@ -523,7 +523,7 @@ for c in sorted(problems, key=lambda x: natural(x)):
     for i, (where, kind, comp, f, g, saved) in enumerate(problems[c]):
         if i == 15:
             w(f"  - ...and {len(problems[c]) - 15} more"); break
-        gtxt = (f" (was `{gone_before[g]}`)" if g in gone_before else f" (guid `{g}`)") if g else ""
+        gtxt = (f" (was `{gone[g]}`, guid `{g}`)" if gone.get(g) else f" (guid `{g}`)") if g else ""
         if kind == "script":
             match = same_fields(saved)
             hint = (f"; `{match[0]}` declares the fields it saved, so that script's `.meta` guid probably changed"

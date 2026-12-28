@@ -560,6 +560,25 @@ if ! skip; then
   has  "package guids are cached"                      "$(head -1 "$P/.ai/.state/package-guids.txt")" "com.unity.ugui@1"
 fi
 
+section "oldscenes"   # scenes saved before Unity 2018.3 link prefab stand-ins with m_PrefabInternal, not m_PrefabInstance
+if ! skip; then
+  P=$(new_project oldscenes); mkdir -p "$P/Assets/Prefabs"; G=0000000000000000000000000000
+  printf 'fileFormatVersion: 2\nguid: %s\n' ${G}f001 > "$P/Assets/Prefabs/Nav.prefab.meta"
+  printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Nav\n--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n--- !u!114 &12\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: %s, type: 3}\n' 22222222222222222222222222222222 > "$P/Assets/Prefabs/Nav.prefab"
+  src() { printf '  m_PrefabParentObject: {fileID: %s, guid: %s, type: 2}\n  m_PrefabInternal: {fileID: 50}\n' "$1" ${G}f001; }
+  { printf '%%YAML 1.1\n--- !u!1001 &50\nPrefab:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications: []\n  m_ParentPrefab: {fileID: 100100000, guid: %s, type: 2}\n' ${G}f001
+    printf -- '--- !u!1 &60 stripped\nGameObject:\n'; src 10
+    # a script added to the instance's object in this scene, and a stand-in for the prefab's own (binary files don't mark it as stripped)
+    printf -- '--- !u!114 &61\nMonoBehaviour:\n  m_GameObject: {fileID: 60}\n  m_Script: {fileID: 11500000, guid: 33333333333333333333333333333333, type: 3}\n'
+    printf -- '--- !u!114 &62\nMonoBehaviour:\n'; src 12; printf '  m_Script: {fileID: 11500000, guid: 22222222222222222222222222222222, type: 3}\n'; } > "$P/Assets/Scenes/Old.unity"
+  install_kit "$P"; out="$(cli "$P" refs Unused 2>&1)"
+  hasnt "old scenes: refs doesn't fail"                 "$out" "failed"
+  has  "...a script added to a prefab instance"         "$out" '`Assets/Scenes/Old.unity`: `Nav`'
+  out="$(cli "$P" refs Enemy 2>&1)"
+  has  "...the prefab's own script"                     "$out" '`Assets/Prefabs/Nav.prefab`: `Nav`'
+  hasnt "...a scene isn't a ScriptableObject"           "$out" "ScriptableObject assets"
+fi
+
 section "packages"
 if ! skip; then
   P=$(new_project packages); install_kit "$P"; PC="$P/Library/PackageCache/com.unity.x@1/Runtime"; FF="$P/.ai/generated/unity-facts.md"
@@ -590,6 +609,13 @@ if ! skip; then
   sed -i.bak "s/guid: $A/guid: 11111111111111111111111111111111/" "$P/Assets/Scenes/Main.unity"; rm "$P/Assets/Scenes/Main.unity.bak"
   cli "$P" unity-facts >/dev/null
   hasnt "...until it is repaired"                      "$(cat "$FF")" "$A"
+  # a script deleted in git history: a shallow clone (no history, no Library/) keeps its entry and old path
+  printf 'public class Gone {}\n' > "$P/Assets/Scripts/Gone.cs"; printf 'fileFormatVersion: 2\nguid: dddddddddddddddddddddddddddddddd\n' > "$P/Assets/Scripts/Gone.cs.meta"
+  ( cd "$P" && git add -A && git commit -qm gone --no-verify && git rm -q Assets/Scripts/Gone.cs Assets/Scripts/Gone.cs.meta && git commit -qm ungone --no-verify )
+  comp 15 dddddddddddddddddddddddddddddddd >> "$P/Assets/Scenes/Main.unity"; mv "$P/../packages-library" "$P/Library"; cli "$P" unity-facts >/dev/null
+  mv "$P/Library" "$P/../packages-library"; rm -rf "$P/.ai/.state"; ( cd "$P" && git add -A && git commit -qm all --no-verify ); mv "$P/.git" "$P/../packages-git"; ( cd "$P" && git init -q && git add -A && git commit -qm shallow --no-verify )
+  cli "$P" unity-facts >/dev/null
+  has  "a shallow clone keeps scripts deleted in history" "$(cat "$FF")" '(was `Assets/Scripts/Gone.cs`, guid `dddddddddddddddddddddddddddddddd`)'
   # a list that wasn't checked against the packages isn't carried over
   comp 14 $A >> "$P/Assets/Scenes/Main.unity"; printf '\n- `X` has a missing script (guid `%s`)\n' $A > "$FF"
   cli "$P" unity-facts >/dev/null
@@ -2098,7 +2124,7 @@ YAML
   # an asset deleted in an earlier commit (its path has spaces): known as deleted without Library/
   ( cd "$P" && git rm -q "Assets/Game/Art Work/Frame (big).png" "Assets/Game/Art Work/Frame (big).png.meta" && git commit -qm "remove art" --no-verify )
   python3 "$P/.ai/bin/ai-unity-facts.py" "$P" >/dev/null; f="$(cat "$P/.ai/generated/unity-facts.md")"
-  has  "no Library/: a reference to an asset deleted in git history is reported" "$f" 'points to a deleted asset (was `Assets/Game/Art Work/Frame (big).png`)'
+  has  "no Library/: a reference to an asset deleted in git history is reported" "$f" 'points to a deleted asset (was `Assets/Game/Art Work/Frame (big).png`, guid'
   out="$(cli "$P" scene Board)"
   has  "no Library/: Unity UI components are named"    "$out" "Board: Detector, Image"
   has  "...and the outline names the deleted sprite"   "$out" 'a deleted asset (was `Assets/Game/Art Work/Frame (big).png`)'

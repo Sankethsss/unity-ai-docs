@@ -6,6 +6,17 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.25.4 (2026-12-28)
+
+Fixes found by upgrading a real project, most of them for scenes last saved before Unity 2018.3.
+
+- **`refs` no longer fails (`KeyError: 0`)** for a script that such a scene adds to an object inside a prefab instance. It now lists the object.
+- **Scenes are no longer listed as "ScriptableObject assets of this class"** when they only hold a prefab instance with the script.
+- The guard finds a prefab instance's PlayerInput, UIDocument or Animator in these scenes too.
+- **Shallow clones keep missing scripts that git history explains.** The facts give the guid next to the old path (`was ..., guid ...`), so refreshing them without `Library/` and without history no longer drops the entry.
+
+---
+
 ## 0.25.3 (2026-12-22)
 
 Fixes for the guard's check of `On<Action>` methods (PlayerInput with Send or Broadcast Messages).
