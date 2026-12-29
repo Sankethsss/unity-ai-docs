@@ -4038,6 +4038,173 @@ if ! skip; then
   back
 fi
 
+# ---------------------------------------------------------------- enums, scene-diff, impact (ai_review.py)
+review_project() {  # $1 = name: Hero (enum fields of every kind), a prefab that holds it, a scene with an instance
+  local P; P=$(new_project "$1"); mkdir -p "$P/Assets/Prefabs" "$P/Assets/Resources" "$P/Assets/Editor"
+  m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  printf 'using UnityEngine; using System.Collections.Generic;\npublic enum Gun { None, Pistol, Rifle }\n[System.Flags] public enum Perk { None = 0, Fast = 1 << 0, Strong = 1 << 1 }\npublic enum Tiny : byte { A, B, C }\n' > "$P/Assets/Scripts/Gun.cs"
+  cat > "$P/Assets/Scripts/Hero.cs" <<'EOF'
+using UnityEngine; using System.Collections.Generic;
+[System.Serializable] public class Slot { public Gun gun; public int count; }
+public class Hero : MonoBehaviour {
+  public enum Mode { Idle, Run }
+  public Gun gun; public Mode mode; [SerializeField] List<Slot> slots; public Gun[] spare; public Tiny[] tiny; public Perk perks; public int score;
+  [field: SerializeField] public Gun Second { get; private set; }
+  public GameObject target; public void Fire() {} public void Stop() {}
+}
+EOF
+  printf 'using UnityEngine;\npublic class Other : MonoBehaviour { public enum Mode { X, Y } public Mode mode; public void Use() { FindObjectOfType<Hero>().Fire(); } }\n' > "$P/Assets/Scripts/Other.cs"
+  m Assets/Scripts/Gun.cs a0000000000000000000000000000001; m Assets/Scripts/Hero.cs a0000000000000000000000000000002; m Assets/Scripts/Other.cs a0000000000000000000000000000003
+  m Assets/Prefabs/Hero.prefab a0000000000000000000000000000004; m Assets/Scenes/Level1.unity a0000000000000000000000000000005
+  python3 - "$P" <<'EOF'
+import sys; P = sys.argv[1] + "/Assets/"
+def go(i, name, comps, father=0, kids=()):   # a GameObject with id <i>0 and its Transform <i>1
+    return (f"--- !u!1 &{i}0\nGameObject:\n  m_Name: {name}\n  m_IsActive: 1\n  m_Component:\n" + "".join(f"  - component: {{fileID: {c}}}\n" for c in comps)
+            + f"--- !u!4 &{i}1\nTransform:\n  m_GameObject: {{fileID: {i}0}}\n  m_LocalPosition: {{x: 0, y: 0, z: 0}}\n  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n  m_Children:"
+            + ("\n" + "".join(f"  - {{fileID: {k}}}\n" for k in kids) if kids else " []\n") + f"  m_Father: {{fileID: {father}}}\n")
+def mb(i, obj, guid, rest): return f"--- !u!114 &{i}\nMonoBehaviour:\n  m_GameObject: {{fileID: {obj}}}\n  m_Enabled: 1\n  m_Script: {{fileID: 11500000, guid: {guid}, type: 3}}\n{rest}"
+G = "a000000000000000000000000000000"
+open(P + "Prefabs/Hero.prefab", "w").write("%YAML 1.1\n" + go(1, "Hero", [11, 12]) + mb(12, 10, G + "2", """  gun: 1
+  mode: 1
+  slots:
+  - gun: 2
+    count: 3
+  spare: 000000000200000001000000
+  tiny: 000201
+  perks: 3
+  score: 5
+  <Second>k__BackingField: 2
+  target: {fileID: 0}
+"""))
+mod = lambda path, v: f"    - target: {{fileID: 12, guid: {G}4, type: 3}}\n      propertyPath: {path}\n      value: {v}\n      objectReference: {{fileID: 0}}\n"
+open(P + "Scenes/Level1.unity", "w").write("%YAML 1.1\n--- !u!1001 &50\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n"
+    + mod("gun", 2) + mod("slots.Array.data[0].gun", 1) + f"  m_SourcePrefab: {{fileID: 100100000, guid: {G}4, type: 3}}\n"
+    + go(6, "Menu", [61, 62], 0, [71, 81]) + mb(62, 60, G + "3", """  mode: 1
+  onClick:
+    m_PersistentCalls:
+      m_Calls:
+      - m_Target: {fileID: 62}
+        m_TargetAssemblyTypeName: Other, Assembly-CSharp
+        m_MethodName: Use
+        m_Mode: 1
+""") + go(7, "Item7", [71], 61) + go(8, "Item8", [81], 61))
+EOF
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify ); echo "$P"
+}
+sub() { python3 - "$1" "$2" "$3" <<'EOF'
+import sys; p, a, b = sys.argv[1:]; a, b = (x.replace("\\n", "\n") for x in (a, b)); s = open(p).read(); assert a in s, "not in file: " + a; open(p, "w").write(s.replace(a, b, 1))
+EOF
+}
+
+section "enums"
+if ! skip; then
+  P=$(review_project enums); GUN="$P/Assets/Scripts/Gun.cs"; back() { ( cd "$P" && git checkout -q -- Assets ); }
+  sub "$GUN" 'Rifle }' 'Rifle, Bow }'; out="$(cli "$P" guard 2>&1)"
+  hasnt "enums: a member added at the end is fine"      "$out" "gives new numbers"
+  back; sub "$GUN" 'None, Pistol' 'None, Knife, Pistol'; out="$(cli "$P" guard 2>&1)"
+  has  "a member added in the middle blocks"            "$out" 'Enum `Gun` (`Assets/Scripts/Gun.cs`) gives new numbers'
+  equals "...the guard asks for action"                 "$(printf '%s' "$out" | head -1)" "ACTION"
+  has  "...a field, a packed list and a nested override" "$out" '1 was `Pistol`, now `Knife`: 3 saved values, e.g. `Assets/Prefabs/Hero.prefab`: `Hero` › Hero.gun; `Assets/Prefabs/Hero.prefab`: `Hero` › Hero.spare[2]; `Assets/Scenes/Level1.unity`: `Hero` (prefab instance) › Hero.slots.Array.data[0].gun'
+  has  "...a [Serializable] list, a property, an override" "$out" '2 was `Rifle`, now `Pistol`: 4 saved values'
+  has  "...the numbers to write"                        "$out" '`None = 0, Pistol = 1, Rifle = 2, Knife = 3`'
+  hasnt "...a member that kept its number isn't listed" "$out" ' 0 was'
+  sub "$GUN" 'None, Knife, Pistol, Rifle' 'None = 0, Pistol = 1, Rifle = 2, Knife = 3'
+  hasnt "...writing them fixes it"                      "$(cli "$P" guard 2>&1)" "gives new numbers"
+  back; sub "$GUN" 'None, Pistol, Rifle' 'None, Rifle'; out="$(cli "$P" guard 2>&1)"
+  has  "a removed member that is saved"                 "$out" '2 was `Rifle`, now no member'
+  has  "...is kept in the suggested numbers"            "$out" 'None = 0, Pistol = 1, Rifle = 2'
+  cli "$P" guard accept Gun.Pistol=1 Gun.Rifle=2 >/dev/null
+  hasnt "guard accept lets it through"                  "$(cli "$P" guard 2>&1)" "gives new numbers"
+  back; rm -f "$P/.ai/checks.json"; sub "$GUN" 'Pistol' 'Handgun'; out="$(cli "$P" guard 2>&1)"
+  hasnt "a renamed member doesn't block"                "$out" "gives new numbers"
+  has  "...but is mentioned"                            "$out" '`Gun.Pistol` (1) is now `Handgun`: 3 saved values keep the number'
+  back; sub "$GUN" 'Fast = 1 << 0, Strong = 1 << 1' 'Slow = 1 << 0, Fast = 1 << 1, Strong = 1 << 2'; out="$(cli "$P" guard 2>&1)"
+  has  "[Flags]: each saved bit counts"                 "$out" '2 was `Strong`, now `Fast`: 1 saved value,'
+  has  "...the new member gets a free bit"              "$out" 'None = 0, Fast = 1, Strong = 2, Slow = 4'
+  back; sub "$GUN" 'A, B, C' 'A, C, B'; out="$(cli "$P" guard 2>&1)"
+  has  "a byte enum's packed list"                      "$out" '2 was `C`, now `B`: 1 saved value, e.g. `Assets/Prefabs/Hero.prefab`: `Hero` › Hero.tiny[1]'
+  back; sub "$P/Assets/Scripts/Hero.cs" 'Idle, Run' 'Run, Idle'; out="$(cli "$P" guard 2>&1)"
+  has  "an enum inside a class"                         "$out" 'Enum `Hero.Mode`'
+  hasnt "...not another class's enum of the same name"  "$out" "Other.mode"
+  sub "$P/Assets/Prefabs/Hero.prefab" 'mode: 1' 'mode: 0'
+  hasnt "a value set again in the same change is right" "$(cli "$P" guard 2>&1)" "gives new numbers"
+  back; sub "$GUN" 'None, Pistol, Rifle' '/* Old, */ None = 0x0, // zero, none\n Pistol = (1), [InspectorName("a, b")] Rifle'
+  hasnt "comments, attributes and hex don't confuse it" "$(cli "$P" guard 2>&1)" "gives new numbers"
+  back; sub "$GUN" 'None, Pistol' 'None, Knife, Pistol'
+  has  "the commit check blocks it too"                 "$( cd "$P" && git add -A && git commit -m x 2>&1 )" "gives new numbers"
+fi
+
+section "scenediff"
+if ! skip; then
+  P=$(review_project scenediff); SC="$P/Assets/Scenes/Level1.unity"; back() { ( cd "$P" && git checkout -q -- Assets ); }
+  has  "scene-diff: nothing changed"                    "$(cli "$P" scene-diff 2>&1)" "No scene or prefab changed"
+  sub "$SC" 'm_Name: Item7' 'm_Name: Slot7'
+  sub "$SC" 'fileID: 70}\n  m_LocalPosition: {x: 0, y: 0, z: 0}\n  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}' 'fileID: 70}\n  m_LocalPosition: {x: 1.5, y: 0, z: 0}\n  m_LocalRotation: {x: 0, y: 0, z: 0.70710678, w: 0.70710678}'
+  sub "$SC" '  mode: 1' '  mode: 0'; sub "$SC" 'm_MethodName: Use' 'm_MethodName: Close'; sub "$SC" 'propertyPath: gun\n      value: 2' 'propertyPath: gun\n      value: 1'
+  sub "$SC" '  - {fileID: 71}\n  - {fileID: 81}' '  - {fileID: 81}\n  - {fileID: 71}'
+  printf -- '--- !u!1 &90\nGameObject:\n  m_Name: Popup\n  m_IsActive: 1\n  m_Component:\n  - component: {fileID: 91}\n--- !u!4 &91\nTransform:\n  m_GameObject: {fileID: 90}\n  m_Children: []\n  m_Father: {fileID: 81}\n' >> "$SC"
+  before="$(cksum < "$SC")"; out="$(cli "$P" scene-diff Level1 2>&1)"
+  has  "a renamed object"                               "$out" 'renamed from `Item7`'
+  has  "...moved"                                       "$out" "position: (0, 0, 0) → (1.5, 0, 0)"
+  has  "...turned, in degrees"                          "$out" "rotation: (0, 0, 0)° → (0, 0, 90)°"
+  has  "a field's value"                                "$out" "Other.mode: 1 → 0"
+  has  "a button's call"                                "$out" 'called Other.Use() on `Menu`, now calls Other.Close() on `Menu`'
+  has  "a prefab override"                              "$out" 'Hero.gun: "2" → "1"'
+  has  "the order of children"                          "$out" "order of its children changed"
+  has  "an added object"                                "$out" 'Added `Menu/Item8/Popup`'
+  hasnt "an unchanged object isn't listed"              "$out" '- `Menu/Item8`'
+  equals "it changes nothing"                           "$(cksum < "$SC")" "$before"
+  back; printf -- '--- !u!114 &63\nMonoBehaviour:\n  m_GameObject: {fileID: 60}\n  m_Script: {fileID: -765806418, guid: f5f67c52d1564df4a8936ccd202a3bd8, type: 3}\n' >> "$SC"; sub "$SC" '  - component: {fileID: 62}' '  - component: {fileID: 62}\n  - component: {fileID: 63}'; ( cd "$P" && git commit -qam ui --no-verify )
+  sub "$SC" 'fileID: -765806418, guid: f5f67c52d1564df4a8936ccd202a3bd8' 'fileID: 11500000, guid: fe87c0e1cc204ed48ad3b37840f39efc'
+  hasnt "Unity's UI scripts moved into a package"       "$(cli "$P" scene-diff 2>&1)" "became"
+  sub "$SC" 'guid: a0000000000000000000000000000003' 'guid: 22222222222222222222222222222222'
+  has  "...another script on the component is reported" "$(cli "$P" scene-diff 2>&1)" "the script Other became Enemy"
+  has  "--staged: only what is staged"                  "$(cli "$P" scene-diff --staged 2>&1)" "No scene or prefab changed"
+  back; python3 - "$SC" <<'EOF'
+import re, sys; p = sys.argv[1]; s = open(p).read()   # new ids for Item7, and Item8 deleted
+s = re.sub(r"\b70\b", "170", s); s = re.sub(r"\b71\b", "171", s); s = s[:s.index("--- !u!1 &80")].replace("  - {fileID: 81}\n", ""); open(p, "w").write(s)
+EOF
+  out="$(cli "$P" scene-diff 2>&1)"
+  has  "a removed object"                               "$out" 'Removed `Menu/Item8`'
+  hasnt "an object made again at the same path is the same" "$out" "Item7"
+  back; ( cd "$P" && git checkout -qb work && git mv Assets/Scenes/Level1.unity Assets/Scenes/Start.unity && git mv Assets/Scenes/Level1.unity.meta Assets/Scenes/Start.unity.meta ); sub "$P/Assets/Scenes/Start.unity" 'm_Name: Menu' 'm_Name: Home'
+  has  "a moved scene is compared with its old path"    "$(cli "$P" scene-diff 2>&1)" '(moved from `Assets/Scenes/Level1.unity`)'
+  ( cd "$P" && git add -A && git commit -qm work --no-verify && git checkout -q main ); sub "$P/Assets/Prefabs/Hero.prefab" 'score: 5' 'score: 9'
+  ( cd "$P" && git commit -qam other --no-verify && git checkout -q work )
+  out="$(cli "$P" scene-diff --base main 2>&1)"
+  has  "--base: what the branch changed"                "$out" 'renamed from `Menu`'
+  hasnt "...not what the base branch changed since"     "$out" "Hero.prefab"
+  has  "--base with an unknown name says so"            "$(cli "$P" scene-diff --base nope 2>&1)" 'No commit `nope`'
+  has  "an unknown scene name says so"                  "$(cli "$P" scene-diff Nope 2>&1)" 'No scene or prefab named `Nope`'
+fi
+
+section "impact"
+if ! skip; then
+  P=$(review_project impact); H="$P/Assets/Scripts/Hero.cs"; back() { ( cd "$P" && git checkout -q -- Assets ); }
+  has  "impact: nothing changed"                        "$(cli "$P" impact 2>&1)" "Nothing under Assets/"
+  sub "$H" 'Fire() {}' 'Fire() { score++; }'; out="$(cli "$P" impact 2>&1)"
+  has  "a script in a prefab reaches the scene that holds it" "$out" '- [ ] `Assets/Scenes/Level1.unity`: `Hero.cs` (in `Hero.prefab`) on `Hero`'
+  hasnt "...and no other scene"                         "$out" "Level2"
+  back; sub "$H" 'public class Hero' '// a note\npublic class Hero'; out="$(cli "$P" impact 2>&1)"
+  has  "only a comment changed"                         "$out" "only comments or spacing changed"
+  hasnt "...no scene to retest"                         "$out" "## Retest"
+  back; sub "$P/Assets/Scripts/Gun.cs" 'Rifle }' 'Rifle, Bow }'; out="$(cli "$P" impact 2>&1)"
+  has  "a type used by other scripts"                   "$out" '`Gun.cs` through `Hero.cs`'
+  back; printf 'png' > "$P/Assets/Resources/Logo.png"; printf 'fileFormatVersion: 2\nguid: a0000000000000000000000000000009\n' > "$P/Assets/Resources/Logo.png.meta"
+  printf 'using UnityEngine;\npublic class Loader { void L() { Resources.Load("Logo"); } }\n' > "$P/Assets/Scripts/Loader.cs"; mkdir -p "$P/Assets/Editor"; printf 'class E {}\n' > "$P/Assets/Editor/Tool.cs"; printf 'a: 1\n' > "$P/ProjectSettings/Physics.asset"; out="$(cli "$P" impact 2>&1)"
+  has  "an asset loaded by path"                        "$out" '`Resources.Load("Logo")` in `Assets/Scripts/Loader.cs:2`'
+  has  "an Editor script"                               "$out" '`Assets/Editor/Tool.cs`: only runs in the Editor'
+  has  "a project setting"                              "$out" '- `ProjectSettings/Physics.asset`'
+  ( cd "$P" && git clean -qfd Assets ProjectSettings ); sub "$P/Assets/Scenes/Level1.unity" 'm_Name: Menu' 'm_Name: Home'
+  has  "a changed scene"                                "$(cli "$P" impact 2>&1)" '`Assets/Scenes/Level1.unity`: the scene itself changed'
+  # an object unpacked from a prefab before Unity 2018.3 keeps a link to it, which isn't a use
+  back; printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Old\n  m_PrefabParentObject: {fileID: 10, guid: a0000000000000000000000000000004, type: 2}\n  m_PrefabInternal: {fileID: 0}\n' > "$P/Assets/Scenes/Level2.unity"; ( cd "$P" && git commit -qam old --no-verify )
+  sub "$H" 'Fire() {}' 'Fire() { score++; }'; out="$(cli "$P" impact 2>&1)"
+  hasnt "a leftover link to an unpacked prefab isn't a use" "$out" "Level2"
+  back; ( cd "$P" && git rm -q Assets/Prefabs/Hero.prefab Assets/Prefabs/Hero.prefab.meta )
+  has  "a deleted prefab reaches the scene that held it" "$(cli "$P" impact 2>&1)" '`Assets/Scenes/Level1.unity`: `Hero.prefab` on '
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

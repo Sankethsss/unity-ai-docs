@@ -6,6 +6,19 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.26.0 (2026-12-29)
+
+One new check and two commands for reviewing a change.
+
+- **Enum numbers:** the guard blocks a change that gives an enum member a new number while scenes, prefabs or ScriptableObjects have the old one saved (a member added in the middle, reordered or removed). It lists the objects and the numbers to write. Lists, `[Serializable]` classes, `[Flags]`, `[field: SerializeField]` properties and prefab overrides are covered.
+- **`scene-diff`:** what changed inside scenes and prefabs in words, for binary files too: objects, positions, components, values, button calls, overrides. `--base main` covers a branch.
+- **`impact`:** the scenes a change can affect, with the reason and the object, as a checklist to retest. Assets loaded while the game runs, project settings and files with nothing to retest are listed separately.
+- Packed lists of numbers in text scenes (`0100000002000000`) are read as text instead of one large number.
+
+**Upgrade note:** the kit has a new file, `.ai/bin/ai_review.py`; commit it with the others.
+
+---
+
 ## 0.25.4 (2026-12-28)
 
 Fixes found by upgrading a real project, most of them for scenes last saved before Unity 2018.3.

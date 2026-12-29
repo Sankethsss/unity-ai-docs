@@ -7,6 +7,10 @@
   ai-scene.py <project> refs <asset path | name | Class | Class.Member>
       Everything that refers to it: scenes and prefabs (where it's attached, which fields point to it, button calls),
       other assets, Build Settings, Addressables, animation events and code.
+  ai-scene.py <project> scene-diff [<scene|prefab> ...] [--base <rev>] [--staged] [--all]
+      What changed inside scenes and prefabs, object by object (ai_review.py).
+  ai-scene.py <project> impact [--base <rev>] [--staged] [--all]
+      The scenes a change can affect, as a checklist to retest (ai_review.py).
 
 Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 """
@@ -2957,6 +2961,15 @@ def analyse_guard(staged=False):
                                 + f"\n  Add `[UnityEngine.Scripting.APIUpdating.MovedFrom(true, sourceNamespace: \"{ns}\", sourceClassName: \"{c}\")]` "
                                 f"to the class (Unity then updates the data), or rename it back. If intended: `bash .ai/bin/ai-log.sh guard accept {q}`.")
 
+    # ---- enum members whose number changed: Unity saves the number
+    if any(p.endswith(".cs") and c in "MD" and b"enum" in (head_file(p) or b"") for p, c in st.items()):
+        def all_files():
+            nonlocal files
+            if not files: files = project_files()
+            return files
+        p_, n_ = review().enum_checks(st, staged, all_files, code)
+        problems += p_; notes += n_
+
     # ---- a MonoBehaviour or ScriptableObject whose file is named differently: Unity can't load it
     cs_new = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
     if cs_new:
@@ -3084,6 +3097,12 @@ def analyse_guard(staged=False):
         waiting.append(f"`{m.get('summary')}` in " + ", ".join(f"`{f}`" for f in m.get("files", [])[:5])
                        + " waits for the Unity Editor (binary files are updated there once the new code compiles).")
     return problems, notes, waiting, renames
+
+
+def review():   # ai_review.py: enum numbers, scene-diff, impact (loaded only when one of them is needed)
+    import ai_review
+    ai_review.S = sys.modules[__name__]
+    return ai_review
 
 
 def take_base(args):   # "--base <rev>" -> BASE; returns the other arguments
@@ -3627,6 +3646,8 @@ def _main():
     if cmd == "outline": sys.exit(outline(rest))
     if cmd == "refs": sys.exit(refs(rest))
     if cmd == "guard": sys.exit(guard(rest))
+    if cmd == "scene-diff": sys.exit(review().scene_diff(rest))
+    if cmd == "impact": sys.exit(review().impact(rest))
     if cmd == "checks": sys.exit(checks(rest))
     if cmd == "jobs": sys.exit(jobs(rest))
     if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast

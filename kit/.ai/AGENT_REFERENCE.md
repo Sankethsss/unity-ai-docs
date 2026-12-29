@@ -21,6 +21,11 @@ At the start of each session you are shown the mapped features, the Unity facts 
 - `bash .ai/bin/ai-log.sh scene <name> [--find <text>] [--path <GameObject path>] [--depth <n>] [--all]`: the GameObjects of a scene or prefab (binary too), their components, script field values, button `onClick` calls and prefab overrides.
 - `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>`: everything that uses it: where it's attached, fields and button calls in scenes and prefabs, Build Settings, Addressables, animation events and code. It also answers for an Input System action (`refs Jump`, `refs Player/Jump`), a UI Toolkit element name or class, a Localization key or table, a tag, layer, sorting layer, Addressables address or label (`refs tag:Player` when a class has the name too), and a `.signal` file (the timelines that emit it and the methods its receivers call); for a class or member it lists the Visual Scripting graphs that use it.
 
+## Reviewing a change
+Both compare with the last commit; `--base <branch or commit>` compares with where the branch started, `--staged` looks at what is staged.
+- `bash .ai/bin/ai-log.sh scene-diff [<scene or prefab> ...]`: what changed inside scenes and prefabs (binary too): objects, positions, components, field values, button calls, prefab overrides.
+- `bash .ai/bin/ai-log.sh impact`: the scenes the change can affect, directly, through prefabs or through other scripts, as a checklist to retest. It can't see what is only connected at runtime.
+
 ## Logging
 `bash .ai/bin/ai-log.sh log "<short title>" "<path> - <what changed and why>" ["<path> - ..."]` adds the entry below the `NEW ENTRIES BELOW` marker with the current time, and fills in the agent and the mapped features. Options: `--why "<why>"`, `--by "<person or ticket>"`, `--risks "<risks>"`, `--map "<yes: which feature / no: why not>"`, `--agent "<tool (model)>"`. Or write the entry by hand in the format of `.ai/templates/changelog-entry.md`.
 
@@ -34,6 +39,9 @@ Name the files it changed in your entry.
 Buttons and animation events call methods by name, so the compiler can't see them. After renaming or removing one, `bash .ai/bin/ai-log.sh calls apply` renames the saved calls (binary files through the Unity Editor). A rename it didn't detect: `bash .ai/bin/ai-log.sh calls rename <Class.Old> <New>` first.
 
 Animation clips address GameObjects by path from their Animator. After renaming or moving an object that clips animate, `bash .ai/bin/ai-log.sh anims apply` re-binds them (the guard names the clips). A renamed script field that clips animate is re-bound by `fields apply`. Strings in code aren't updated for you: method names in `Invoke`/`SendMessage`/`StartCoroutine`, `Find("name")`, `Resources.Load("path")` and Animator parameter names; the guard lists them.
+
+## Enums
+Unity saves an enum as its number. A member added in the middle, moved or removed changes what saved objects mean, without an error. Add members at the end, or give every member an explicit number that keeps the old one; the guard prints the numbers to write. If the saved values should change meaning: `bash .ai/bin/ai-log.sh guard accept <Enum.Member=number>` (the guard gives the exact command).
 
 ## Assets and .meta files
 Every reference in scenes and prefabs goes through the guid in the asset's `.meta`. Move each file together with its `.meta` (`git mv` both), and never delete or rewrite a `.meta` whose asset stays.

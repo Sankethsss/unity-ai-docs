@@ -357,7 +357,7 @@ _REF = re.compile(r"\{fileID: (-?\d+)(?:, guid: ([0-9a-f]{32}))?")
 
 _HEAD = re.compile(r"^--- !u!(\d+) &(-?\d+)( stripped)?[^\n]*\n", re.M)   # an object's first line (as in _DOC)
 _BOUND = re.compile(r"^--- !u!", re.M)   # where an object can start (and the one before it ends)
-_INT = re.compile(r"-?\d+")
+_INT = re.compile(r"-?(?:0|[1-9]\d*)")   # "0100000002000000" is a packed list (enums, ints), not a number
 _FLOAT = re.compile(r"-?\d*\.\d+(e[-+]?\d+)?")
 _TOP = re.compile(r"^  (\w+):(?: (.*))?$")
 _TOP_ANY = re.compile(r"^  \w")

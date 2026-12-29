@@ -13,7 +13,7 @@ Shared memory for AI agents lives in `.ai/`:
 ## Before you change anything
 1. Look up the feature(s) your task touches with one command: `bash .ai/bin/ai-log.sh find <word> [<word> ...]`. It prints the matching map section and feature page, Unity facts, file names, code lines and recent changelog entries, so you don't need to open them one by one. Start from the files it lists. For a small change in a file you already know (one or two files), skip this and go straight to the code; you still log it afterwards.
 2. Inside a scene or prefab (binary too): `bash .ai/bin/ai-log.sh scene <name> [--find <text>]`.
-3. Before renaming, moving or deleting a script, method or asset: `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>` lists everything that uses it.
+3. Before renaming, moving or deleting a script, method or asset: `bash .ai/bin/ai-log.sh refs <name, path or Class.Method>` lists everything that uses it. Add enum members at the end: Unity saves their numbers.
 
 ## After you change anything under `Assets/`, `Packages/` or `ProjectSettings/`
 1. **Log it with one command** (don't edit the changelog yourself):
@@ -24,6 +24,8 @@ Shared memory for AI agents lives in `.ai/`:
 4. **Moving or deleting assets:** move each file with its `.meta` (`git mv` both); never delete or rewrite a `.meta` whose asset stays. Repair: `bash .ai/bin/ai-log.sh fix-guid <asset>`.
 5. **Changing scenes and prefabs:** use `bash .ai/bin/ai-log.sh edit <scene or prefab> ...` (the Unity Editor makes the change). Don't hand-edit scene or prefab YAML.
 6. **Edit the map only when needed**: new feature, files added/moved/renamed/deleted, or the map is now wrong. Use `.ai/templates/map-feature.md`, full paths from `Assets/`, and update `Last updated`.
+
+To review a change: `bash .ai/bin/ai-log.sh scene-diff` (what changed inside scenes and prefabs) and `impact` (which scenes to retest); `--base <branch>` covers a whole branch.
 
 A Stop hook (and git checks on commit) blocks finishing while something is missing: no or incomplete changelog entry, stale map paths or names, edited generated files or line endings, Unity compile errors, saved values of renamed fields, or broken references (`.meta`, deleted assets still used, button calls). It tells you exactly what to fix.
 

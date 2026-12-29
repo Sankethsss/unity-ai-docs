@@ -147,6 +147,12 @@ bash .ai/bin/ai-log.sh scene MainMenu --find start   # a scene or prefab's GameO
 bash .ai/bin/ai-log.sh refs StartButton           # everything that uses a script, asset, prefab, scene or Class.Method
 ```
 ```bash
+bash .ai/bin/ai-log.sh scene-diff                 # what changed inside scenes and prefabs, object by object (--base main: this branch)
+```
+```bash
+bash .ai/bin/ai-log.sh impact                     # the scenes this change can affect, as a checklist to retest (--base main: this branch)
+```
+```bash
 bash .ai/bin/ai-log.sh guard                      # what the current change breaks (.meta files, deleted assets in use, button calls)
 ```
 ```bash
@@ -208,12 +214,25 @@ The map template and `AGENTS.md` tell agents to name the file when referring to 
 
 Files are found by a byte search for the guid (text or binary) first and only those are parsed, so it takes a few seconds on a large project. Repeated lines (the same field on many objects of one file) are folded into one.
 
+### What changed in a scene: `scene-diff`
+`scene-diff [<scene or prefab> ...] [--base <branch or commit>] [--staged] [--all]` compares scenes and prefabs with the last commit (or with where the branch left `--base`) and describes the change in words, for binary files too: objects added, removed, renamed, moved to another parent or switched on or off; position, rotation (degrees), scale and size; components added or removed; field values; button calls (`called X, now calls Y`); prefab overrides; child order; render and lighting settings. The same change on 4 or more objects is listed once. An object deleted and made again at the same path counts as the same object. Fields that only another Unity version adds are counted, not listed. PlayMaker state machines are only reported as changed.
+
+### What to retest: `impact`
+`impact [--base <branch or commit>] [--staged] [--all]` follows each changed file to the scenes that use it, directly or through prefabs and other assets, and prints a checklist with the reason and the object. It lists separately:
+- scenes reached only through another script that names the changed class (one step, not further);
+- assets loaded while the game runs (`Resources.Load`, Addressables), since no scene holds them;
+- project settings and packages, which affect everything;
+- files with nothing to retest: Editor scripts, comment-only changes, assets nothing uses.
+
+Scenes that aren't in Build Settings are marked. It reads saved references and code, so it can miss what is only connected at runtime.
+
 ### Guard: references a change breaks
 Unity connects assets by the guid in each `.meta` file, and buttons and animation events call methods by name, so many breaking changes compile fine and fail silently later. `ai-scene.py guard` compares the change with the last commit (or what is staged) and reports:
 - **`.meta` files:** a `.meta` deleted while its asset stays, a guid that changed, an asset moved without its `.meta` (the old guid disappears and a new one appears for a file of the same name). `fix-guid <asset>` writes the old guid back, or restores the old `.meta` at the new path. At commit time a new file whose `.meta` exists but isn't staged (or a new folder's) is blocked; a file Unity hasn't made a `.meta` for yet only gets a warning.
 - **Deleted assets that are still used:** the `refs` search for the deleted file's guid: objects it's attached to, prefab instances, fields, Build Settings. `guard accept <path>` if they should break.
 - **Renamed or removed methods that saved data still calls:** UnityEvent calls (buttons) into the class or its subclasses, and animation events when no other class has a method of that name. It also finds calls into a changed class that name a method it doesn't have (e.g. renamed twice since the commit). A rename is detected when one method went and one public method came (or one with the same parameters); `calls rename <Class.Old> <New>` says it otherwise. `calls apply` renames the calls: text files at once, binary scenes, prefabs and animation clips in the Unity Editor once the new code compiles (logged in the changelog). Calls that were already broken before the change are listed as notes and don't block. A method moved into a base class is fine (Unity finds inherited methods).
 - **Names used at runtime:** a renamed method that code calls with `Invoke`/`SendMessage`/`StartCoroutine("…")`; an asset under `Resources/` moved or renamed while `Resources.Load("old/path")` (or a path built from its folder) still names it; an Animator parameter or state removed while code sets it by name; an Input System action, map or control scheme renamed while code finds it by name or PlayerInput uses it (its default map or scheme, or the `On<Action>` method it calls), and such a method renamed; a UI Toolkit element name or class renamed while code queries it; a Localization key renamed while a component saves it or code names it; a member or class renamed while Visual Scripting graphs use it; a scene renamed or moved while code loads it by its old name or path; an Addressables address or label renamed while code loads it; a tag, layer or sorting layer renamed while code or saved objects use it; a GameObject renamed while code `Find`s it; a class renamed while `[SerializeReference]` data names it (fix: `[MovedFrom]`); a new method one letter off a Unity message (`Udpate`), which Unity would never call.
+- **Enum members with a new number:** Unity saves an enum as its number, so adding a member in the middle, reordering or removing one silently changes what saved objects mean. The guard finds the values saved in components, ScriptableObjects, lists, `[Serializable]` classes and prefab overrides, and gives the numbers to write in the enum. A member added at the end is fine; a member renamed in place is only a note. Values set again in the same change count as right. Values in `[SerializeReference]` data, animation clips, visual scripting graphs and players' save files aren't checked.
 - **Animation clips:** a GameObject renamed or moved while the clips of an Animator above it address it by path; `anims apply` re-binds them (text clips with the CRC32 path hashes Unity keeps, binary clips in the Editor through `AnimationUtility`). Renamed script fields that clips animate are re-bound by `fields apply`.
 
 The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on the test project it takes about 2 s.
