@@ -6,6 +6,15 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.28.1 (2026-12-30)
+
+Two fixes for what the v0.28.0 benchmark showed.
+
+- **`calls apply` renames button and animation-event calls in binary files itself.** Before, it queued them for the Unity Editor, so the buttons stayed broken until someone opened the project. Only the name changes: the file keeps its Unity version and the diff is small. A file is written only if rebuilding it unchanged gives the same bytes and the result reads back with nothing else changed; otherwise Unity does it, as before. Checked in Unity 2022.3 and 6000.0.
+- **The generated facts aren't rewritten when nothing changed.** On a copy without `Library/` (a fresh clone, CI), the first session rewrote the file with vaguer names and a new date. Now it stays as it is, and after a real change the known missing references keep their wording.
+
+---
+
 ## 0.28.0 (2026-12-30)
 
 - **`fields convert`:** carries saved values over to a field's new type, where v0.27.0 only blocked the change. Text files are written at once; binary files, lists and `[Serializable]` classes go through the Unity Editor once the new code has compiled. Values that can't be converted are listed and left alone.

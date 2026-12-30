@@ -17,7 +17,13 @@ def _struct(fmt):
     return st
 
 
+class Placed(str):   # a string of a binary object that knows where it is: `at`, the offset of its length in the object
+    at = -1
+
+
 class R:
+    placed = False   # read strings as Placed (to rewrite them)
+
     def __init__(s, b, le=False):
         s.b, s.p, s.e = b, 0, "<" if le else ">"
 
@@ -195,7 +201,9 @@ def _compile(node, e):
     al = node.flags & 0x4000
     if node.type == "string":
         def f(r):
-            n = r.u("i"); v = r.b[r.p:r.p + n].decode("utf-8", "replace"); r.p += n
+            n = r.u("i"); v = r.b[r.p:r.p + n].decode("utf-8", "replace")
+            if r.placed: v = Placed(v); v.at = r.p - 4
+            r.p += n
             r.align(); return v
     elif node.type in PRIM:
         st = _STRUCTS.get(e + PRIM[node.type]) or _struct(e + PRIM[node.type])
@@ -278,9 +286,11 @@ def guid_hex(b):
     return "".join("%x%x" % (c & 15, c >> 4) for c in b)
 
 
-def parse(data):
+def parse(data, rows=None):
     """-> (externals [guid hex], objects [(pathID, classID, tree, bytes)], little-endian, {[SerializeReference]
-    class: its type tree} or None) or None. Type trees are shared between files: don't change them."""
+    class: its type tree} or None) or None. Type trees are shared between files: don't change them.
+    rows: a list that gets (path ID, where the object table holds the start, start, size) of every object, and then
+    (format version, where the objects' data begins)."""
     h = R(data)
     msize, fsize, v, doff = h.u("I"), h.u("I"), h.u("I"), h.u("I")
     if v < 15 or v > 23: return None
@@ -303,7 +313,7 @@ def parse(data):
         types.append((cid, tree))
     objs = []
     for _ in range(r.u("i")):
-        r.align(); pid = r.u("q")
+        r.align(); pid = r.u("q"); at = r.p
         start = r.u("q") if v >= 22 else r.u("I")
         size = r.u("I"); ti = r.u("i")
         if v < 17:
@@ -312,8 +322,10 @@ def parse(data):
             tree = next((t for c, t in types if c == ti), None)
         else:
             cid, tree = types[ti]
+        if rows is not None: rows.append((pid, at, start, size))
         if tree is not None:
             objs.append((pid, cid, tree, data[doff + start: doff + start + size]))
+    if rows is not None: rows.append((v, doff))
     for _ in range(r.u("i")):
         r.u("i"); r.align(); r.u("q")
     ext = []
@@ -348,6 +360,78 @@ def objects(data):
         except Exception:
             out.append((pid, cid, tree.type, None))
     return ext, out
+
+
+def _rebuild(data, rows, le, new):
+    """The file with some objects' bytes replaced ({path ID: bytes}), or None if its layout isn't one this understands.
+    Only the objects' places and sizes and the file's length change; the type information stays as it is."""
+    e = "<" if le else ">"
+    (v, doff), rows = rows[-1], sorted(rows[:-1], key=lambda x: x[2])
+    if not rows or len({pid for pid, *_ in rows}) != len(rows): return None
+    size_at = (24, ">q") if v >= 22 else (4, ">I")
+    if struct.unpack_from(size_at[1], data, size_at[0])[0] != len(data): return None
+    for step in (16, 8, 4):   # objects start at multiples of this (it depends on the Unity version)
+        end = 0
+        for _, _, start, size in rows:
+            if start != -(-end // step) * step: break
+            end = start + size
+        else: break
+    else: return None
+    head, body, end = bytearray(data[:doff]), bytearray(), 0
+    for pid, at, start, size in rows:
+        gap = data[doff + end:doff + start]
+        if any(gap): return None   # something this doesn't know lies between two objects
+        end = start + size
+        b = new.get(pid, data[doff + start:doff + end])
+        body += bytes(-len(body) % step)
+        struct.pack_into(e + ("qI" if v >= 22 else "II"), head, at, len(body), len(b)); body += b
+    out = head + body + data[doff + end:]
+    struct.pack_into(size_at[1], out, size_at[0], len(out))
+    return bytes(out)
+
+
+def rewrite_strings(data, pick):
+    """Change strings inside a binary scene, prefab or asset. pick(objects) gets the objects as objects() gives them, with
+    strings that know their place, and returns [(path ID, the string, its new text)]. -> the new file, the same data when
+    nothing was picked, or None when it can't be done safely: the file is written only if rebuilding it unchanged gives
+    the same bytes, and if the result reads back with those strings changed and nothing else."""
+    rows = []
+    try:
+        res = parse(data, rows)
+        if not res: return None
+        ext, objs, le, refs = res
+        vals = []
+        for pid, cid, tree, b in objs:
+            rd = R(b, le); rd.refs = refs; rd.placed = True
+            try: vals.append((pid, cid, tree.type, read_value(rd, tree)))
+            except Exception: vals.append((pid, cid, tree.type, None))
+        todo = {}
+        for pid, s, text in pick(ext, vals): todo.setdefault(pid, {})[s.at] = text
+        if not todo: return data
+        if _rebuild(data, rows, le, {}) != data: return None
+        e, new = "<" if le else ">", {}
+        for pid, cid, tree, b in objs:
+            if pid not in todo: continue
+            out, last = b"", 0
+            for at, text in sorted(todo[pid].items()):
+                n = struct.unpack_from(e + "i", b, at)[0]; t = text.encode("utf-8")
+                out += b[last:at] + struct.pack(e + "i", len(t)) + t + bytes(-len(t) % 4)
+                last = at + 4 + n + (-n % 4)
+            new[pid] = out + b[last:]
+        done = _rebuild(data, rows, le, new)
+        back = objects(done) if done else None
+        if not back or back[0] != ext or len(back[1]) != len(vals): return None
+
+        def want(v, t):   # the value with the new strings in
+            if isinstance(v, Placed): return t.get(v.at, str(v))
+            if isinstance(v, dict): return {k: want(x, t) for k, x in v.items()}
+            if isinstance(v, list): return [want(x, t) for x in v]
+            return v
+        for (pid, cid, typ, v), (pid2, cid2, typ2, v2) in zip(vals, back[1]):
+            if (pid, cid, typ) != (pid2, cid2, typ2) or repr(want(v, todo.get(pid, {}))) != repr(v2): return None
+        return done
+    except (ValueError, IndexError, KeyError, struct.error, RecursionError):
+        return None
 
 
 # ---------------------------------------------------------------- text (YAML) scenes and prefabs

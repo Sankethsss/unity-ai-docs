@@ -36,7 +36,7 @@ Renamed or removed a serialized field (`public`, or `[SerializeField]`)? Don't a
 Name the files it changed in your entry.
 
 ## Methods called from the Inspector
-Buttons and animation events call methods by name, so the compiler can't see them. After renaming or removing one, `bash .ai/bin/ai-log.sh calls apply` renames the saved calls (binary files through the Unity Editor). A rename it didn't detect: `bash .ai/bin/ai-log.sh calls rename <Class.Old> <New>` first.
+Buttons and animation events call methods by name, so the compiler can't see them. After renaming or removing one, `bash .ai/bin/ai-log.sh calls apply` renames the saved calls, in binary files too, without Unity (a file it can't rewrite safely is queued for the Unity Editor; the output says so). A rename it didn't detect: `bash .ai/bin/ai-log.sh calls rename <Class.Old> <New>` first.
 
 Animation clips address GameObjects by path from their Animator. After renaming or moving an object that clips animate, `bash .ai/bin/ai-log.sh anims apply` re-binds them (the guard names the clips). A renamed script field that clips animate is re-bound by `fields apply`. Strings in code aren't updated for you: method names in `Invoke`/`SendMessage`/`StartCoroutine`, `Find("name")`, `Resources.Load("path")` and Animator parameter names; the guard lists them.
 

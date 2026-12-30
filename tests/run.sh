@@ -620,6 +620,18 @@ if ! skip; then
   comp 14 $A >> "$P/Assets/Scenes/Main.unity"; printf '\n- `X` has a missing script (guid `%s`)\n' $A > "$FF"
   cli "$P" unity-facts >/dev/null
   hasnt "an unchecked list isn't carried over"         "$(cat "$FF")" "$A"
+  # a fresh copy where nothing changed: the facts file isn't rewritten, and what it says about a missing reference isn't made vaguer
+  P=$(new_project packages2); PC="$P/Library/PackageCache/com.unity.x@1/Runtime"; mkdir -p "$P/Packages" "$PC"; printf '{"dependencies":{"com.unity.x":"1.0.0"}}\n' > "$P/Packages/manifest.json"; printf 'Library/\n' > "$P/.gitignore"
+  printf 'fileFormatVersion: 2\nguid: %s\n' $B > "$PC/Glow.cs.meta"; : > "$PC/Glow.cs"
+  { printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Hero\n'; comp 11 $B; printf '  m_Sprite: {fileID: 1, guid: %s, type: 3}\n' $A; } > "$P/Assets/Scenes/Main.unity"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm all --no-verify ); FF="$P/.ai/generated/unity-facts.md"
+  has  "the facts name the package's component"        "$(cat "$FF")" "Glow.m_Sprite"
+  rm -rf "$P/Library" "$P/.ai/.state"; touch "$P/Assets/Scenes/Main.unity"; sleep 1; touch "$P/Assets/Scenes/Main.unity"; cli "$P" brief >/dev/null
+  equals "without Library/ and with no change, a session leaves the facts alone" "$( cd "$P" && git status --porcelain -- .ai/generated)" ""
+  printf 'using UnityEngine;\npublic class Fresh : MonoBehaviour {}\n' > "$P/Assets/Scripts/Fresh.cs"; m2() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }; m2 Assets/Scripts/Fresh.cs eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee; cli "$P" unity-facts >/dev/null; F="$(cat "$FF")"
+  has  "...a real change is written"                   "$F" "Fresh.cs"
+  has  "...and the known reference keeps its wording"  "$F" "Glow.m_Sprite"
+  has  "...the note says the packages are missing"     "$F" "\`Library/PackageCache\` is missing"
 fi
 
 section "fields"
@@ -4432,6 +4444,49 @@ EOF
   equals "binary: once Unity wrote them, only the reference it can't follow is left" "$(printf '%s' "$out" | grep -c 'changed type')" "1"
   has  "...an object of a prefab instance"              "$out" '`Turret.body`'
   hasnt "...and a second run queues nothing"            "$(cli "$P" fields convert 2>&1)" "Queued"
+fi
+
+section "binarycalls"   # calls apply in binary files, without Unity
+if ! skip; then
+  P=$(new_project binarycalls); FX="$HERE/fixtures/binary/unity"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  back() { ( cd "$P" && git checkout -q -- Assets && rm -rf .ai/.state/migrations ); }
+  cp "$FX/Arena.unity" "$P/Assets/Scenes/Arena.unity"; m Assets/Scenes/Arena.unity c0000000000000000000000000000011; cp "$FX/Arena6000.unity" "$P/Assets/Scenes/Arena6000.unity"; m Assets/Scenes/Arena6000.unity c0000000000000000000000000000012
+  H="$P/Assets/Scripts/Hero.cs"; printf 'using UnityEngine;\npublic class Hero : MonoBehaviour { public float speed = 3; public void Jump() { } public void Say(string text) { } }\n' > "$H"; m Assets/Scripts/Hero.cs 796602bc7a0f74279b76dee2c3ba591e
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  for n in Hop JumpOverTheWholeCastle; do   # shorter and longer: everything after it in the file moves
+    back; sub "$H" 'void Jump()' "void $n()"
+    has  "binary calls: the guard finds them ($n)"      "$(cli "$P" guard 2>&1)" '`Hero.Jump` looks renamed to'
+    out="$(cli "$P" calls apply 2>&1)"
+    has  "...calls apply updates the binary scene"      "$out" 'Updated the saved calls in: `Assets/Scenes/Arena.unity`'
+    hasnt "...without Unity"                            "$out" "Queued"
+    hasnt "...the guard finds no call left"             "$(cli "$P" guard 2>&1)" "but these still call it by name"
+    has  "...the call has the new name"                 "$(cli "$P" refs "Hero.$n" 2>&1)" "Hero.$n("
+    equals "...nothing else in the scene changed"       "$(python3 -B - "$ROOT/kit/.ai/bin" "$FX/Arena.unity" "$P/Assets/Scenes/Arena.unity" "$n" <<'EOF'
+import sys; sys.path.insert(0, sys.argv[1]); import ai_unity_reader as R
+a, b = (R.objects(open(p, "rb").read()) for p in sys.argv[2:4]); print("same" if repr(a).replace("'m_MethodName': 'Jump'", f"'m_MethodName': '{sys.argv[4]}'") == repr(b) else "different")
+EOF
+)" "same"
+  done
+  # another class's method of the same name isn't touched
+  back; printf 'using UnityEngine;\npublic class Frog : MonoBehaviour { public void Jump() { } }\n' > "$P/Assets/Scripts/Frog.cs"; ( cd "$P" && git add -A && git commit -qm frog --no-verify )
+  before="$(cksum < "$P/Assets/Scenes/Arena.unity")"; sub "$P/Assets/Scripts/Frog.cs" 'void Jump()' 'void Leap()'; cli "$P" calls apply >/dev/null 2>&1
+  equals "a call into another class stays"              "$(cksum < "$P/Assets/Scenes/Arena.unity")" "$before"
+  # a file whose layout isn't understood is left to Unity
+  back; sub "$H" 'void Jump()' 'void Hop()'; printf 'x' >> "$P/Assets/Scenes/Arena.unity"; before="$(cksum < "$P/Assets/Scenes/Arena.unity")"; out="$(cli "$P" calls apply 2>&1)"
+  has  "an unusual file goes through Unity"             "$out" 'Queued for the Unity Editor'
+  equals "...and isn't touched here"                    "$(cksum < "$P/Assets/Scenes/Arena.unity")" "$before"
+  # every binary fixture: rebuilt unchanged it's the same file
+  equals "every binary fixture rebuilds byte for byte"  "$(python3 -B - "$ROOT/kit/.ai/bin" "$HERE/fixtures/binary" <<'EOF'
+import os, sys; sys.path.insert(0, sys.argv[1]); import ai_unity_reader as R
+n = bad = 0
+for d, _, fs in os.walk(sys.argv[2]):
+    for f in fs:
+        b = open(os.path.join(d, f), "rb").read(); rows = []
+        r = R.parse(b, rows) if len(b) > 48 and b[:1] not in b"%fB#" else None
+        if r: n += 1; bad += R._rebuild(b, rows, r[2], {}) != b
+print("ok" if n > 25 and not bad else f"{bad} of {n} differ")
+EOF
+)" "ok"
 fi
 
 # ---------------------------------------------------------------- summary

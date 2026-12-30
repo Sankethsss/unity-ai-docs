@@ -17,7 +17,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, rewrite_strings, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -3193,6 +3193,10 @@ def calls(args):
             if old.encode() not in data: continue
             if data[:1] != b"%" and not f.endswith(".meta"):
                 doc = Doc.load(f) if f.startswith("Assets/") else None
+                new_data = rename_calls_binary(doc, data, old, new, names, anim_ok) if doc else None
+                if new_data == data: continue   # no call into this class
+                if new_data:
+                    write_atomic(os.path.join(ROOT, f), new_data, ROOT); changed.append(f); continue
                 if doc and any(m == old for pid in doc.order for _, _, _, m, _, _ in events(doc, doc.obj[pid][2])) or \
                         (anim_ok and doc and any(isinstance(e, dict) and e.get("functionName") == old
                                                  for pid in doc.order for e in (doc.obj[pid][2].get("m_Events") or [])
@@ -3219,6 +3223,37 @@ def calls(args):
                   "`<Scene>Settings.lighting` asset); say so in your changelog entry: " + ", ".join(old))
     print("Name these files in your changelog entry.")
     return 0
+
+
+def rename_calls_binary(doc, data, old, new, names, anim_ok):
+    """rename_calls_text() for a binary file -> the new bytes, `data` itself when nothing calls it, None when the file can't
+    be rewritten safely (the Unity Editor does it then)."""
+    def pick(ext, objs):
+        out = []
+        def calls_in(pid, v):
+            if isinstance(v, dict):
+                pc = v.get("m_PersistentCalls")
+                for c in (pc.get("m_Calls") or []) if isinstance(pc, dict) else []:
+                    if not isinstance(c, dict) or c.get("m_MethodName") != old: continue
+                    cls = str(c.get("m_TargetAssemblyTypeName") or "").split(",")[0].split(".")[-1].split("+")[-1]
+                    i = local_id(c.get("m_Target") or {})
+                    if not cls and i in doc.obj: cls = stub_class(doc, i) if doc.is_stub(i) else doc.comp_name(i)[0]
+                    if cls in names: out.append((pid, c["m_MethodName"], new))
+                for k, x in v.items():
+                    if k != "m_PersistentCalls": calls_in(pid, x)
+            elif isinstance(v, list):
+                for x in v: calls_in(pid, x)
+        for pid, cid, typ, v in objs:
+            if not isinstance(v, dict): continue
+            calls_in(pid, v)
+            if not anim_ok: continue   # another class still has the method: these don't say whose it is
+            if isinstance(v.get("m_Events"), list):
+                out += [(pid, e["functionName"], new) for e in v["m_Events"] if isinstance(e, dict) and e.get("functionName") == old]
+            if cid == 1001:
+                out += [(pid, m["value"], new) for m in (v.get("m_Modification") or {}).get("m_Modifications") or []
+                        if isinstance(m, dict) and str(m.get("propertyPath", "")).endswith("m_MethodName") and m.get("value") == old]
+        return out
+    return rewrite_strings(data, pick)
 
 
 def rename_calls_text(path, text, old, new, names, anim_ok):
