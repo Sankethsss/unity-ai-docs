@@ -16,9 +16,10 @@
 # Any agent or person:
 #   log "<title>" "<path> - <what changed and why>" ... [--why ..] [--by ..] [--feature ..] [--map ..] [--risks ..]
 #                write a changelog entry below the marker, with the current time (one command instead of editing)
-#   fields [check|apply|rename <Class.old> <new>|drop <Class.field>]
+#   fields [check|apply|convert|rename <Class.old> <new>|drop <Class.field>]
 #                keep values saved in scenes/prefabs when serialized fields are renamed or removed (ai-fields.py);
 #                the Stop hook, verify and pre-commit run the check. Binary files are finished by the Unity bridge.
+#                convert: carry saved values over to a field's new type (float to int, int to string, ...)
 #   scene <scene|prefab> [--path <GameObject path>] [--find <text>] [--depth <n>] [--all]
 #                the GameObject tree of a scene or prefab (text or binary): components, field values, button calls,
 #                prefab instances and overrides (ai-scene.py)
@@ -1287,6 +1288,24 @@ $(printf '%s\n' "$out" | sed 's/^/  - /')")
   return 1
 }
 
+pr_summary() {  # $1 base: impact and scene-diff of the branch, as a pull request comment (GitHub allows 65,536 characters)
+  local base="$1" py imp diff
+  is_git || { echo "pr-summary needs git"; return 1; }
+  if [ -z "$base" ]; then
+    if [ -n "${GITHUB_BASE_REF:-}" ]; then base="origin/$GITHUB_BASE_REF"; else base="origin/HEAD"; fi
+  fi
+  git -C "$ROOT" rev-parse --verify -q "$base^{commit}" >/dev/null 2>&1 \
+    || { echo "pr-summary: base '$base' not found (fetch the full history: actions/checkout with fetch-depth: 0)"; return 1; }
+  py="$(python_cmd)" || { echo "pr-summary needs python3"; return 1; }
+  imp="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" impact --base "$base" 2>/dev/null)" || imp="The impact of this change couldn't be worked out."
+  diff="$("$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" scene-diff --base "$base" 2>/dev/null)" || diff="The scenes and prefabs couldn't be compared."
+  echo "<!-- ai-docs -->"
+  { printf '# What to test\n\n%s\n' "$imp" | grep -v '^What changed inside the scenes and prefabs: ' | cut -c1-2000
+    printf '\n<details><summary>What changed inside scenes and prefabs</summary>\n\n%s\n' "$diff" | cut -c1-600; } | awk '
+    { n += length($0) + 1; if (n > 40000) { print "\n… cut here. Run `impact --base` and `scene-diff --base` for the rest."; exit } print }'
+  printf '\n</details>\n'
+}
+
 show_stats() {  # $1 days: how often the checks ran, blocked, were skipped or slow, and why they blocked
   local f="$AI/.state/stats.tsv" since
   since="$(date -v-"${1}"d '+%Y-%m-%d' 2>/dev/null || date -d "-$1 days" '+%Y-%m-%d' 2>/dev/null || echo 0000)"
@@ -1706,6 +1725,7 @@ log)
 fields)
   shift
   py="$(python_cmd)" || { echo "fields needs python3"; exit 1; }
+  if [ "${1:-}" = convert ]; then shift; "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" convert "$@"; exit $?; fi
   "$py" "$HOOKS_DIR/ai-fields.py" "$ROOT" "${@:-check}" || exit $?
   ;;
 
@@ -1760,6 +1780,10 @@ git-hooks)
 warm)
   py="$(python_cmd)" || exit 0
   "$py" "$HOOKS_DIR/ai-scene.py" "$ROOT" warm && echo "Caches built (.ai/.state/): checks start fast now."
+  ;;
+
+pr-summary)   # Markdown for a pull request: the scenes to retest and what changed inside scenes and prefabs
+  pr_summary "${2:-}" || exit 1
   ;;
 
 ci)
@@ -1820,7 +1844,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|find|facts|verify|log|fields|scene|scene-diff|impact|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|find|facts|verify|log|fields|scene|scene-diff|impact|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|pr-summary|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

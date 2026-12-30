@@ -55,7 +55,7 @@ namespace AiDocs.Bridge
                     List<string> changed, notes;
                     string wait;
                     string kind = Str(m, "kind");
-                    bool calls = kind == "calls", anims = kind == "anims";
+                    bool calls = kind == "calls", anims = kind == "anims", convert = kind == "convert";
                     Jobs.Begin(file);
                     bool ok;
                     try
@@ -77,6 +77,8 @@ namespace AiDocs.Bridge
                                             "saved button / animation-event calls renamed to the new method name by the AI Docs Bridge", created);
                         else if (anims) LogEntry("Updated animation clips " + Str(m, "summary"), changed, notes,
                                                  "the clips animate the renamed object or field again (curves re-bound by the AI Docs Bridge)", created);
+                        else if (convert) LogEntry("Converted saved values to a new field type: " + Str(m, "summary"), changed, notes,
+                                                   "saved values converted to the field's new type by the AI Docs Bridge, so they aren't lost", created);
                         else LogEntry("Moved saved values of renamed field " + Str(m, "summary"), changed, notes,
                                       "saved values moved to the renamed field by the AI Docs Bridge, so they aren't lost", created);
                         created.Clear();
@@ -117,6 +119,11 @@ namespace AiDocs.Bridge
                 var type = FindType(Str(f, "class"));
                 if (type == null) { wait = "class " + Str(f, "class") + " is not compiled (yet)"; return false; }
                 if (FindField(type, Str(f, "to")) == null) { wait = "field " + Str(f, "class") + "." + Str(f, "to") + " is not compiled (yet)"; return false; }
+            }
+            foreach (var f in List(m, "types"))   // converted values: the field must have its new type first
+            {
+                var is_ = FieldTypes(Str(f, "class"), Str(f, "field"));
+                if (!is_.Contains(Str(f, "type"))) { wait = Str(f, "class") + "." + Str(f, "field") + " doesn't have the type " + Str(f, "type") + " (yet)"; return false; }
             }
             var values = List(m, "values");
             var overrides = List(m, "overrides");
@@ -169,6 +176,41 @@ namespace AiDocs.Bridge
             foreach (var t in TypeCache.GetTypesDerivedFrom<Object>())
                 if (t.Name == name) return t;
             return null;
+        }
+
+        // The type of a field in every class of that name, written as ai_review.py's canon() writes it (int, string, Foo, Foo[])
+        static HashSet<string> FieldTypes(string cls, string field)
+        {
+            var found = new HashSet<string>();
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (a.IsDynamic) continue;
+                Type[] types;
+                try { types = a.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = e.Types.Where(t => t != null).ToArray(); }
+                foreach (var t in types)
+                {
+                    if (t.Name != cls && !t.Name.StartsWith(cls + "`")) continue;
+                    var f = FindField(t, field);
+                    if (f != null) found.Add(Canon(f.FieldType));
+                }
+            }
+            return found;
+        }
+
+        static string Canon(Type t)
+        {
+            if (t.IsArray) return Canon(t.GetElementType()) + "[]";
+            if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(List<>)) return Canon(t.GetGenericArguments()[0]) + "[]";
+            if (t.IsEnum) return t.Name;
+            switch (Type.GetTypeCode(t))
+            {
+                case TypeCode.Int32: return "int"; case TypeCode.UInt32: return "uint"; case TypeCode.Int64: return "long"; case TypeCode.UInt64: return "ulong";
+                case TypeCode.Int16: return "short"; case TypeCode.UInt16: return "ushort"; case TypeCode.Byte: return "byte"; case TypeCode.SByte: return "sbyte";
+                case TypeCode.Single: return "float"; case TypeCode.Double: return "double"; case TypeCode.Boolean: return "bool";
+                case TypeCode.String: return "string"; case TypeCode.Char: return "char";
+                default: return t.Name;
+            }
         }
 
         static FieldInfo FindField(Type t, string name)
@@ -275,7 +317,10 @@ namespace AiDocs.Bridge
                 if (!AssetDatabase.TryGetGUIDAndLocalFileIdentifier(mod.target, out g, out lid)) continue;
                 foreach (var o in overrides)
                     if (Str(o, "prefab") == g && Str(o, "target") == lid.ToString(CultureInfo.InvariantCulture) && mod.propertyPath == Str(o, "from"))
-                    { mod.propertyPath = Str(o, "to"); changed = true; }
+                    {
+                        mod.propertyPath = Str(o, "to"); changed = true;
+                        if (o.ContainsKey("set")) { mod.value = Str(o, "set"); mod.objectReference = null; }   // converted to the field's new type
+                    }
             }
             if (changed) PrefabUtility.SetPropertyModifications(instanceRoot, mods);
         }

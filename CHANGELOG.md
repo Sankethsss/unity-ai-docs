@@ -6,6 +6,17 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.28.0 (2026-12-30)
+
+- **`fields convert`:** carries saved values over to a field's new type, where v0.27.0 only blocked the change. Text files are written at once; binary files, lists and `[Serializable]` classes go through the Unity Editor once the new code has compiled. Values that can't be converted are listed and left alone.
+- **Copied `.meta` files:** the guard blocks a file copied together with its `.meta`, since two assets then share one guid.
+- **Pull request summary:** `pr-summary` prints the scenes to retest and what changed inside scenes and prefabs as Markdown. The optional GitHub workflow posts it as one comment, updated on each push.
+- **Benchmark:** results for v0.28.0 in `BENCHMARK.md`, with three harder tasks.
+
+**Upgrade note:** if your project uses `.github/workflows/ai-docs.yml`, copy `extras/github-ai-docs.yml` again to get the comment. It asks for `pull-requests: write`.
+
+---
+
 ## 0.27.0 (2026-12-30)
 
 - **Fields whose type changed:** the guard blocks a change when saved values don't fit a field's new type, since Unity drops or changes them without a message. It names the objects and values, and what they become (`2.75 → 2`). What survives was measured in Unity 2022.3 and differs between text and binary files. Conversions that keep every value aren't mentioned; type pairs that weren't measured give a note and don't block.

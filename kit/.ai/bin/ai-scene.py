@@ -2707,6 +2707,24 @@ def analyse_guard(staged=False):
                         notes.append(f"The new folder `{d}` has no .meta yet; Unity creates it. Commit it soon.")
                 head_dirs.add(d); d = os.path.dirname(d)
 
+    # ---- two assets with one guid: a file copied together with its .meta
+    metas = [x for x, c in st.items() if c in "AM" and x.endswith(".meta") and not no_meta_inside(x)]
+    if metas:
+        owners = {}
+        for f, sm in scanned(files).items():
+            if f.endswith(".meta") and sm.get("o"): owners.setdefault(sm["o"], []).append(f[:-5])
+        told = set()
+        for x in sorted(metas):
+            g = meta_guid_of(target_file(x, staged)); a = x[:-5]
+            if not g or g in told or a in accepted or (st[x] == "M" and meta_guid_of(head_file(x)) == g): continue
+            others = [o for o in owners.get(g, []) if o != a and exists(o)]
+            if not others: continue
+            told.add(g)
+            problems.append(f"`{a}` has the same guid as " + ", ".join(f"`{o}`" for o in others[:4]) + f" (`{g}`): it was copied together with its .meta. "
+                            "Unity gives one of them a new guid when it imports them, so references can end up on the wrong file. "
+                            f"Delete the copy's .meta and Unity makes a new one: `rm \"{x}\"`"
+                            + (" (a folder's files each have their own: check them all)" if os.path.isdir(os.path.join(ROOT, a)) else "") + ".")
+
     src, decl, bases = None, None, None
     def code():
         nonlocal src, decl, bases
@@ -2968,8 +2986,8 @@ def analyse_guard(staged=False):
             if not files: files = project_files()
             return files
         for check in (review().enum_checks, review().type_checks):
-            p_, n_ = check(st, staged, all_files, code)
-            problems += p_; notes += n_
+            p_, n_, *w_ = check(st, staged, all_files, code)
+            problems += p_; notes += n_; waiting += [w for l in w_ for w in l]
 
     # ---- a MonoBehaviour or ScriptableObject whose file is named differently: Unity can't load it
     cs_new = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]
@@ -3648,6 +3666,7 @@ def _main():
     if cmd == "refs": sys.exit(refs(rest))
     if cmd == "guard": sys.exit(guard(rest))
     if cmd == "scene-diff": sys.exit(review().scene_diff(rest))
+    if cmd == "convert": sys.exit(review().convert_fields(rest))
     if cmd == "impact": sys.exit(review().impact(rest))
     if cmd == "checks": sys.exit(checks(rest))
     if cmd == "jobs": sys.exit(jobs(rest))

@@ -40,13 +40,13 @@ Buttons and animation events call methods by name, so the compiler can't see the
 
 Animation clips address GameObjects by path from their Animator. After renaming or moving an object that clips animate, `bash .ai/bin/ai-log.sh anims apply` re-binds them (the guard names the clips). A renamed script field that clips animate is re-bound by `fields apply`. Strings in code aren't updated for you: method names in `Invoke`/`SendMessage`/`StartCoroutine`, `Find("name")`, `Resources.Load("path")` and Animator parameter names; the guard lists them.
 
-Changing a saved field's type can lose its values without an error, more often in binary files (`float` to `int` becomes 0, `int` to `string` becomes empty). The guard lists the values that don't survive. Keep the old field and add one with the new type and another name, then copy the values over; or set them again with `edit`; or `bash .ai/bin/ai-log.sh guard accept '<Class.field:NewType>'` if they can go.
+Changing a saved field's type can lose its values without an error, more often in binary files (`float` to `int` becomes 0, `int` to `string` becomes empty). The guard lists the values that don't survive. `bash .ai/bin/ai-log.sh fields convert` carries them over (text files at once, binary files through the Unity Editor) and lists what can't be converted; set those with `edit`, or `bash .ai/bin/ai-log.sh guard accept '<Class.field:NewType>'` if they can go.
 
 ## Enums
 Unity saves an enum as its number. A member added in the middle, moved or removed changes what saved objects mean, without an error. Add members at the end, or give every member an explicit number that keeps the old one; the guard prints the numbers to write. If the saved values should change meaning: `bash .ai/bin/ai-log.sh guard accept <Enum.Member=number>` (the guard gives the exact command).
 
 ## Assets and .meta files
-Every reference in scenes and prefabs goes through the guid in the asset's `.meta`. Move each file together with its `.meta` (`git mv` both), and never delete or rewrite a `.meta` whose asset stays.
+To copy an asset, copy the file without its `.meta` (Unity makes a new one); two files with one guid break references. Every reference in scenes and prefabs goes through the guid in the asset's `.meta`. Move each file together with its `.meta` (`git mv` both), and never delete or rewrite a `.meta` whose asset stays.
 - `bash .ai/bin/ai-log.sh fix-guid <asset>` puts the old guid back.
 - `bash .ai/bin/ai-log.sh fix-guid` (no argument) lists missing scripts in scenes and prefabs and the script to repoint them to.
 

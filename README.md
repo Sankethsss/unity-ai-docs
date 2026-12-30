@@ -129,6 +129,9 @@ bash .ai/bin/ai-log.sh fields      # serialized fields renamed/removed since the
 bash .ai/bin/ai-log.sh fields apply   # move saved values to renamed fields (text files now, binary ones via Unity)
 ```
 ```bash
+bash .ai/bin/ai-log.sh fields convert                # carry saved values over to a field's new type (float to int, int to string, ...)
+```
+```bash
 bash .ai/bin/ai-log.sh fields drop Mover.label           # a removed field's saved values can go
 ```
 ```bash
@@ -151,6 +154,9 @@ bash .ai/bin/ai-log.sh scene-diff                 # what changed inside scenes a
 ```
 ```bash
 bash .ai/bin/ai-log.sh impact                     # the scenes this change can affect, as a checklist to retest (--base main: this branch)
+```
+```bash
+bash .ai/bin/ai-log.sh pr-summary main            # both of those as Markdown, for a pull request
 ```
 ```bash
 bash .ai/bin/ai-log.sh guard                      # what the current change breaks (.meta files, deleted assets in use, button calls)
@@ -232,8 +238,9 @@ Unity connects assets by the guid in each `.meta` file, and buttons and animatio
 - **Deleted assets that are still used:** the `refs` search for the deleted file's guid: objects it's attached to, prefab instances, fields, Build Settings. `guard accept <path>` if they should break.
 - **Renamed or removed methods that saved data still calls:** UnityEvent calls (buttons) into the class or its subclasses, and animation events when no other class has a method of that name. It also finds calls into a changed class that name a method it doesn't have (e.g. renamed twice since the commit). A rename is detected when one method went and one public method came (or one with the same parameters); `calls rename <Class.Old> <New>` says it otherwise. `calls apply` renames the calls: text files at once, binary scenes, prefabs and animation clips in the Unity Editor once the new code compiles (logged in the changelog). Calls that were already broken before the change are listed as notes and don't block. A method moved into a base class is fine (Unity finds inherited methods).
 - **Names used at runtime:** a renamed method that code calls with `Invoke`/`SendMessage`/`StartCoroutine("…")`; an asset under `Resources/` moved or renamed while `Resources.Load("old/path")` (or a path built from its folder) still names it; an Animator parameter or state removed while code sets it by name; an Input System action, map or control scheme renamed while code finds it by name or PlayerInput uses it (its default map or scheme, or the `On<Action>` method it calls), and such a method renamed; a UI Toolkit element name or class renamed while code queries it; a Localization key renamed while a component saves it or code names it; a member or class renamed while Visual Scripting graphs use it; a scene renamed or moved while code loads it by its old name or path; an Addressables address or label renamed while code loads it; a tag, layer or sorting layer renamed while code or saved objects use it; a GameObject renamed while code `Find`s it; a class renamed while `[SerializeReference]` data names it (fix: `[MovedFrom]`); a new method one letter off a Unity message (`Udpate`), which Unity would never call.
+- **Copied `.meta` files:** a file copied together with its `.meta` has the same guid as the original. Unity gives one of them a new guid on import, so references can end up on the wrong file. The guard names both and says which `.meta` to delete.
 - **Enum members with a new number:** Unity saves an enum as its number, so adding a member in the middle, reordering or removing one silently changes what saved objects mean. The guard finds the values saved in components, ScriptableObjects, lists, `[Serializable]` classes and prefab overrides, and gives the numbers to write in the enum. A member added at the end is fine; a member renamed in place is only a note. Values set again in the same change count as right. Values in `[SerializeReference]` data, animation clips, visual scripting graphs and players' save files aren't checked.
-- **Fields whose type changed:** Unity converts some saved values and silently drops others, and it depends on the file format: `int` to `string` keeps the value in a text file and loses it in a binary one; `float` to `int` rounds down in text and becomes 0 in binary. The guard lists the saved values that are lost or changed (numbers, text, vectors, references to another kind of object, lists, `[Serializable]` classes, prefab overrides). The rules were measured with Unity 2022.3. Values that survive aren't mentioned, and type pairs that weren't measured are notes to check in Unity, not blocks. `guard accept 'Class.field:NewType'` if the values can go.
+- **Fields whose type changed:** Unity converts some saved values and silently drops others, and it depends on the file format: `int` to `string` keeps the value in a text file and loses it in a binary one; `float` to `int` rounds down in text and becomes 0 in binary. The guard lists the saved values that are lost or changed (numbers, text, vectors, references to another kind of object, lists, `[Serializable]` classes, prefab overrides). The rules were measured with Unity 2022.3. Values that survive aren't mentioned, and type pairs that weren't measured are notes to check in Unity, not blocks. `fields convert` carries them over; `guard accept 'Class.field:NewType'` if they can go.
 - **Animation clips:** a GameObject renamed or moved while the clips of an Animator above it address it by path; `anims apply` re-binds them (text clips with the CRC32 path hashes Unity keeps, binary clips in the Editor through `AnimationUtility`). Renamed script fields that clips animate are re-bound by `fields apply`.
 
 The Stop hook, `verify` and the pre-commit check run it. Files are read once per run; on the test project it takes about 2 s.
@@ -260,7 +267,7 @@ Two branches that each add a changelog entry would conflict, since both insert b
 - **git commit-msg** (AI-made commits): see "How enforcement works for every tool" above.
 - **git pre-commit** (any person or tool): blocks a commit that deletes or moves a file the map still lists, that commits a map with broken paths or names, or that renames or removes a serialized field whose saved values haven't moved yet (or aren't staged). Skip once with `AI_DOCS_SKIP=1 git commit ...`. An existing shell pre-commit hook is kept and our check runs first (right after its first line, so a later `exit 0` can't skip it). A hook in another language (Python, Node) is left alone and the installer prints the line to add. If the kit's script is ever removed, the line does nothing instead of blocking commits.
 - **Kept fast and honest:** the commit checks stay within `COMMIT_CHECK_BUDGET` (3 s); a slower run lets the commit through marked `AI-Docs-Skipped: checks timed out` instead of making people wait. Skips (`AI_DOCS_SKIP=1`, timeouts) are recorded in the commit, and they and AI commits made with `--no-verify` are listed at session start and by `stats`.
-- **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It runs `ai-log.sh ci` on the whole branch (missing changelog entries for AI commits, map entries for deleted files, broken references, field values left behind) and map lint, and reports possibly-out-of-date sections and coverage.
+- **CI (optional):** copy `extras/github-ai-docs.yml` to `.github/workflows/ai-docs.yml`. It runs `ai-log.sh ci` on the whole branch (missing changelog entries for AI commits, map entries for deleted files, broken references, field values left behind) and map lint, comments on the pull request with what to retest and what changed inside scenes (`pr-summary`; one comment, updated on each push), and reports possibly-out-of-date sections and coverage.
 
 ### Commit links without editing history
 Changelog entries don't carry a commit line. The commit that added an entry is looked up from git (`git log -S`), and the session summary shows it next to each title, e.g. `Add save system (3f51500)`. Nothing rewrites the changelog after a commit, so the working tree stays clean.
@@ -290,7 +297,9 @@ When a `public` or `[SerializeField]` field disappears from a class (compared wi
 - **Renamed** (one removed and one added field of the same type in the class, or said with `fields rename`): `fields apply` moves the values to the new name. Text files are rewritten at once (overrides too). Binary files are queued in `.ai/.state/migrations/` and the bridge applies them in the Editor once the new code compiles, then logs it in the changelog. **Saved values equal to the old default are left out, so they take the new default**, and those files are re-saved so the new value is written into them. Customized values keep their value. No attribute is added to the code.
 - **Removed and set somewhere**: reported until it's said to be a rename (`fields rename`) or that the values can go (`fields drop`).
 
-Fields inside `[Serializable]` classes nested in other components aren't followed yet, and values that can't be carried over (`AnimationCurve`, `Gradient`, `[SerializeReference]`) are listed in the Editor's log.
+**A field that changed its type:** `fields convert` writes the saved values the new type would lose: numbers to the nearest whole number, numbers and text into each other, enum members to and from their names, a single value into a list, colors and vectors by position, and a GameObject reference to its component of the new type (and back). Lists, `[Serializable]` classes and prefab overrides are included. Simple values in text files are written at once; the rest is queued for the Unity Editor, which waits until the field has its new type. What can't be converted (`"abc"` to a number, a number too large for the type) is listed and left alone.
+
+Fields inside `[Serializable]` classes nested in other components aren't followed for renames yet, and values that can't be carried over (`AnimationCurve`, `Gradient`, `[SerializeReference]`) are listed in the Editor's log.
 
 ### Unity Editor bridge
 `Packages/com.ai-docs.bridge` (Unity 2019.4 or later, Editor only):

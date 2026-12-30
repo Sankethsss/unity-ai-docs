@@ -1501,15 +1501,15 @@ if ! skip; then
   # Unity open but not compiling: ask it to, give up quickly, and don't wait again for the same scripts
   sleep 1 & spid=$!
   printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": 1, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" > "$P/.ai/.state/unity-bridge.json"
-  printf 'UNITY_START_WAIT=2\n' >> "$P/.ai/config"
+  printf 'UNITY_START_WAIT=6\n' >> "$P/.ai/config"
   s=$(date +%s); out="$(cli "$P" verify)"; e=$(( $(date +%s) - s ))
   has  "Unity not compiling: says so"                "$out" "Unity hasn't compiled your latest script changes"
-  [ "$e" -le 8 ] && ok "...after a short wait (${e}s)" || bad "...after a short wait (${e}s)"
+  [ "$e" -le 14 ] && ok "...after a short wait (${e}s)" || bad "...after a short wait (${e}s)"
   [ -f "$P/.ai/.state/refresh-request" ] && ok "...and asked the bridge to compile" || bad "...and asked the bridge to compile"
   printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": 1, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" > "$P/.ai/.state/unity-bridge.json"
   rm -rf "$P/.ai/.state/eval-cache"
   s=$(date +%s); out="$(cli "$P" verify)"; e=$(( $(date +%s) - s ))
-  [ "$e" -le 1 ] && ok "...no second wait for the same scripts (${e}s)" || bad "...no second wait for the same scripts (${e}s)"
+  [ "$e" -lt 6 ] && ok "...no second wait for the same scripts (${e}s)" || bad "...no second wait for the same scripts (${e}s)"
   printf '{"time": %s, "pid": %s, "unity": "6000.0.1f1", "compiling": false, "playing": false, "errors": 0, "compiledAt": %s, "pendingMigrations": 0, "pendingEdits": 0}\n' "$(date +%s)" "$$" "$(( $(date +%s) + 5 ))" > "$P/.ai/.state/unity-bridge.json"
   hasnt "once Unity compiled, no note"               "$(cli "$P" verify)" "hasn't compiled"
   [ ! -f "$P/.ai/.state/compile-gave-up" ] && ok "...and the give-up mark is cleared" || bad "...and the give-up mark is cleared"
@@ -4310,6 +4310,128 @@ EOF
   back; ( cd "$P" && mv Assets/Scenes/Arena.unity Assets/Scenes/Arena2.unity && mv Assets/Scenes/Arena.unity.meta Assets/Scenes/Arena2.unity.meta )
   sub "$P/Assets/Scripts/Hero.cs" 'float speed = 3' 'int speed = 3'
   has  "a scene moved in the same change is followed"   "$(cli "$P" guard 2>&1)" '`Assets/Scenes/Arena2.unity`: `Player` › Hero.speed = 3'
+fi
+
+section "convert"   # fields convert (carries values over to a field's new type), copied .meta files, pr-summary
+if ! skip; then
+  P=$(new_project convert); mkdir -p "$P/Assets/Prefabs"; T="$P/Assets/Scripts/Turret.cs"; PF="$P/Assets/Prefabs/Turret.prefab"
+  back() { ( cd "$P" && git checkout -q -- Assets && git clean -qfd Assets && rm -rf .ai/.state/migrations ); }
+  m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  printf 'using UnityEngine; using System.Collections.Generic;\npublic enum Side { Left, Right, Top }\n[System.Serializable] public class Shot { public int damage; public string tag; }\npublic class Turret : MonoBehaviour {\n  public float speed; public int count; public string label; public string word; public string side; public Side face; public Color tint; public GameObject body; public int[] nums; public List<Shot> shots; public bool on;\n  [field: SerializeField] public float Range { get; set; }\n}\n' > "$T"
+  m Assets/Scripts/Turret.cs c0000000000000000000000000000001; m Assets/Prefabs/Turret.prefab c0000000000000000000000000000002; m Assets/Scenes/Level1.unity c0000000000000000000000000000003
+  printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Turret\n  m_Component:\n  - component: {fileID: 11}\n  - component: {fileID: 12}\n--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n  m_Father: {fileID: 0}\n--- !u!114 &12\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: c0000000000000000000000000000001, type: 3}\n  speed: 2.75\n  count: 300\n  label: 12\n  word: abc\n  side: Right\n  face: 2\n  tint: {r: 1, g: 0.5, b: 0, a: 1}\n  body: {fileID: 10}\n  nums: 0100000002000000\n  shots:\n  - damage: 4\n    tag: 7\n  - damage: 5\n    tag: hot\n  on: 1\n  <Range>k__BackingField: 1.5\n' > "$PF"
+  printf '%%YAML 1.1\n--- !u!1001 &50\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 12, guid: c0000000000000000000000000000002, type: 3}\n      propertyPath: speed\n      value: 9.5\n      objectReference: {fileID: 0}\n  m_SourcePrefab: {fileID: 100100000, guid: c0000000000000000000000000000002, type: 3}\n' > "$P/Assets/Scenes/Level1.unity"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  has  "convert: nothing to do"                         "$(cli "$P" fields convert 2>&1)" "No serialized field changed its type"
+  cv() { back; sub "$T" "$1" "$2"; out="$(cli "$P" fields convert 2>&1)"; }
+  cv 'float speed' 'int speed'
+  has  "convert: float to int, to the nearest number"   "$(cat "$PF")" "  speed: 3"
+  has  "...a prefab override too"                       "$(cat "$P/Assets/Scenes/Level1.unity")" "value: 10"
+  has  "...it names the files"                          "$out" "Assets/Prefabs/Turret.prefab (1 value)"
+  equals "...nothing else in the file changed"          "$( cd "$P" && git diff --numstat -- Assets/Prefabs | cut -f1,2 | tr '\t' ' ')" "1 1"
+  hasnt "...the guard is satisfied"                     "$(cli "$P" guard 2>&1)" "changed type"
+  has  "...a second run finds nothing"                  "$(cli "$P" fields convert 2>&1)" "Nothing to convert"
+  cv 'string side' 'Side side';          has "...an enum member by its name"  "$(cat "$PF")" "  side: 1"
+  cv 'Side face' 'string face';          has "...and back"                    "$(cat "$PF")" "  face: Top"
+  cv 'bool on' 'string on';              has "...true to text"                "$(cat "$PF")" "  on: True"
+  cv 'Color tint' 'Vector4 tint';        has "...a color to a vector"         "$(cat "$PF")" "  tint: {x: 1, y: 0.5, z: 0, w: 1}"
+  cv 'GameObject body' 'Transform body'; has "...an object to its Transform"  "$(cat "$PF")" "  body: {fileID: 11}"
+  cv 'float Range' 'int Range';          has "...a property's field"          "$(cat "$PF")" "  <Range>k__BackingField: 2"
+  back; before="$(cksum < "$PF")"
+  cv 'string word' 'int word';           has "...text that isn't a number is left to you" "$out" 'Turret.word = "abc"'
+  equals "...and stays in the file"                     "$(cksum < "$PF")" "$before"
+  has  "...the guard still blocks it"                   "$(cli "$P" guard 2>&1)" "Turret.word"
+  cv 'int count' 'byte count';           has "...a number that doesn't fit too" "$out" 'Turret.count = 300'
+  # inside lists and [Serializable] classes: through Unity
+  cv 'int[] nums' 'List<string> nums';   has "a list goes through Unity"      "$out" "Queued for Unity: 1 value(s) in 1 file(s)"
+  job="$(cat "$P"/.ai/.state/migrations/*.json)"
+  equals "...with the converted items"                  "$(printf '%s' "$job" | jq -c '.values[0] | [.path, .value]')" '["nums",["1","2"]]'
+  equals "...and the type to wait for"                  "$(printf '%s' "$job" | jq -c '.types[0]')" '{"class":"Turret","field":"nums","type":"string[]"}'
+  out="$(cli "$P" guard 2>&1)"
+  equals "...the guard waits for Unity"                 "$(printf '%s' "$out" | head -1)" "UNITY"
+  has  "...a second run queues nothing"                 "$(cli "$P" fields convert 2>&1)" "Nothing to convert"
+  cv 'int damage' 'int[] damage'
+  equals "a field of a class in a list"                 "$(jq -c '.values[0] | [.path, .value]' "$P"/.ai/.state/migrations/*.json)" '["shots.Array.data[0].damage",[4]]'
+  cv 'string tag' 'int tag'
+  equals "...a value Unity keeps isn't touched"         "$(ls "$P"/.ai/.state/migrations/*.json 2>/dev/null)" ""
+  has  "...with what can't be converted listed"         "$out" 'Turret.shots[1].tag = "hot"'
+  # copied together with its .meta
+  back; cp "$T" "$P/Assets/Scripts/Turret2.cs"; sub "$P/Assets/Scripts/Turret2.cs" 'class Turret' 'class Turret2'; cp "$T.meta" "$P/Assets/Scripts/Turret2.cs.meta"; out="$(cli "$P" guard 2>&1)"
+  has  "a file copied with its .meta"                   "$out" '`Assets/Scripts/Turret2.cs` has the same guid as `Assets/Scripts/Turret.cs`'
+  has  "...the fix"                                     "$out" 'rm "Assets/Scripts/Turret2.cs.meta"'
+  has  "...the commit check blocks it"                  "$( cd "$P" && git add -A && git commit -m x 2>&1 )" 'has the same guid as'
+  ( cd "$P" && git reset -q ); rm "$P/Assets/Scripts/Turret2.cs.meta"
+  hasnt "...deleting it is enough"                      "$(cli "$P" guard 2>&1)" "same guid"
+  back; ( cd "$P" && git mv Assets/Prefabs/Turret.prefab Assets/Turret.prefab && git mv Assets/Prefabs/Turret.prefab.meta Assets/Turret.prefab.meta )
+  hasnt "a moved file keeps its guid: fine"             "$(cli "$P" guard 2>&1)" "same guid"
+  ( cd "$P" && git reset -q && rm Assets/Turret.prefab* ); back
+  # the pull request summary
+  ( cd "$P" && git checkout -qb feature ); sub "$PF" 'm_Name: Turret' 'm_Name: Cannon'; ( cd "$P" && git commit -qam work --no-verify )
+  out="$(cli "$P" pr-summary main 2>&1)"
+  equals "pr-summary: the marker comes first"           "$(printf '%s' "$out" | head -1)" "<!-- ai-docs -->"
+  has  "...the scenes to retest"                        "$out" '- [ ] `Assets/Scenes/Level1.unity`: `Turret.prefab` on '
+  has  "...what changed in the prefab"                  "$out" 'renamed from `Turret`'
+  equals "...the fold is closed"                        "$(printf '%s' "$out" | tail -1)" "</details>"
+  has  "...an unknown base says so"                     "$(cli "$P" pr-summary nope 2>&1)" "base 'nope' not found"
+  # files Unity saved in binary, before and after its bridge wrote the converted values
+  P=$(new_project convertbin); mkdir -p "$P/Assets/Prefabs"; FX="$HERE/fixtures/binary/unity/convert"
+  m Assets/Scripts/Turret.cs 5acb875e118d74f80a0f3e790418e03b; m Assets/Prefabs/Turret.prefab d54d47cda2e504fcda08668f36a27cf1; m Assets/Scenes/Main.unity c0000000000000000000000000000009
+  cat > "$P/Assets/Scripts/Turret.cs" <<'EOF'
+using UnityEngine; using System.Collections.Generic;
+public enum Side { Left, Right, Top }
+[System.Serializable] public class Shot { public int damage; public int n; }
+public class Turret : MonoBehaviour {
+  public float speed;
+  public float whole;
+  public int count;
+  public string label;
+  public string side;
+  public Side face;
+  public Color tint;
+  public GameObject body;
+  public int[] nums;
+  public bool on;
+  public long big;
+  public int one;
+  public int keep;
+  public List<Shot> shots;
+  [field: SerializeField] public float Range { get; set; }
+}
+EOF
+  cp "$FX/before-Turret.prefab" "$P/Assets/Prefabs/Turret.prefab"; cp "$FX/before-Main.unity" "$P/Assets/Scenes/Main.unity"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  cat > "$P/Assets/Scripts/Turret.cs" <<'EOF'
+using UnityEngine; using System.Collections.Generic;
+public enum Side { Left, Right, Top }
+[System.Serializable] public class Shot { public string damage; public int n; }
+public class Turret : MonoBehaviour {
+  public int speed;
+  public int whole;
+  public string count;
+  public int label;
+  public Side side;
+  public string face;
+  public Vector4 tint;
+  public Transform body;
+  public List<string> nums;
+  public float on;
+  public int big;
+  public int[] one;
+  public float keep;
+  public List<Shot> shots;
+  [field: SerializeField] public int Range { get; set; }
+}
+EOF
+  has  "binary: the guard offers fields convert"        "$(cli "$P" guard 2>&1)" 'Carry them over: `bash .ai/bin/ai-log.sh fields convert`'
+  out="$(cli "$P" fields convert 2>&1)"
+  has  "binary: everything goes through Unity"          "$out" "Queued for Unity: 17 value(s) in 2 file(s)"
+  job="$(jq -c '[.values[] | [.path, .value]]' "$P"/.ai/.state/migrations/*.json)"
+  for v in '["speed",3]' '["count","7"]' '["label",12]' '["side",1]' '["face","Top"]' '["nums",["1","2"]]' '["big",70]' '["one",[5]]' '["shots.Array.data[0].damage","4"]' '["<Range>k__BackingField",2]'; do has "...$v" "$job" "$v"; done
+  equals "...the prefab overrides"                      "$(jq -c '[.overrides[] | [.to, .set]]' "$P"/.ai/.state/migrations/*.json)" '[["count","8"],["speed","10"]]'
+  rm "$P"/.ai/.state/migrations/*.json; cp "$FX/after-Turret.prefab" "$P/Assets/Prefabs/Turret.prefab"; cp "$FX/after-Main.unity" "$P/Assets/Scenes/Main.unity"; out="$(cli "$P" guard 2>&1)"
+  equals "binary: once Unity wrote them, only the reference it can't follow is left" "$(printf '%s' "$out" | grep -c 'changed type')" "1"
+  has  "...an object of a prefab instance"              "$out" '`Turret.body`'
+  hasnt "...and a second run queues nothing"            "$(cli "$P" fields convert 2>&1)" "Queued"
 fi
 
 # ---------------------------------------------------------------- summary

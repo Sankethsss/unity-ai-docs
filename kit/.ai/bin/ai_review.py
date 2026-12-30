@@ -2,6 +2,7 @@
 
   enum_checks   (part of the guard) enum values saved in scenes, prefabs and assets that now mean another member
   type_checks   (part of the guard) values saved for a field whose new type can't hold them
+  convert_fields  `ai-log.sh fields convert`: carries those values over to the new type
   scene_diff    `ai-log.sh scene-diff [<scene or prefab> ...] [--base <rev>] [--staged] [--all]`
                 what changed inside scenes and prefabs (binary too), object by object
   impact        `ai-log.sh impact [--base <rev>] [--staged] [--all]`
@@ -286,7 +287,7 @@ class EnumData(SavedFields):
 
 
 def find_saved(D, st, staged, files, decl):
-    """Every value D looks for, as it was saved before the change -> ([(key, value, value now, file, label, Doc)], [unreadable files]).
+    """Every value D looks for, as it was saved before the change -> ([(key, value, value now, file, label, Doc, (object id, field path))], [unreadable files]).
     Values in files saved since the last commit come with both; others have value now = value."""
     idx = S.index(); by_path = {p: g for g, p in idx.items()}
     # the scripts whose components save one of the fields, and the prefabs that hold them (instances can override it)
@@ -344,8 +345,8 @@ def find_saved(D, st, staged, files, decl):
             if not old_path: continue   # a new file was saved with the new code
             try: do = S.Doc.from_bytes(f, S.head_file(old_path)); was = saved(do)
             except Exception: continue
-            found += [(q, x, now[k][1] if k in now else None, f, label, do) for k, (q, x, label) in was.items()]
-        else: found += [(q, x, x, f, label, dn) for q, x, label in now.values()]
+            found += [(q, x, now[k][1] if k in now else None, f, label, do, (k[0], k[1] if len(k) == 2 else k[1:])) for k, (q, x, label) in was.items()]
+        else: found += [(q, x, x, f, label, dn, (k[0], k[1] if len(k) == 2 else k[1:])) for k, (q, x, label) in now.items()]
     return found, sorted(set(unread))
 
 
@@ -386,7 +387,7 @@ def enum_checks(st, staged, files_of, code):
     D = EnumData(src, decl, bases, set(work), {q: w[2] for q, w in work.items()}, {q: w[4]["width"] for q, w in work.items()})
     hits = {}   # (enum, number) -> [line]
     found, unread = find_saved(D, st, staged, files_of(), decl)
-    for q, n, now, f, label, _ in found:
+    for q, n, now, f, label, *_ in found:
         if now == n: hits.setdefault((q, n), []).append(f"`{f}`: {label}")   # (set again since the commit: right)
     problems = []
     for q, (moved, renamed, p, a, b) in sorted(work.items()):
@@ -588,8 +589,8 @@ def _scalar(o, n, x, text):   # -> (None: kept, or "lost" / "changed" / "unsure"
     return "unsure", ""
 
 
-def type_checks(st, staged, files_of, code):
-    """-> (problems, notes): values saved for fields whose type changed, that Unity drops or changes when it loads them."""
+def changed_types(st, staged, files_of, code):
+    """-> ({(class, field): (type before, type now)}, {class: file}, key(), TypeData, what find_saved() found, unreadable files)"""
     F = _fields_module()
     old_cls, new_cls, where, old_enums = {}, {}, {}, set()
     for p, c in st.items():
@@ -612,18 +613,39 @@ def type_checks(st, staged, files_of, code):
         return k[0] + "." + re.sub(r"^<(.+)>k__BackingField$", r"\1", k[1]) + ":" + re.sub(r"\s", "", changed[k][1])
     accepted = S.accepted_now()
     changed = {k: v for k, v in changed.items() if key(k) not in accepted}
-    if not changed: return [], []
+    if not changed: return {}, where, key, None, [], []
     src, decl, bases = code()
     D = TypeData(src, decl, bases, changed, old_cls, old_enums)
     found, unread = find_saved(D, st, staged, files_of(), decl)
-    zero, hits = F.is_zero, {}   # (class, field) -> {verdict: [line]}
-    for k, x, now, f, label, doc in found:
+    return changed, where, key, D, found, unread
+
+
+def _still_old(x, now, old, new, doc, zero, saved):   # saved: was the file saved since the last commit?
+    """Is a saved value still the one from before the type changed (or gone since), and not set again?"""
+    if now is None or zero(now.value if isinstance(now, Override) else now): return True
+    if now != x: return False
+    # Unity rewrites a whole binary file with the new types, so 3 (int) where 3.0 (float) was is a new value; two sizes of whole
+    # number look the same here
+    if doc.binary and saved and not isinstance(x, Override):
+        return type(now) is type(x) and not (canon(old) in INTS and canon(new) in INTS)
+    return True
+
+
+def type_checks(st, staged, files_of, code):
+    """-> (problems, notes, waiting): values saved for fields whose type changed, that Unity drops or changes when it loads them."""
+    changed, where, key, D, found, unread = changed_types(st, staged, files_of, code)
+    if not changed: return [], [], []
+    queued, waiting = pending_conversions(), []
+    for k in sorted(changed):
+        if key(k) in queued: waiting.append(f"`{key(k).split(':')[0]}` ({changed[k][0]} → {changed[k][1]}): its converted values wait for the Unity Editor, which writes them once the new code has compiled.")
+    zero, hits = _fields_module().is_zero, {}   # (class, field) -> {verdict: [line]}
+    for k, x, now, f, label, doc, _ in found:
+        if key(k) in queued: continue
         old, new = changed[k]; text = not doc.binary
         if isinstance(x, Override): rows = _override_rows(D, old, new, x, text, doc)
         else: rows = D.convert(old, new, x, text, doc)
-        gone = now is None or zero(now.value if isinstance(now, Override) else now)
         for sub, v, verdict, becomes in rows:
-            if now != x and not (gone and verdict != "unsure"): continue   # set again since the commit
+            if not _still_old(x, now, old, new, doc, zero, f in st) or (verdict == "unsure" and (now != x or (f in st and isinstance(x, Override)))): continue   # set again since the commit
             tail = " (already saved without it)" if now != x else ""
             shown = _show(doc, v)
             line = f"`{f}`: {label}{'' if not sub or sub.startswith('[') else '.'}{sub} = {shown}" + (f" → {becomes}" if becomes else "") + tail
@@ -639,8 +661,8 @@ def type_checks(st, staged, files_of, code):
         if lines:
             problems.append(f"`{name}` (`{where.get(k[0])}`) changed type from `{old}` to `{new}`. Unity can't fit these saved values into the new type "
                             "and says nothing about it:\n" + "\n".join(lines)
-                            + "\n  Keep the old field and add one with the new type and another name, then copy the values over; or set them again after "
-                            f"the change (`bash .ai/bin/ai-log.sh edit <file> set ...`). If they can go: `bash .ai/bin/ai-log.sh guard accept '{key(k)}'`.")
+                            + "\n  Carry them over: `bash .ai/bin/ai-log.sh fields convert`. Or keep the old field and add one with the new type and another name. "
+                            f"If they can go: `bash .ai/bin/ai-log.sh guard accept '{key(k)}'`.")
         u = by.get("unsure")
         if u:
             g = [t for t, _ in S.group(u)]
@@ -649,7 +671,7 @@ def type_checks(st, staged, files_of, code):
     if unread:
         notes.append(f"{', '.join(f'`{key(k).split(chr(58))[0]}`' for k in sorted(changed)[:5])} changed type; values saved in these files couldn't be read, so check them: "
                      + ", ".join(f"`{f}`" for f in unread[:6]))
-    return problems, notes
+    return problems, notes, waiting
 
 
 def _override_rows(D, old, new, x, text, doc):
@@ -678,6 +700,205 @@ def _override_rows(D, old, new, x, text, doc):
 def _num_or(v):
     try: return float(v)
     except ValueError: return v
+
+
+# ---------------------------------------------------------------- fields convert: carry the values over to the new type
+NO = object()   # can't be converted
+
+
+class Converter:
+    """Turns a value saved with a field's old type into one for its new type (D: the TypeData that found it)."""
+
+    def __init__(s, D): s.D, s.members = D, {}
+
+    def enum(s, t):   # {member: number} of a project enum
+        n = canon(t)
+        if n not in s.members:
+            s.members[n] = {}
+            for q, f in s.D.all_enums.get(n, []):
+                s.members[n] = {k: v for k, v in enums_of(s.D.src[f])[q]["members"].items() if v is not None}; break
+        return s.members[n]
+
+    def value(s, old, new, x, doc, node=None):   # node: the GameObject of the component, for references
+        D = s.D
+        if canon(old) == canon(new): return x
+        (oe, om), (ne, nm) = SavedFields.unwrap(re.sub(r"\s", "", old)), SavedFields.unwrap(re.sub(r"\s", "", new))
+        ok, nk = D.kind(oe), D.kind(ne)
+        if om:
+            w = INTS.get(ok, (1 if ok == "bool" else 0,))[0]
+            items = x if isinstance(x, list) else _packed(x, w) if w else []
+            if not nm: return s.value(oe, ne, items[0], doc, node) if len(items) == 1 else NO
+            out = [s.value(oe, ne, v, doc, node) for v in items]
+            return NO if any(v is NO for v in out) else out
+        if nm:
+            v = s.value(oe, ne, x, doc, node)
+            return NO if v is NO else [v]
+        if S.is_pptr(x): return s.reference(x, canon(ne), doc) if nk == "ref" or nk is None else NO
+        if ok in SCALARS and nk in SCALARS: return s.scalar(oe, ne, ok, nk, x)
+        if ok == nk == "struct" and isinstance(x, dict):
+            a, b = STRUCTS[canon(oe)], STRUCTS[canon(ne)]
+            if "Color32" in (canon(oe), canon(ne)) or "LayerMask" in (canon(oe), canon(ne)): return NO
+            pairs = [(k, k) for k in b] if set(a) & set(b) else list(zip(a, b))
+            return {n: (s.scalar(a[o], b[n], a[o], b[n], x.get(o, 0)) if o in a else 0) for o, n in pairs}
+        if nk == "struct" and canon(ne) == "LayerMask" and ok in INTS: return {"m_Bits": int(x)}
+        return NO
+
+    def scalar(s, old, new, o, n, x):
+        if o == "enum" and n == "string":
+            return next((k for k, v in s.enum(old).items() if v == x), NO)
+        if o == "string" and n == "enum":
+            m = s.enum(new); t = str(x).strip()
+            return next((v for k, v in m.items() if k.lower() == t.lower()), int(t) if re.fullmatch(r"-?\d+", t) else NO)
+        if n == "string":
+            if o == "bool": return "True" if x else "False"
+            if o == "char": return chr(int(x))
+            return f"{x:.9g}" if isinstance(x, float) else str(x)
+        t = str(x).strip()
+        if o == "string" and n == "bool" and t.lower() in ("true", "false"): return int(t.lower() == "true")
+        try: v = float(t)
+        except ValueError: return NO
+        if v != v or abs(v) == math.inf: return NO
+        if n in ("float", "double"): return v
+        if n == "bool": return int(v != 0)
+        v = int(math.floor(abs(v) + 0.5)) * (1 if v >= 0 else -1)   # to the nearest whole number, halves away from zero
+        if n in INTS and n != "enum":
+            w, signed = INTS[n]
+            if not (-(1 << 8 * w - 1) if signed else 0) <= v < (1 << 8 * w - (1 if signed else 0)): return NO
+        return v
+
+    def reference(s, pp, want, doc):   # the same GameObject's object of the new type
+        g, i = pp.get("guid"), pp.get("m_PathID", 0)
+        f = S.index().get(g, "") if g else None
+        d = doc if not g else S.Doc.load(f) if f.endswith(".prefab") else None
+        if not d or i not in d.obj or d.is_stub(i): return NO
+        node = d.node_of_obj(i)
+        if not node or node[0] != "go": return NO
+        if want == "GameObject": to = node[1]
+        else:
+            fit = [c for c in d.components(node) if s.D.fits({"m_FileID": 0, "m_PathID": c, "guid": None}, want, d)]
+            if len(fit) != 1: return NO
+            to = fit[0]
+        return {"m_FileID": 0, "m_PathID": to, "guid": g}
+
+
+def _yaml(v):   # a value as Unity writes it after "field: " in a text file, or None if it isn't a one-line value
+    if isinstance(v, bool): return str(int(v))
+    if isinstance(v, float): return f"{v:.9g}"
+    if isinstance(v, int): return str(v)
+    if isinstance(v, str):
+        if v == "": return ""
+        if re.fullmatch(r"[\w./][\w ./+-]*", v) and not v.endswith(" "): return v
+        return None if "\n" in v or not v.isascii() else "'" + v.replace("'", "''") + "'"
+    if S.is_pptr(v): return "{fileID: %d%s}" % (v["m_PathID"], f", guid: {v['guid']}, type: 3" if v.get("guid") else "")
+    if isinstance(v, dict) and set(v) in VEC: return "{" + ", ".join(f"{k}: {_yaml(x)}" for k, x in v.items()) + "}"
+    return None
+
+
+def convert_fields(args):
+    """`fields convert`: write the saved values that a field's new type would lose, converted to it. Simple values in text files at once,
+    the rest through the Unity Editor, once the new code has compiled."""
+    F = _fields_module(); F.ROOT = S.ROOT; F.STAGED = False
+    if args:
+        print("Usage: bash .ai/bin/ai-log.sh fields convert   (every field whose type changed since the last commit; leave one out with\n"
+              "       guard accept '<Class.field:NewType>')"); return 2
+    st = S.changes(False); S.accepted_now().clear(); S.accepted_now().update(S.guard_state().get("accept", []))
+    changed, where, key, D, found, unread = changed_types(st, False, S.project_files, lambda: S.code_index(S.project_files()))
+    if not changed: print("No serialized field changed its type since the last commit."); return 0
+    C, text, jobs, left, zero = Converter(D), {}, {}, [], F.is_zero
+    waiting = pending_conversions()
+    for h in found:
+        k, x, now, f, label, doc = h[:6]; pid, path = h[6]
+        old, new = changed[k]; over = isinstance(x, Override)
+        if key(k) in waiting: continue
+        rows = _override_rows(D, old, new, x, not doc.binary, doc) if over else D.convert(old, new, x, not doc.binary, doc)
+        if not rows or not _still_old(x, now, old, new, doc, zero, f in st): continue
+        if over and f in st and all(r[2] == "unsure" for r in rows): continue   # written already: an override's text looks the same
+        if over:
+            v = NO if x.rest or isinstance(x.value, dict) else C.value(old, new, x.value if canon(old) == "string" else _num_or(x.value), doc)
+        else: v = C.value(old, new, x, doc)
+        one = NO if v is NO else _yaml(v)
+        if v is NO or (over and one is None): left.append(f"`{f}`: {label} = {_show(doc, x.value if over else x)}"); continue
+        if not over and k[1].startswith("<"): path = path[:len(path) - len(k[1]) + len("<>k__BackingField")] + k[1]   # an auto-property's field
+        simple = "." not in path and "[" not in path if not over else True
+        if not doc.binary and simple and one is not None and one is not NO and st.get(f) != "A":
+            text.setdefault(f, []).append((pid, path, one, over))
+        else: jobs.setdefault(f, []).append((k, pid, path, v, over))
+    done = []
+    for f, items in sorted(text.items()):
+        n = _write_text(f, items)
+        if n: done.append(f"{f} ({n} value{'s' if n != 1 else ''})")
+    if jobs:
+        keys = sorted({k for l in jobs.values() for k, *_ in l})
+        top = {}
+        for l in jobs.values():
+            for k, pid, path, v, over in l: top.setdefault(k, set())
+        values, overs = [], []
+        for f, l in sorted(jobs.items()):
+            for k, pid, path, v, over in l:
+                if over:
+                    i, g, t, pp = pid, path[0], path[1], path[2]
+                    overs.append({"file": f, "prefab": g, "target": str(t), "from": pp, "to": pp, "set": _yaml_plain(v)})
+                else: values.append({"file": f, "id": str(pid), "path": _unity_path(path), "value": F.to_json(v)})
+        job = {"version": 1, "kind": "convert", "created": F.time.strftime("%Y-%m-%d %H:%M:%S"),
+               "summary": ", ".join(f"{key(k).split(':')[0]} ({changed[k][0]} → {changed[k][1]})" for k in keys), "keys": [key(k) for k in keys],
+               "types": [{"class": k[0], "field": k[1], "type": canon(changed[k][1])} for k in keys],
+               "values": values, "overrides": overs, **F.job_stamp(S.ROOT, sorted(jobs))}
+        os.makedirs(F.migrations_dir(), exist_ok=True)
+        name = F.time.strftime("%Y%m%d-%H%M%S") + "-convert.json"
+        F.write_atomic(os.path.join(F.migrations_dir(), name), F.json.dumps(job, indent=1).encode())
+        print(f"Queued for Unity: {len(values) + len(overs)} value(s) in {len(jobs)} file(s). The Unity Editor writes them once the new code has compiled "
+              "(open the project if it's closed; until then don't save these files in Unity, or the old values are gone from them).")
+        olds = [f"`{f}` (Unity {v})" for f in sorted(jobs) for v in [F.upgrades(S.ROOT, (S.read_bytes(f) or b"")[:4096])] if v]
+        if olds: print("Unity re-saves these in its current version, so their diff is large: " + ", ".join(olds[:12]) + (f" and {len(olds) - 12} more" if len(olds) > 12 else ""))
+    if done:
+        print("Converted saved values in:"); [print(f"  - {d}") for d in done]
+        print("Name these files in your changelog entry.")
+    if not jobs and not done and not left: print("Nothing to convert: every saved value fits the new type, or is converted already.")
+    if left:
+        print(f"Can't be converted ({len(left)}); set these by hand, or accept losing them with `guard accept`:")
+        [print(f"  - {l}") for l in left[:20]]
+        if len(left) > 20: print(f"  - …and {len(left) - 20} more")
+    if unread: print("Couldn't be read, so check them in Unity: " + ", ".join(f"`{f}`" for f in unread[:10]))
+    return 1 if left else 0
+
+
+def _yaml_plain(v): return "" if v is None else (f"{v:.9g}" if isinstance(v, float) else str(int(v)) if isinstance(v, bool) else str(v))
+
+
+def _unity_path(path):   # shots[0].tag -> shots.Array.data[0].tag
+    return re.sub(r"\[(\d+)\]", r".Array.data[\1]", path)
+
+
+def _write_text(f, items):
+    """items: [(component id, field, value text, False)] or, for overrides, [(instance id, (guid, target id, path), value text, True)]"""
+    F = _fields_module(); full = os.path.join(S.ROOT, f); data = open(full, "rb").read(); n = 0
+    out, pos = [], 0
+    for m in F._DOC.finditer(data):
+        out.append(data[pos:m.start(4)]); body = m.group(4); pos = m.end(4)
+        for pid, path, v, over in items:
+            if pid != int(m.group(2)): continue
+            if over:
+                g, t, pp = path
+                pat = (rb"(- target: \{fileID: " + str(t).encode() + rb", guid: " + g.encode() + rb"[^\n]*\n\s+propertyPath: "
+                       + re.escape(pp.encode()) + rb"\r?\n\s+value:)[^\r\n]*")
+                body, c = re.subn(pat, lambda x: x.group(1) + b" " + v.encode(), body); n += c
+            else:
+                b = F.yaml_block(body, path)
+                if not b: continue
+                end = b"\r\n" if body[b[0]:b[1]].endswith(b"\r\n") else b"\n"
+                body = body[:b[0]] + b"  " + path.encode() + b": " + v.encode() + end + body[b[1]:]; n += 1
+        out.append(body)
+    out.append(data[pos:])
+    if n: F.write_atomic(full, b"".join(out), S.ROOT)
+    return n
+
+
+def pending_conversions():   # {Class.field:NewType} queued for the Unity Editor
+    F = _fields_module(); F.ROOT = S.ROOT; out = set()
+    for f in F.pending_migrations():
+        m = F.migration_info(f)
+        if m.get("kind") == "convert": out |= set(m.get("keys", []))
+    return out
 
 
 # ================================================================ scene-diff

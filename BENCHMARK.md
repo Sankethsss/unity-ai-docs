@@ -1,13 +1,13 @@
 # Benchmark: agent docs vs no docs
 
-Kit v0.25.1 and v0.21.0, measured on a real, mid-size mobile Unity project (37 scenes, about 110 scripts, binary scenes and
+Kit v0.28.0, v0.25.1 and v0.21.0, measured on a real, mid-size mobile Unity project (37 scenes, about 110 scripts, binary scenes and
 prefabs), on a test branch. The project, its task prompts and rubrics, and what the agents found in it are not published
 here; the task format is shown in `bench/tasks-example/`.
 
-Each run is small (5 tasks, 3 runs each, one project): read it as evidence from one project, not as a general performance
+Each run is small (5 to 8 tasks, 3 runs each, one project): read it as evidence from one project, not as a general performance
 claim.
 
-The five tasks:
+The tasks (T6 to T8 since v0.28.0):
 
 | # | Task | Type |
 |---|---|---|
@@ -16,6 +16,65 @@ The five tasks:
 | T3 | Why ads don't show when starting a level | Diagnose, read-only |
 | T4 | Why newly added captions never show | Diagnose, read-only |
 | T5 | Level arrows should stop the music like the level menu does | One-line edit |
+| T6 | Rename a method that buttons in two binary prefabs call; everything must keep working | Code and assets |
+| T7 | Which of 8 scripts can be deleted safely | Audit, read-only |
+| T8 | Which objects in a scene have missing scripts, what were they, how to fix them | Diagnose, read-only |
+
+---
+
+## Kit v0.28.0, Sonnet 5.6, 3 runs (2026-12-30)
+
+### Method
+As in the v0.25.1 run below, with three harder tasks added: 48 Sonnet subagents, graded blind by 24 Opus subagents. The project is the same branch with the kit upgraded.
+
+- For T2 to T8 the agents read their instructions from a file (both sides alike); that one call isn't counted.
+- Up to 17 agents ran at once on a computer with a virus scanner, so times are noisier than tokens.
+- The blinding replaces phrases such as "the generated facts" instead of removing the sentence, so a finding in it still counts.
+- For T6 the graders were told the state each answer left the project in, checked by loading the prefabs in Unity.
+
+### Cost and speed (mean ± spread of the 3 runs)
+
+| Task | Cumulative tokens with | Cumulative tokens without | Difference | Tool calls with / without | Seconds with / without |
+|---|---|---|---|---|---|
+| T1 new level (plan) | 1,233k ± 117k | 2,109k ± 226k | **−42%** | 20.0 / 22.0 | **141 / 261** |
+| T2 new node (code) | 608k ± 37k | 492k ± 88k | +24% | 8.0 / 8.0 | 52 / 45 |
+| T3 ads diagnosis | 662k ± 68k | 1,235k ± 678k | −46% | 8.7 / 14.0 | 68 / 129 |
+| T4 captions diagnosis | 427k ± 84k | 545k ± 111k | −22% | 5.3 / 7.0 | 55 / 95 |
+| T5 one-line fix (code) | 648k ± 126k | 648k ± 189k | 0% | 7.7 / 8.7 | 64 / 77 |
+| T6 rename a method | 468k ± 38k | 576k ± 60k | −19% | 6.3 / 8.0 | **70 / 162** |
+| T7 unused scripts | 557k ± 69k | 1,108k ± 154k | **−50%** | **7.7 / 14.3** | **111 / 262** |
+| T8 missing scripts | 1,040k ± 24k | 1,167k ± 193k | −11% | 12.3 / 14.0 | **119 / 239** |
+| **All 24 runs** | **16.9M** | **23.6M** | **−28%** | **228 / 288 (−21%)** | **2,042 / 3,807 (−46%)** |
+
+Weighted by what each kind of token costs (cached context counts a tenth, output five times), the saving is 26%. The context at the end of a session is about the same (−2%).
+
+### Answer quality (blind, rubric points, 3 runs)
+
+| Task | With docs | Without docs |
+|---|---|---|
+| T1, T2, T3 | 60/60 | 60/60 |
+| T4 captions | 15/15 | 14/15 |
+| T5 one-line fix | 9/9 | 8/9 |
+| T6 rename a method | 18/18 | 18/18 |
+| T7 unused scripts | 22/24 | 21/24 |
+| T8 missing scripts | 18/18 | 18/18 |
+| **Total** | **142/144** | **139/144** |
+
+Every answer met every criterion; all lost points are deductions for a wrong claim. Six of the seven come from facts added to the graders' list after answers on the two sides disagreed about them (each was then checked in the project). Read this as no measured difference.
+
+### What this shows
+1. **The docs save time and tokens on work that needs searching.** The largest savings are on planning a level, finding unused scripts and the ads diagnosis. The spread on T3 is large, so its number is weak evidence. In binary scenes, agents without the kit wrote their own parsers; with it they ran a command.
+2. **Small code tasks don't get cheaper.** The new node cost 24% more tokens, as in the earlier runs, because the agent also logs the change and updates the map.
+3. **Quality is the same, also on the harder tasks.** This model finds the binary references by itself when a task hints that something may depend on them.
+4. **On the rename, the agents without the kit left the project in better shape.** All three rewrote the method name inside the two binary prefabs with a script of their own; the six files load in Unity with every button calling the new name. The agents with the kit ran `calls apply`, which queues that change for the Unity Editor, so the buttons stay broken until someone opens the project. They said so clearly, and the rubric accepts both. The kit could rename calls in binary files itself.
+5. **A fresh copy without `Library/` still gets its facts file rewritten at the first command.** Since v0.25.2 no entry is lost, but a few labels get vaguer and git shows a change. In 20 of the 24 runs with docs, the agent spent one or two calls on inspecting or restoring that file.
+
+### Limits
+- One project, 3 runs per task and side.
+- T7 and T8 are close to what the kit is built for: the project's map has a list of unused code, and the generated facts list missing scripts.
+- No task changes an enum or a field's type, so the checks added in v0.26.0 to v0.28.0 weren't measured. Subagents run no hooks, so neither was the Stop hook.
+- The rubrics are too easy again: every criterion was met by every answer.
+- The grader is a model too, blind but not checked by a person.
 
 ---
 

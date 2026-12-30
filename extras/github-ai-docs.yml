@@ -3,9 +3,14 @@
 # fails the PR if AI commits in the branch have no changelog entry, if files the map lists were deleted or moved,
 # if the branch breaks references (.meta files, deleted assets still used, renamed methods buttons still call) or
 # leaves saved values of renamed fields behind, or if the map lists paths or code names that no longer exist.
+# It also comments on the pull request with the scenes to retest and what changed inside scenes and prefabs (one comment, updated
+# on every push; on the run's summary page too). Pull requests from forks can't be commented on, so they only get the summary page.
 # Map sections whose files changed since they were last updated are reported as a warning.
 name: ai-docs
 on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write   # for the comment; without it only the run's summary page shows it
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -13,6 +18,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0   # full history: the branch's commits and the "possibly out of date" check
+      - name: What to test (comment and summary page)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          bash .ai/bin/ai-log.sh pr-summary "origin/${{ github.base_ref }}" > pr-summary.md
+          cat pr-summary.md >> "$GITHUB_STEP_SUMMARY"
+          id="$(gh api "repos/$REPO/issues/$PR/comments" --paginate --jq '.[] | select(.body | startswith("<!-- ai-docs -->")) | .id' | head -n 1)"
+          if [ -n "$id" ]; then gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@pr-summary.md > /dev/null
+          else gh api "repos/$REPO/issues/$PR/comments" -F body=@pr-summary.md > /dev/null; fi
       - name: Changelog, map and references for this branch
         run: bash .ai/bin/ai-log.sh ci "origin/${{ github.base_ref }}"
       - name: Map lint (paths and code names)
