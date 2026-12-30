@@ -2961,14 +2961,15 @@ def analyse_guard(staged=False):
                                 + f"\n  Add `[UnityEngine.Scripting.APIUpdating.MovedFrom(true, sourceNamespace: \"{ns}\", sourceClassName: \"{c}\")]` "
                                 f"to the class (Unity then updates the data), or rename it back. If intended: `bash .ai/bin/ai-log.sh guard accept {q}`.")
 
-    # ---- enum members whose number changed: Unity saves the number
-    if any(p.endswith(".cs") and c in "MD" and b"enum" in (head_file(p) or b"") for p, c in st.items()):
+    # ---- enum members whose number changed (Unity saves the number), and fields whose type changed
+    if any(p.endswith(".cs") and c in "MD" for p, c in st.items()):
         def all_files():
             nonlocal files
             if not files: files = project_files()
             return files
-        p_, n_ = review().enum_checks(st, staged, all_files, code)
-        problems += p_; notes += n_
+        for check in (review().enum_checks, review().type_checks):
+            p_, n_ = check(st, staged, all_files, code)
+            problems += p_; notes += n_
 
     # ---- a MonoBehaviour or ScriptableObject whose file is named differently: Unity can't load it
     cs_new = [p for p, c in st.items() if c in "AM" and p.endswith(".cs") and not third_party(p)]

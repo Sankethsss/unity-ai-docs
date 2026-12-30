@@ -4205,6 +4205,113 @@ if ! skip; then
   has  "a deleted prefab reaches the scene that held it" "$(cli "$P" impact 2>&1)" '`Assets/Scenes/Level1.unity`: `Hero.prefab` on '
 fi
 
+section "fieldtypes"   # what Unity keeps was measured with Unity 2022.3, for text and binary files
+if ! skip; then
+  P=$(new_project fieldtypes); mkdir -p "$P/Assets/Prefabs"; T="$P/Assets/Scripts/Turret.cs"; PF="$P/Assets/Prefabs/Turret.prefab"; back() { ( cd "$P" && git checkout -q -- Assets ); }
+  m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  cat > "$T" <<'EOF'
+using UnityEngine; using System.Collections.Generic;
+[System.Serializable] public class Shot { public int damage; public string tag; }
+[System.Serializable] public class Blast { public int damage; public float radius; }
+public class Turret : MonoBehaviour {
+  public float speed; public int count; public string label; public string word; public Vector3 pos; public Vector3 flat; public Color tint;
+  public GameObject body; public Component any; public Turret self; public List<int> ids; public int[] nums; public Shot shot; public List<Shot> shots; public int empty; public bool on;
+}
+EOF
+  m Assets/Scripts/Turret.cs c0000000000000000000000000000001; m Assets/Prefabs/Turret.prefab c0000000000000000000000000000002; m Assets/Scenes/Level1.unity c0000000000000000000000000000003
+  cat > "$PF" <<'EOF'
+%YAML 1.1
+--- !u!1 &10
+GameObject:
+  m_Name: Turret
+  m_Component:
+  - component: {fileID: 11}
+  - component: {fileID: 12}
+--- !u!4 &11
+Transform:
+  m_GameObject: {fileID: 10}
+  m_Father: {fileID: 0}
+--- !u!114 &12
+MonoBehaviour:
+  m_GameObject: {fileID: 10}
+  m_Enabled: 1
+  m_Script: {fileID: 11500000, guid: c0000000000000000000000000000001, type: 3}
+  speed: 2.75
+  count: 300
+  label: 12
+  word: abc
+  pos: {x: 1, y: 2, z: 3}
+  flat: {x: 1, y: 2, z: 0}
+  tint: {r: 1, g: 0.5, b: 0, a: 1}
+  body: {fileID: 10}
+  any: {fileID: 11}
+  self: {fileID: 12}
+  ids: 0100000002000000
+  nums: 0100000002000000
+  shot:
+    damage: 3
+    tag: hot
+  shots:
+  - damage: 4
+    tag: cold
+  empty: 0
+  on: 1
+EOF
+  printf '%%YAML 1.1\n--- !u!1001 &50\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 12, guid: c0000000000000000000000000000002, type: 3}\n      propertyPath: word\n      value: xyz\n      objectReference: {fileID: 0}\n    - target: {fileID: 12, guid: c0000000000000000000000000000002, type: 3}\n      propertyPath: pos.z\n      value: 9\n      objectReference: {fileID: 0}\n  m_SourcePrefab: {fileID: 100100000, guid: c0000000000000000000000000000002, type: 3}\n' > "$P/Assets/Scenes/Level1.unity"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  ty() { back; sub "$T" "$1" "$2"; out="$(cli "$P" guard 2>&1)"; }
+  ty 'float speed' 'int speed'
+  has  "types: float to int"                            "$out" '`Turret.speed` (`Assets/Scripts/Turret.cs`) changed type from `float` to `int`'
+  has  "...a text file keeps the whole part"            "$out" '1 saved value changed, e.g. `Assets/Prefabs/Turret.prefab`: `Turret` › Turret.speed = 2.75 → 2'
+  equals "...the guard asks for action"                 "$(printf '%s' "$out" | head -1)" "ACTION"
+  has  "...how to accept it"                            "$out" "guard accept 'Turret.speed:int'"
+  cli "$P" guard accept 'Turret.speed:int' >/dev/null
+  hasnt "...accepting works"                            "$(cli "$P" guard 2>&1)" "changed type"
+  rm -f "$P/.ai/checks.json"
+  for c in 'int count|float count' 'int count|long count' 'int count|string count' 'string label|int label' 'float speed|double speed' 'Vector3 flat|Vector2 flat' 'List<int> ids|int[] ids' 'Component any|Transform any' 'Turret self|MonoBehaviour self' 'GameObject body|Object body' 'int empty|string empty' 'int count|System.Int32 count'; do
+    ty "${c%|*}" "${c#*|}"; equals "...kept: $c" "$(printf '%s' "$out" | head -1)$(printf '%s' "$out" | grep 'changed type')" "OK"
+  done
+  ty 'int count' 'byte count';           has "...a number that doesn't fit"      "$out" 'Turret.count = 300 → 44'
+  ty 'string word' 'int word';           has "...text that isn't a number"       "$out" 'Turret.word = "abc"'
+  has  "...and in a prefab override"                    "$out" '`Turret` (prefab instance) › Turret.word = "xyz"'
+  ty 'Vector3 pos' 'Vector2 pos';        has "...a vector loses a part"          "$out" 'Turret.pos = (1, 2, 3) → without z'
+  has  "...and its override"                            "$out" 'Turret.pos.z = "9"'
+  ty 'Color tint' 'Vector4 tint';        has "...a color to a vector"            "$out" '1 saved value lost (the field comes up empty), e.g. `Assets/Prefabs/Turret.prefab`: `Turret` › Turret.tint = (1, 0.5, 0, 1)'
+  ty 'GameObject body' 'Transform body'; has "...an object to its Transform"     "$out" 'Turret.body = `Turret`'
+  ty 'int[] nums' 'float[] nums';        has "...a list packed as whole numbers" "$out" 'Turret.nums = '
+  ty 'int count' 'int[] count';          has "...one value to a list"            "$out" 'Turret.count = 300'
+  ty 'int count' 'Dictionary<int,int> count'; has "...a type Unity doesn't save" "$out" 'Turret.count = 300'
+  ty 'Shot shot;' 'Blast shot;';         has "...another class: fields by name"  "$out" 'Turret.shot.tag = "hot"'
+  hasnt "...the field both have is kept"                "$out" "shot.damage"
+  ty 'string tag' 'int tag';             has "...a field in a [Serializable] class" "$out" '`Shot.tag` (`Assets/Scripts/Turret.cs`) changed type from `string` to `int`'
+  has  "...found where it's saved, also in lists"       "$out" 'Turret.shots[0].tag = "cold"'
+  ty 'int count' 'LayerMask count' ; has "...a number to a struct" "$out" 'Turret.count = 300'
+  ty 'float speed' 'int speed'; sub "$PF" 'speed: 2.75' 'speed: 3'
+  hasnt "a value set again in the same change is right" "$(cli "$P" guard 2>&1)" "changed type"
+  ty 'string word' 'int word'; sub "$PF" 'word: abc' 'word: 0'
+  has  "a value Unity already saved as empty is reported" "$(cli "$P" guard 2>&1)" 'Turret.word = "abc" (already saved without it)'
+  # files Unity saved in binary: less survives
+  cp "$HERE/fixtures/binary/unity/Arena.unity" "$P/Assets/Scenes/Arena.unity"; m Assets/Scenes/Arena.unity c0000000000000000000000000000004; back
+  printf 'using UnityEngine;\npublic class Hero : MonoBehaviour { public float speed = 3; }\n' > "$P/Assets/Scripts/Hero.cs"; m Assets/Scripts/Hero.cs 796602bc7a0f74279b76dee2c3ba591e
+  printf 'using UnityEngine;\n[System.Serializable] public class Label { public string m_LabelString; }\npublic class Spawner : MonoBehaviour { public Label wave; }\n' > "$P/Assets/Scripts/Spawner.cs"; m Assets/Scripts/Spawner.cs 29907f554e81646b7abe32a2600e692c
+  printf 'using UnityEngine;\npublic enum Notify { Send, Broadcast, Events, CSharp }\npublic class PlayerInput : MonoBehaviour { public Notify m_NotificationBehavior; }\n' > "$P/Assets/Scripts/PlayerInput.cs"; m Assets/Scripts/PlayerInput.cs 62899f850307741f2a39c98a8b639597
+  ( cd "$P" && git add -A && git commit -qm binary --no-verify )
+  T="$P/Assets/Scripts/Hero.cs"
+  ty 'float speed = 3' 'int speed = 3';  has "binary: float to int loses even whole numbers" "$out" '2 saved values lost (the field comes up empty), e.g. `Assets/Scenes/Arena.unity`: `Player` › Hero.speed = 3'
+  ty 'float speed' 'double speed';       equals "binary: float to double is kept" "$(printf '%s' "$out" | head -1)$(printf '%s' "$out" | grep 'changed type')" "OK"
+  ty 'float speed = 3' 'long speed = 3'; has "binary: a pair that wasn't measured is a note" "$out" 'check in Unity that these values survived'
+  equals "...and doesn't block"                         "$(printf '%s' "$out" | head -1)" "OK"
+  T="$P/Assets/Scripts/Spawner.cs"
+  ty 'string m_LabelString' 'int m_LabelString'; has "binary: a field in a [Serializable] class" "$out" 'Spawner.wave.m_LabelString = "bosses"'
+  T="$P/Assets/Scripts/PlayerInput.cs"
+  ty 'Send, Broadcast, Events' 'Send, Events, Broadcast'; has "binary: enum numbers" "$out" '2 was `Events`, now `Broadcast`: 1 saved value, e.g. `Assets/Scenes/Arena.unity`: `Player2` › PlayerInput.m_NotificationBehavior'
+  hasnt "...a member that kept its number isn't listed" "$out" ' 0 was'
+  ty 'Notify m_Not' 'int m_Not';         equals "binary: enum to int is kept" "$(printf '%s' "$out" | head -1)$(printf '%s' "$out" | grep 'changed type')" "OK"
+  back; ( cd "$P" && mv Assets/Scenes/Arena.unity Assets/Scenes/Arena2.unity && mv Assets/Scenes/Arena.unity.meta Assets/Scenes/Arena2.unity.meta )
+  sub "$P/Assets/Scripts/Hero.cs" 'float speed = 3' 'int speed = 3'
+  has  "a scene moved in the same change is followed"   "$(cli "$P" guard 2>&1)" '`Assets/Scenes/Arena2.unity`: `Player` › Hero.speed = 3'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo

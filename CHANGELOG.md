@@ -6,6 +6,13 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.27.0 (2026-12-30)
+
+- **Fields whose type changed:** the guard blocks a change when saved values don't fit a field's new type, since Unity drops or changes them without a message. It names the objects and values, and what they become (`2.75 → 2`). What survives was measured in Unity 2022.3 and differs between text and binary files. Conversions that keep every value aren't mentioned; type pairs that weren't measured give a note and don't block.
+- The enum check is now tested on a binary scene saved by Unity as well.
+
+---
+
 ## 0.26.0 (2026-12-29)
 
 One new check and two commands for reviewing a change.

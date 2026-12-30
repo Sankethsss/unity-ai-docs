@@ -31,7 +31,7 @@
 #   guard [accept <path or Class.Method>]
 #                what the change broke (the Stop hook, verify and pre-commit run it): .meta files deleted or given a
 #                new guid, assets moved without their .meta, deleted assets still in use, renamed or removed methods
-#                that buttons or animation events still call, enum members whose saved number changed
+#                that buttons or animation events still call, enum members whose saved number changed, saved values a field's new type can't hold
 #   calls [apply | rename <Class.Old> <New>]   rename the method names saved in scenes, prefabs and animations
 #   fix-guid [<asset> | <missing guid> <script>]  put an asset's old guid back, or repoint missing scripts to a script
 #   merge-changelog <base> <ours> <theirs>

@@ -1,6 +1,7 @@
 """What a change means, for people and agents reviewing it. Used by ai-scene.py (S below is that module):
 
   enum_checks   (part of the guard) enum values saved in scenes, prefabs and assets that now mean another member
+  type_checks   (part of the guard) values saved for a field whose new type can't hold them
   scene_diff    `ai-log.sh scene-diff [<scene or prefab> ...] [--base <rev>] [--staged] [--all]`
                 what changed inside scenes and prefabs (binary too), object by object
   impact        `ai-log.sh impact [--base <rev>] [--staged] [--all]`
@@ -129,41 +130,140 @@ def keep_numbers(old, new, flags, used):
     return ", ".join(f"{n} = {v}" for n, v in sorted(out, key=lambda x: (x[1] is None, x[1] or 0)))
 
 
-class EnumData:
-    """Finds the values of some enums saved in components, ScriptableObjects and prefab overrides."""
+def _classes(text):   # ai-fields' classes, with [field: SerializeField] properties among their fields -> (classes, {class: outer classes})
+    F = _fields_module()
+    cs = F.parse_cs(text)[0]
+    t = _clean(text); sc = _scopes(t)
+    for m in BACKED.finditer(t):   # [field: SerializeField] public State Mode { get; }
+        own = [n for a, b, n in sc if a < m.start() < b]
+        if own and own[-1] in cs:
+            cs[own[-1]]["fields"].append((f"<{m.group(2)}>k__BackingField", re.sub(r"\s+", "", m.group(1)), None, []))
+    return cs, {n: [x for a2, b2, x in sc if a2 < a and b <= b2] for a, b, n in sc}
 
-    def __init__(s, src, decl, bases, changed, where):   # changed: {qualified enum name}, where: {name: its file}
-        s.src, s.decl, s.bases, s.changed, s.where = src, decl, bases, changed, where
-        s.classes, s.file_of = {}, {}
+
+class SavedFields:
+    """Finds the saved values of some fields (match() picks them) in components, ScriptableObjects and prefab overrides,
+    also inside [Serializable] classes and lists of them."""
+
+    def __init__(s, src, decl, bases, names):   # names: what a file must mention for its classes to matter
+        s.src, s.decl, s.bases = src, decl, bases
+        s.classes, s.file_of, s.outers, s._holds = {}, {}, {}, {}
         F = _fields_module()
-        simple = {q.split(".")[-1] for q in changed}
         s.all_enums = {}   # simple name -> [(qualified name, file)]
         for f, t in src.items():
             if "enum" in t:
                 for q in enums_of(t): s.all_enums.setdefault(q.split(".")[-1], []).append((q, f))
-        s.outers = {}
-        rx = re.compile(r"\b(?:" + "|".join(map(re.escape, simple)) + r")\b")
-        # classes that name one of the enums, then [Serializable] classes that hold those, until nothing is added
+        rx = re.compile(r"\b(?:" + "|".join(map(re.escape, names)) + r")\b")
+        # classes in files that mention a name, then those that hold their [Serializable] classes, until nothing is added
         todo, seen = {f for f, t in src.items() if rx.search(t)}, set()
         while todo:
             fresh = set()
             for f in todo:
                 seen.add(f)
-                try: cs = F.parse_cs(src[f])[0]
+                try: cs, outers = _classes(src[f])
                 except Exception: continue
-                t = _clean(src[f]); sc = _scopes(t)
-                for a, b, n in sc: s.outers.setdefault(n, [x for a2, b2, x in sc if a2 < a and b <= b2])
-                for m in BACKED.finditer(t):   # [field: SerializeField] public State Mode { get; }
-                    own = [n for a, b, n in sc if a < m.start() < b]
-                    if own and own[-1] in cs:
-                        cs[own[-1]]["fields"].append((f"<{m.group(2)}>k__BackingField", re.sub(r"\s+", "", m.group(1)), None, []))
+                for n, o in outers.items(): s.outers.setdefault(n, o)
                 for c, v in cs.items():
                     F.merge_class(s.classes, c, v); s.file_of.setdefault(c, f)
                     fresh.add(c)
             holders = [c for c in fresh if s.classes[c].get("serializable") or c in s.outers]
             rx = re.compile(r"\b(?:" + "|".join(map(re.escape, holders)) + r")\b") if holders else None
             todo = {f for f, t in src.items() if f not in seen and rx.search(t)} if rx else set()
-        s._holds = {}
+
+    def match(s, cls, name, ftype): raise NotImplementedError   # -> a key for a field to report, or None
+
+    @staticmethod
+    def unwrap(ftype):   # "List<State>" / "State[]" / "State?" -> ("State", list?)
+        m = re.fullmatch(r"(?:[\w.]+\.)?List<(.+)>", ftype)
+        if m: return m.group(1), True
+        if ftype.endswith("[]"): return ftype[:-2], True
+        return ftype.rstrip("?"), False
+
+    def fields(s, cls):
+        for c in [cls] + S.ancestry(cls, s.bases):
+            for name, ftype, _, formerly in (s.classes.get(c) or {}).get("fields", []): yield c, name, ftype, formerly
+
+    def nested(s, elem):   # a [Serializable] class saved inside its holder
+        n = elem.split(".")[-1]
+        return n if (s.classes.get(n) or {}).get("serializable") else None
+
+    def holds(s, cls, seen=()):   # {top-level field names of cls that hold one of the fields}
+        if cls in s._holds: return s._holds[cls]
+        out = set()
+        for c, name, ftype, _ in s.fields(cls):
+            n = s.nested(s.unwrap(ftype)[0])
+            if s.match(c, name, ftype) is not None or (n and n not in seen and n != cls and s.holds(n, seen + (cls,))): out.add(name)
+        if not seen: s._holds[cls] = out
+        return out
+
+    def raw(s, cls, v, path="", depth=0):
+        """-> [(key, field path, the field's type, value)] saved in a component's (or nested object's) dict."""
+        out = []
+        if depth > 7 or not isinstance(v, dict): return out
+        for c, name, ftype, formerly in s.fields(cls):
+            key = name if name in v else next((f for f in formerly if f in v), None)
+            if key is None: continue
+            label = path + re.sub(r"^<(\w+)>k__BackingField$", r"\1", name)
+            q = s.match(c, name, ftype)
+            if q is not None: out.append((q, label, ftype, v[key])); continue
+            el, many = s.unwrap(ftype); n = s.nested(el)
+            if n:
+                x = v[key]
+                for i, item in enumerate(x if many and isinstance(x, list) else [x]):
+                    out += s.raw(n, item, label + (f"[{i}]" if many else "") + ".", depth + 1)
+        return out
+
+    def at_path(s, cls, pp):   # (key, type, the rest of the path) of the field an override's propertyPath sets, or None
+        parts, i = pp.split("."), 0
+        while i < len(parts):
+            hit = next(((c, t) for c, n, t, _ in s.fields(cls) if n == parts[i]), None)
+            if not hit: return None
+            i += 1
+            q = s.match(hit[0], parts[i - 1], hit[1])
+            if q is not None: return q, hit[1], ".".join(parts[i:])
+            el, many = s.unwrap(hit[1])
+            if many:
+                if parts[i:i + 1] != ["Array"] or not parts[i + 1:i + 2] or not parts[i + 1].startswith("data["): return None
+                i += 2
+            cls = s.nested(el)
+            if not cls: return None
+        return None
+
+    def component(s, cls, v, doc):   # -> [(field path, key, value)] of one component; at an override: override()
+        return [(path, q, x) for q, path, _, x in s.raw(cls, v)]
+
+    def override(s, key, ftype, rest, m, doc): return m.get("value")   # an override's value, None if it isn't one to report
+
+
+def _packed(x, w):   # a saved list of whole numbers: a list, or the packed hex Unity writes in text files (w: bytes per number)
+    if isinstance(x, list): return x
+    if isinstance(x, (bytes, bytearray)): raw = bytes(x)
+    else:
+        h = str(x)
+        if isinstance(x, float) or not re.fullmatch(r"(?:[0-9a-f]{2})+", h): return []
+        raw = bytes.fromhex(h)
+    return [int.from_bytes(raw[i:i + w], "little", signed=True) for i in range(0, len(raw) - w + 1, w)]
+
+
+class EnumData(SavedFields):
+    def __init__(s, src, decl, bases, changed, where, width):   # changed: {qualified enum name}, where: {name: its file}
+        s.changed, s.where, s.width = changed, where, width
+        super().__init__(src, decl, bases, {q.split(".")[-1] for q in changed})
+
+    def match(s, cls, name, ftype): return s.enum_of(s.unwrap(ftype)[0], cls)
+
+    def component(s, cls, v, doc):
+        out = []
+        for q, path, ftype, x in s.raw(cls, v):
+            many = s.unwrap(ftype)[1]
+            out += [(path + (f"[{i}]" if many else ""), q, int(n)) for i, n in enumerate(_packed(x, s.width.get(q, 4)) if many else [x])
+                    if isinstance(n, (int, float)) and not isinstance(n, bool)]
+        return out
+
+    def override(s, key, ftype, rest, m, doc):
+        if rest and not re.fullmatch(r"Array\.data\[\d+\]", rest): return None
+        try: return int(str(m.get("value", "")))
+        except ValueError: return None
 
     def enum_of(s, ftype, cls):   # the changed enum a field type names in class cls, or None
         name = ftype.split(".")[-1]
@@ -184,83 +284,74 @@ class EnumData:
             if ns and not re.search(r"\b(?:namespace|using)\s+" + re.escape(ns.group(1)) + r"\b", here): return None
         return q
 
-    @staticmethod
-    def unwrap(ftype):   # "List<State>" / "State[]" / "State?" -> ("State", list?)
-        m = re.fullmatch(r"(?:[\w.]+\.)?List<(.+)>", ftype)
-        if m: return m.group(1), True
-        if ftype.endswith("[]"): return ftype[:-2], True
-        return ftype.rstrip("?"), False
 
-    def fields(s, cls):
-        for c in [cls] + S.ancestry(cls, s.bases):
-            for name, ftype, _, formerly in (s.classes.get(c) or {}).get("fields", []): yield c, name, ftype, formerly
+def find_saved(D, st, staged, files, decl):
+    """Every value D looks for, as it was saved before the change -> ([(key, value, value now, file, label, Doc)], [unreadable files]).
+    Values in files saved since the last commit come with both; others have value now = value."""
+    idx = S.index(); by_path = {p: g for g, p in idx.items()}
+    # the scripts whose components save one of the fields, and the prefabs that hold them (instances can override it)
+    scripts = {}
+    for c in decl:
+        g = by_path.get(decl[c])
+        if g and S.stem(decl[c]) == c and D.holds(c): scripts[g] = c
+    if not scripts: return [], []
+    names = {n for c in scripts.values() for n in D.holds(c)}
+    summ = S.scanned(files)
+    direct = {f for f, sm in summ.items() if not f.endswith(".meta") and not scripts.keys().isdisjoint(sm.get("g", ()))}
+    holders, frontier = {}, {f for f in direct if f.endswith(".prefab")}
+    while frontier:
+        gs = {by_path[f] for f in frontier if f in by_path} - set(holders)
+        for g in gs: holders[g] = 1
+        frontier = {f for f, sm in summ.items() if f.endswith((".prefab", ".unity")) and not gs.isdisjoint(sm.get("g", ()))} if gs else set()
+        direct |= frontier
+        frontier = {f for f in frontier if f.endswith(".prefab")}
+    unread = [f for f, sm in summ.items() if "x" in sm and not f.endswith(".meta") and not S.third_party(f)
+              and any(g.encode() in (S.read_bytes(f) or b"") or S.swapped(g) in (S.read_bytes(f) or b"") for g in scripts)]
+    moved_files = {S.meta_guid_of(S.head_file(p)): p[:-5] for p, c in st.items() if c == "D" and p.endswith(".meta")}
 
-    def nested(s, elem):   # a [Serializable] class saved inside its holder
-        n = elem.split(".")[-1]
-        return n if (s.classes.get(n) or {}).get("serializable") else None
-
-    def holds(s, cls, seen=()):   # {top-level field names of cls that hold one of the enums}
-        if cls in s._holds: return s._holds[cls]
-        out = set()
-        for c, name, ftype, _ in s.fields(cls):
-            el = s.unwrap(ftype)[0]
-            n = s.nested(el)
-            if s.enum_of(el, c) or (n and n not in seen and n != cls and s.holds(n, seen + (cls,))): out.add(name)
-        if not seen: s._holds[cls] = out
+    def saved(doc):   # {(object id or override key, field path): (key, value, label)}
+        out = {}
+        for pid in doc.order:
+            cid, t, v = doc.obj[pid]
+            if cid == 114 and not doc.is_stub(pid):
+                c = scripts.get(S.guid_of(v.get("m_Script") or {}, doc.ext))
+                if not c: continue
+                for path, q, n in D.component(c, v, doc): out[(pid, path)] = (q, n, f"{S.obj_label(doc, pid)}.{path}")
+            elif cid == 1001:
+                for m in doc.mods(pid):
+                    pp = str(m.get("propertyPath", ""))
+                    if not any(pp == n or pp.startswith(n + ".") for n in names): continue
+                    tg = m.get("target") or {}; g = S.guid_of(tg, doc.ext)
+                    pf = S.Doc.load(idx[g]) if g in holders and g in idx else None
+                    i = tg.get("m_PathID")
+                    if not pf or i not in pf.obj: continue
+                    c = S.stub_class(pf, i) if pf.is_stub(i) else pf.comp_name(i)[0]
+                    at = D.at_path(c, pp) if c in decl else None
+                    if not at: continue
+                    q, n = at[0], D.override(*at, m, doc)
+                    if n is not None: out[(pid, g, i, pp)] = (q, n, f"`{doc.path(('pi', pid))}` (prefab instance) › {c}.{pp}")
         return out
 
-    def values(s, cls, v, path="", depth=0):
-        """-> [(enum, field path, number)] saved in a component's (or nested object's) dict."""
-        out = []
-        if depth > 7 or not isinstance(v, dict): return out
-        for c, name, ftype, formerly in s.fields(cls):
-            key = name if name in v else next((f for f in formerly if f in v), None)
-            if key is None: continue
-            el, many = s.unwrap(ftype); x = v[key]
-            label = re.sub(r"^<(\w+)>k__BackingField$", r"\1", name)
-            q = s.enum_of(el, c)
-            if q:
-                xs = s.numbers(x, q) if many else [x]
-                out += [(q, path + label + (f"[{i}]" if many else ""), int(n)) for i, n in enumerate(xs)
-                        if isinstance(n, (int, float)) and not isinstance(n, bool)]
-                continue
-            n = s.nested(el)
-            if n:
-                for i, item in enumerate(x if many and isinstance(x, list) else [x]):
-                    out += s.values(n, item, path + label + (f"[{i}]" if many else "") + ".", depth + 1)
-        return out
-
-    def numbers(s, x, q):   # a saved list of enum values: a list, or the packed hex Unity writes in text files
-        if isinstance(x, list): return x
-        w = s.width.get(q, 4)
-        if isinstance(x, (bytes, bytearray)): raw = bytes(x)
-        else:
-            h = str(x)
-            if isinstance(x, float) or not re.fullmatch(r"(?:[0-9a-f]{2})+", h): return []
-            raw = bytes.fromhex(h)
-        return [int.from_bytes(raw[i:i + w], "little", signed=True) for i in range(0, len(raw) - w + 1, w)]
-
-    width = {}
-
-    def at_path(s, cls, pp):   # the enum that an override's propertyPath sets, or None
-        parts, i = pp.split("."), 0
-        while i < len(parts):
-            hit = next(((c, t) for c, n, t, _ in s.fields(cls) if n == parts[i]), None)
-            if not hit: return None
-            el, many = s.unwrap(hit[1]); i += 1
-            if many:
-                if parts[i:i + 1] != ["Array"] or not parts[i + 1:i + 2] or not parts[i + 1].startswith("data["): return None
-                i += 2
-            q = s.enum_of(el, hit[0])
-            if q: return q if i == len(parts) else None
-            cls = s.nested(el)
-            if not cls: return None
-        return None
+    found, enc = [], [n.encode() for n in names]
+    for f in sorted(direct):
+        if S.third_party(f): continue
+        data = S.target_file(f, staged) if (staged or f in st) else S.read_bytes(f)
+        if not data or not any(n in data for n in enc): continue
+        try: dn = S.Doc.from_bytes(f, data); now = saved(dn)
+        except Exception: unread.append(f); continue
+        if st.get(f) in ("A", "M"):   # saved again since
+            old_path = f if st[f] == "M" else moved_files.get(by_path.get(f))
+            if not old_path: continue   # a new file was saved with the new code
+            try: do = S.Doc.from_bytes(f, S.head_file(old_path)); was = saved(do)
+            except Exception: continue
+            found += [(q, x, now[k][1] if k in now else None, f, label, do) for k, (q, x, label) in was.items()]
+        else: found += [(q, x, x, f, label, dn) for q, x, label in now.values()]
+    return found, sorted(set(unread))
 
 
 def enum_checks(st, staged, files_of, code):
     """-> (problems, notes): enum members whose number changed while scenes, prefabs or assets saved the old number."""
-    old_all, new_all, old_file, new_file = {}, {}, {}, {}
+    old_all, new_all = {}, {}
     for p, c in st.items():
         if not p.endswith(".cs"): continue
         before = S.head_file(p) if c != "A" else None
@@ -291,70 +382,12 @@ def enum_checks(st, staged, files_of, code):
         moved = {v: x for v, x in moved.items() if f"{q}.{x[0]}={v}" not in accepted}
         if moved or renamed: work[q] = (moved, renamed, p, a, b)
     if not work: return [], notes
-    files, idx = files_of(), S.index()
     src, decl, bases = code()
-    D = EnumData(src, decl, bases, set(work), {q: w[2] for q, w in work.items()})
-    D.width = {q: w[4]["width"] for q, w in work.items()}
-    # the scripts whose components save one of the enums, and the prefabs that hold them (instances can override it)
-    by_path = {p: g for g, p in idx.items()}
-    scripts = {}
-    for c in decl:
-        g = by_path.get(decl[c])
-        if g and S.stem(decl[c]) == c and D.holds(c): scripts[g] = c
-    if not scripts: return [], notes
-    names = {n.encode() for c in scripts.values() for n in D.holds(c)}
-    summ = S.scanned(files)
-    direct = {f for f, sm in summ.items() if not f.endswith(".meta") and not scripts.keys().isdisjoint(sm.get("g", ()))}
-    holders, frontier = {}, {f for f in direct if f.endswith(".prefab")}
-    while frontier:
-        gs = {by_path[f] for f in frontier if f in by_path} - set(holders)
-        for g in gs: holders[g] = 1
-        frontier = {f for f, sm in summ.items() if f.endswith((".prefab", ".unity")) and not gs.isdisjoint(sm.get("g", ()))} if gs else set()
-        direct |= frontier
-        frontier = {f for f in frontier if f.endswith(".prefab")}
-    unread = [f for f, sm in summ.items() if "x" in sm and not f.endswith(".meta") and not S.third_party(f)
-              and any(g.encode() in (S.read_bytes(f) or b"") or S.swapped(g) in (S.read_bytes(f) or b"") for g in scripts)]
-    moved_files = {S.meta_guid_of(S.head_file(p)): p[:-5] for p, c in st.items() if c == "D" and p.endswith(".meta")}
-
-    def saved(doc):   # {(object id or override key, field path): (enum, number, label)}
-        out = {}
-        for pid in doc.order:
-            cid, t, v = doc.obj[pid]
-            if cid == 114 and not doc.is_stub(pid):
-                c = scripts.get(S.guid_of(v.get("m_Script") or {}, doc.ext))
-                if not c: continue
-                for q, path, n in D.values(c, v): out[(pid, path)] = (q, n, f"{S.obj_label(doc, pid)}.{path}")
-            elif cid == 1001:
-                for m in doc.mods(pid):
-                    pp = str(m.get("propertyPath", ""))
-                    if not any(pp == n or pp.startswith(n + ".") for n in (x.decode() for x in names)): continue
-                    tg = m.get("target") or {}; g = S.guid_of(tg, doc.ext)
-                    pf = S.Doc.load(idx[g]) if g in holders and g in idx else None
-                    i = tg.get("m_PathID")
-                    if not pf or i not in pf.obj: continue
-                    c = S.stub_class(pf, i) if pf.is_stub(i) else pf.comp_name(i)[0]
-                    q = D.at_path(c, pp) if c in decl else None
-                    try: n = int(str(m.get("value", "")))
-                    except ValueError: continue
-                    if q: out[(pid, g, i, pp)] = (q, n, f"`{doc.path(('pi', pid))}` (prefab instance) › {c}.{pp}")
-        return out
-
+    D = EnumData(src, decl, bases, set(work), {q: w[2] for q, w in work.items()}, {q: w[4]["width"] for q, w in work.items()})
     hits = {}   # (enum, number) -> [line]
-    for f in sorted(direct):
-        if S.third_party(f): continue
-        data = S.target_file(f, staged) if (staged or f in st) else S.read_bytes(f)
-        if not data or not any(n in data for n in names): continue
-        try: now = saved(S.Doc.from_bytes(f, data))
-        except Exception: unread.append(f); continue
-        was = None
-        if st.get(f) in ("A", "M"):   # saved again since: only values that are still the old ones are wrong
-            old_path = f if st[f] == "M" else moved_files.get(by_path.get(f))
-            if not old_path: continue   # a new file was saved with the new numbers
-            try: was = saved(S.Doc.from_bytes(f, S.head_file(old_path)))
-            except Exception: was = {}
-        for k, (q, n, label) in now.items():
-            if was is not None and (k not in was or was[k][1] != n): continue
-            hits.setdefault((q, n), []).append(f"`{f}`: {label}")
+    found, unread = find_saved(D, st, staged, files_of(), decl)
+    for q, n, now, f, label, _ in found:
+        if now == n: hits.setdefault((q, n), []).append(f"`{f}`: {label}")   # (set again since the commit: right)
     problems = []
     for q, (moved, renamed, p, a, b) in sorted(work.items()):
         lines, keys, used = [], [], []
@@ -378,8 +411,273 @@ def enum_checks(st, staged, files_of, code):
                                f"so {'they mean' if n != 1 else 'it means'} `{to}` (right if it was renamed, wrong if `{to}` is a new member that took its place).")
     if unread:
         notes.append(f"Enum {', '.join(f'`{q}`' for q in sorted(work))} changed numbers; values saved in these files couldn't be read, so check them: "
-                     + ", ".join(f"`{f}`" for f in sorted(set(unread))[:6]))
+                     + ", ".join(f"`{f}`" for f in unread[:6]))
     return problems, notes
+
+
+# ================================================================ fields whose type changed
+# What Unity keeps was measured with Unity 2022.3 (values saved with the old type, loaded with the new one): it differs between text and
+# binary files (float 2.75 -> int is 2 from a text file, 0 from a binary one). Pairs that weren't measured are reported as notes.
+ALIAS = {"Int32": "int", "UInt32": "uint", "Int64": "long", "UInt64": "ulong", "Int16": "short", "UInt16": "ushort", "Byte": "byte", "SByte": "sbyte",
+         "Single": "float", "Double": "double", "Boolean": "bool", "String": "string", "Char": "char"}
+INTS = {"sbyte": (1, True), "byte": (1, False), "short": (2, True), "ushort": (2, False), "int": (4, True), "uint": (4, False), "long": (8, True),
+        "ulong": (8, False), "enum": (4, True)}
+SCALARS = set(INTS) | {"float", "double", "bool", "string", "char"}
+STRUCTS = {**{n: dict.fromkeys(k, "float") for n, k in (("Vector2", "xy"), ("Vector3", "xyz"), ("Vector4", "xyzw"), ("Quaternion", "xyzw"), ("Color", "rgba"))},
+           "Vector2Int": dict.fromkeys("xy", "int"), "Vector3Int": dict.fromkeys("xyz", "int"), "Color32": {"rgba": "uint"}, "LayerMask": {"m_Bits": "uint"},
+           "Rect": dict.fromkeys(("x", "y", "width", "height"), "float")}
+SPECIAL = {"AnimationCurve", "Gradient", "Bounds", "BoundsInt", "RectInt", "RectOffset", "GUIStyle", "Matrix4x4", "Hash128"}
+NOT_SAVED = re.compile(r"^(?:[\w.]+\.)?(?:Dictionary|HashSet|Queue|Stack|LinkedList|SortedDictionary|SortedList|Action|Func|Tuple|Task|IEnumerable|IList|"
+                       r"ICollection|IReadOnlyList|IDictionary|Nullable)\b|^(?:object|dynamic|DateTime|TimeSpan|decimal|Type)$|\[,|\]\[|^\(")
+
+
+def canon(ftype):   # one name for the same saved type: System.Int32 = int, List<int> = int[]
+    t = re.sub(r"\s", "", ftype)
+    el, many = SavedFields.unwrap(t)
+    base = el.split("<")[0].split(".")[-1] + el[len(el.split("<")[0]):]
+    return ALIAS.get(base, base) + ("[]" if many else "")
+
+
+class TypeData(SavedFields):
+    def __init__(s, src, decl, bases, changed, old_classes, old_enums):   # changed: {(class, field): (type before, type now)}
+        s.changed, s.old_classes, s.old_enums = changed, old_classes, old_enums
+        names = {c for c, _ in changed}
+        for ts in changed.values(): names |= {w for t in ts for w in re.findall(r"[A-Za-z_]\w*", t)} - SCALARS - set(STRUCTS) - set(ALIAS) - {"List", "System", "UnityEngine", "GameObject", "Transform"}
+        super().__init__(src, decl, bases, names)
+
+    def match(s, cls, name, ftype): return (cls, name) if (cls, name) in s.changed else None
+
+    def component(s, cls, v, doc):
+        return [(path, q, _portable(x, doc)) for q, path, _, x in s.raw(cls, v)]
+
+    def override(s, key, ftype, rest, m, doc):
+        ref = m.get("objectReference") or {}
+        return Override(rest, _portable(ref, doc) if (S.guid_of(ref, doc.ext) or S.local_id(ref)) else str(m.get("value", "")))
+
+    def kind(s, t):   # of one element: a scalar's name, "enum", "struct", "special", "class", "ref", "unsaved" or None (unknown)
+        n = canon(t)
+        if n in SCALARS: return n
+        if n in STRUCTS: return "struct"
+        if n in SPECIAL: return "special"
+        if n.endswith("[]") or NOT_SAVED.search(t): return "unsaved"
+        if n in s.all_enums or n in s.old_enums: return "enum"
+        c = s.classes.get(n) or s.old_classes.get(n)
+        if n in ("GameObject", "Object") or n in S.UNITY_BASES or S.UNITY_BASES & set(S.ancestry(n, s.bases)): return "ref"
+        if c: return "class" if c.get("serializable") else "unsaved"
+        return None
+
+    def convert(s, old, new, x, text, doc, path="", depth=0):
+        """-> [(path below the field, value before, "lost", "changed" or "unsure", what it becomes)] for saved values (not the
+        empty ones) that the new type doesn't hold."""
+        zero = _fields_module().is_zero
+        if zero(x) or canon(old) == canon(new) or (isinstance(x, dict) and "rid" in x) or depth > 6: return []
+        one = lambda verdict, now="": [(path, x, verdict, now)]
+        (oe, om), (ne, nm) = SavedFields.unwrap(re.sub(r"\s", "", old)), SavedFields.unwrap(re.sub(r"\s", "", new))
+        ok, nk = s.kind(oe), s.kind(ne)
+        if nk == "unsaved": return one("lost")
+        if om != nm: return one("lost")   # one value <-> a list
+        if om:
+            wo, wn = INTS.get(ok, (1 if ok == "bool" else 0,))[0], INTS.get(nk, (1 if nk == "bool" else 0,))[0]
+            if text and wo and not isinstance(x, list):   # whole numbers are packed as hex in text files
+                if not wn: return one("lost")
+                if wo != wn: return one("unsure")
+                x = _packed(x, wo)
+            out = []
+            for i, v in enumerate(x if isinstance(x, list) else []): out += s.convert(oe, ne, v, text, doc, f"{path}[{i}]", depth + 1)
+            return out
+        if ok is None and S.is_pptr(x): ok = "ref"
+        if ok == "ref":
+            if nk in SCALARS or nk in ("struct", "special", "class"): return one("lost")
+            fit = s.fits(x, canon(ne), doc)
+            return [] if fit else one("lost" if fit is False else "unsure")
+        if nk == "ref": return one("lost")
+        if ok is None or nk is None: return one("unsure")
+        if ok in SCALARS and nk in SCALARS:
+            verdict, now = _scalar(ok, nk, x, text)
+            return one(verdict, now) if verdict else []
+        if "special" in (ok, nk) or (ok in SCALARS) != (nk in SCALARS) or not isinstance(x, dict): return one("lost")
+        if ok == nk == "struct":
+            a, b = STRUCTS[canon(oe)], STRUCTS[canon(ne)]
+            got = [(k, s.convert(a[k], b[k], v, text, doc, k, depth + 1) if k in b else [(k, v, "lost", "")]) for k, v in x.items() if k in a and not zero(v)]
+            bad = [g for k, r in got for g in r]
+            if not bad: return []
+            if any(g[2] == "unsure" for g in bad): return one("unsure")
+            whole = len(bad) == len(got) and all(g[2] == "lost" for g in bad)
+            return one("lost") if whole else one("changed", "without " + ", ".join(g[0] for g in bad if g[2] == "lost") if any(g[2] == "lost" for g in bad) else "rounded down")
+        if ok == nk == "class":   # another [Serializable] class: fields of the same name are kept
+            had = {f[0]: f[1] for f in (s.old_classes.get(canon(oe)) or s.classes.get(canon(oe)) or {}).get("fields", [])}
+            has = {n: t for _, n, t, _ in s.fields(canon(ne))}
+            has.update({o: t for _, _, t, was in s.fields(canon(ne)) for o in was})
+            out = []
+            for k, v in x.items():
+                if k not in had or zero(v): continue
+                p = f"{path}.{k}" if path else k
+                out += s.convert(had[k], has[k], v, text, doc, p, depth + 1) if k in has else [(p, v, "lost", "")]
+            return out
+        return one("lost")
+
+    def fits(s, pp, want, doc):   # can a field of type `want` hold this reference? None: can't tell
+        if want == "Object": return True
+        g, i, got = pp.get("guid"), pp.get("m_PathID", 0), None
+        d = doc
+        if g:
+            f = S.index().get(g, "")
+            d = S.Doc.load(f) if f.endswith((".prefab", ".asset")) else None
+            if f.endswith(".mat"): got = "Material"
+            elif f.lower().endswith((".png", ".jpg", ".jpeg", ".tga", ".psd", ".tif", ".tiff", ".exr", ".hdr")): got = "Texture2D" if i == 2800000 else "Sprite"
+            elif f.lower().endswith((".wav", ".mp3", ".ogg", ".aif", ".aiff")): got = "AudioClip"
+        if d and i in d.obj:
+            if d.is_stub(i): got = S.stub_class(d, i)
+            else: got = d.comp_name(i)[0] if d.obj[i][0] == 114 else d.obj[i][1]
+        if not got: return None
+        up = S.ancestry(got, s.bases)
+        in_scene = got not in ("Material", "Texture2D", "Sprite", "AudioClip") and "ScriptableObject" not in up
+        if want == got or want in up: return True
+        if want == "Component": return in_scene and got != "GameObject"
+        if (want, got) in (("Transform", "RectTransform"), ("Texture", "Texture2D")): return True
+        if "GameObject" in (want, got): return False
+        if want in ("Collider", "Renderer", "Joint", "Collider2D", "Joint2D") and got.endswith(want): return True
+        if want in ("Behaviour", "MonoBehaviour", "ScriptableObject"): return None if not up else False
+        known = lambda n: n in s.decl or n in ("Transform", "RectTransform", "Rigidbody", "Rigidbody2D", "Camera", "Light", "AudioSource", "Animator", "Material",
+                                               "Texture2D", "Sprite", "AudioClip", "Collider", "Renderer", "Collider2D")
+        return False if known(want) and known(got) else None
+
+
+class Override:   # what a prefab instance sets: the rest of the property path below the field, and its value
+    def __init__(s, rest, value): s.rest, s.value = rest, value
+    def __eq__(s, o): return isinstance(o, Override) and (s.rest, s.value) == (o.rest, o.value)
+
+
+def _portable(x, doc):   # references by guid, so that versions of a binary file can be compared
+    if S.is_pptr(x): return {"m_FileID": 0, "m_PathID": x.get("m_PathID", 0) or 0, "guid": S.guid_of(x, doc.ext)}
+    if isinstance(x, dict): return {k: _portable(v, doc) for k, v in x.items()}
+    if isinstance(x, list): return [_portable(v, doc) for v in x]
+    return x
+
+
+def _scalar(o, n, x, text):   # -> (None: kept, or "lost" / "changed" / "unsure", what it becomes)
+    def number(v):
+        try: return float(v)
+        except (TypeError, ValueError): return None
+    def whole(v):   # into a whole number type: too large or negative values wrap round
+        w, signed = INTS[n]; v = int(v)
+        if n == "enum": return None, ""
+        m = v & ((1 << 8 * w) - 1)
+        if signed and m >> (8 * w - 1): m -= 1 << 8 * w
+        return (None, "") if m == v else ("changed", str(m))
+    v = number(x)
+    if text:   # a text file keeps "2.75"; the new type reads what it can of it
+        if n == "string":
+            if o in ("bool", "char", "enum"): return "changed", f'"{x if o != "bool" else int(v or 0)}"'
+            return None, ""
+        if v is None or v != v or abs(v) == math.inf: return "lost", ""
+        if o == "string" and n in ("bool", "char"): return "unsure", ""
+        if n in ("float", "double"): return None, ""
+        if n == "bool": return (None, "") if int(v) else ("lost", "")
+        if n == "char" or o == "char": return "unsure", ""
+        if int(v) != v: return "changed", str(int(v))
+        return whole(v)
+    if "string" in (o, n): return "lost", ""
+    if {o, n} == {"float", "double"}: return None, ""
+    four = ("int", "uint", "enum")
+    if o in four and n in INTS: return whole(v)
+    if o in four and n in ("float", "bool"): return None, ""
+    if (o, n) == ("bool", "int"): return None, ""
+    if (o, n) in (("float", "int"), ("bool", "float"), ("long", "int")): return "lost", ""
+    if o == "float" and n == "bool" and abs(v) < 1: return "lost", ""
+    return "unsure", ""
+
+
+def type_checks(st, staged, files_of, code):
+    """-> (problems, notes): values saved for fields whose type changed, that Unity drops or changes when it loads them."""
+    F = _fields_module()
+    old_cls, new_cls, where, old_enums = {}, {}, {}, set()
+    for p, c in st.items():
+        if not p.endswith(".cs"): continue
+        for data, into in ((S.head_file(p) if c != "A" else None, old_cls), (S.target_file(p, staged) if c != "D" else None, new_cls)):
+            if not data: continue
+            t = data.decode("utf-8", "replace")
+            try: cs = _classes(F.DIRECTIVE.sub("", t))[0]
+            except Exception: continue
+            for k, v in cs.items():
+                F.merge_class(into, k, v)
+                if into is new_cls: where.setdefault(k, p)
+            if into is old_cls: old_enums |= {q.split(".")[-1] for q in enums_of(t)}
+    changed = {}
+    for c, v in old_cls.items():
+        now = {f[0]: f[1] for f in new_cls.get(c, {}).get("fields", [])}
+        for name, t, _, _ in v["fields"]:
+            if name in now and canon(t) != canon(now[name]): changed[(c, name)] = (t, now[name])
+    def key(k):   # Class.field:NewType, as `guard accept` takes it
+        return k[0] + "." + re.sub(r"^<(.+)>k__BackingField$", r"\1", k[1]) + ":" + re.sub(r"\s", "", changed[k][1])
+    accepted = S.accepted_now()
+    changed = {k: v for k, v in changed.items() if key(k) not in accepted}
+    if not changed: return [], []
+    src, decl, bases = code()
+    D = TypeData(src, decl, bases, changed, old_cls, old_enums)
+    found, unread = find_saved(D, st, staged, files_of(), decl)
+    zero, hits = F.is_zero, {}   # (class, field) -> {verdict: [line]}
+    for k, x, now, f, label, doc in found:
+        old, new = changed[k]; text = not doc.binary
+        if isinstance(x, Override): rows = _override_rows(D, old, new, x, text, doc)
+        else: rows = D.convert(old, new, x, text, doc)
+        gone = now is None or zero(now.value if isinstance(now, Override) else now)
+        for sub, v, verdict, becomes in rows:
+            if now != x and not (gone and verdict != "unsure"): continue   # set again since the commit
+            tail = " (already saved without it)" if now != x else ""
+            shown = _show(doc, v)
+            line = f"`{f}`: {label}{'' if not sub or sub.startswith('[') else '.'}{sub} = {shown}" + (f" → {becomes}" if becomes else "") + tail
+            hits.setdefault(k, {}).setdefault(verdict, []).append(line)
+    problems, notes = [], []
+    for k, by in sorted(hits.items()):
+        old, new = changed[k]; name = key(k).split(":")[0]; lines = []
+        for verdict, what in (("lost", "lost (the field comes up empty)"), ("changed", "changed")):
+            ls = by.get(verdict)
+            if not ls: continue
+            g = [t for t, _ in S.group(ls)]
+            lines.append(f"    - {len(ls)} saved value{'s' if len(ls) != 1 else ''} {what}, e.g. " + "; ".join(g[:3]) + (f"; …and {len(g) - 3} more" if len(g) > 3 else ""))
+        if lines:
+            problems.append(f"`{name}` (`{where.get(k[0])}`) changed type from `{old}` to `{new}`. Unity can't fit these saved values into the new type "
+                            "and says nothing about it:\n" + "\n".join(lines)
+                            + "\n  Keep the old field and add one with the new type and another name, then copy the values over; or set them again after "
+                            f"the change (`bash .ai/bin/ai-log.sh edit <file> set ...`). If they can go: `bash .ai/bin/ai-log.sh guard accept '{key(k)}'`.")
+        u = by.get("unsure")
+        if u:
+            g = [t for t, _ in S.group(u)]
+            notes.append(f"`{name}` changed type from `{old}` to `{new}`; check in Unity that {'these values' if len(u) != 1 else 'this value'} survived: "
+                         + "; ".join(g[:3]) + (f"; …and {len(g) - 3} more" if len(g) > 3 else ""))
+    if unread:
+        notes.append(f"{', '.join(f'`{key(k).split(chr(58))[0]}`' for k in sorted(changed)[:5])} changed type; values saved in these files couldn't be read, so check them: "
+                     + ", ".join(f"`{f}`" for f in unread[:6]))
+    return problems, notes
+
+
+def _override_rows(D, old, new, x, text, doc):
+    """convert() for a prefab override: a value as text, for the field or something inside it."""
+    v, rest = x.value, x.rest
+    if v in ("", "0") or rest.endswith("Array.size"): return []
+    lost = [("", v, "lost", "")]
+    while rest:
+        (oe, om), (ne, nm) = SavedFields.unwrap(old), SavedFields.unwrap(new)
+        if om != nm: return lost
+        if om:
+            m = re.match(r"Array\.data\[\d+\]\.?", rest)
+            if not m: return []
+            old, new, rest = oe, ne, rest[m.end():]; continue
+        part, _, rest = rest.partition(".")
+        a = STRUCTS.get(canon(old)) or {f[0]: f[1] for f in (D.old_classes.get(canon(old)) or D.classes.get(canon(old)) or {}).get("fields", [])}
+        b = STRUCTS.get(canon(new)) or {n: t for _, n, t, _ in D.fields(canon(new))}
+        if part not in a: return []
+        if part not in b: return lost
+        old, new = a[part], b[part]
+    rows = D.convert(old, new, v, True, doc)
+    if not rows and not text and not isinstance(v, dict) and D.convert(old, new, _num_or(v), False, doc): return [("", v, "unsure", "")]
+    return rows
+
+
+def _num_or(v):
+    try: return float(v)
+    except ValueError: return v
 
 
 # ================================================================ scene-diff

@@ -19,7 +19,7 @@ Shared memory for AI agents lives in `.ai/`:
 1. **Log it with one command** (don't edit the changelog yourself):
    `bash .ai/bin/ai-log.sh log "<short title>" "<path> - <what changed and why>" ["<path> - ..."]`
    Name **every** changed file (for scenes and prefabs, also the GameObject path and component), say *why*, no placeholders. 3+ files: add `--why "<why>"`. Agents without hooks add `--agent "<tool (model)>"`.
-2. **Renamed or removed a serialized field?** Never add `[FormerlySerializedAs]`. Run `bash .ai/bin/ai-log.sh fields apply`.
+2. **Renamed or removed a serialized field?** Never add `[FormerlySerializedAs]`. Run `bash .ai/bin/ai-log.sh fields apply`. Changing its type can lose saved values; the guard lists them.
 3. **Renamed or removed a method that buttons or animation events call?** Run `bash .ai/bin/ai-log.sh calls apply`.
 4. **Moving or deleting assets:** move each file with its `.meta` (`git mv` both); never delete or rewrite a `.meta` whose asset stays. Repair: `bash .ai/bin/ai-log.sh fix-guid <asset>`.
 5. **Changing scenes and prefabs:** use `bash .ai/bin/ai-log.sh edit <scene or prefab> ...` (the Unity Editor makes the change). Don't hand-edit scene or prefab YAML.
