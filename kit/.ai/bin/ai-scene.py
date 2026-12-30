@@ -17,7 +17,7 @@ Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, rewrite_strings, GitFiles, BUILTIN_GUID,
+from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, rewrite_strings, qualified_classes, class_ref, GitFiles, BUILTIN_GUID,
                               REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
@@ -2307,29 +2307,6 @@ def controller_names(data):
     return {str(n).strip() for n in names if n}
 
 
-def qualified_classes(text):
-    """The names [SerializeReference] data saves for each class in a C# file: "Namespace.Class", "Namespace.Outer/Inner"
-    for nested classes, "Class`1" for generic ones. Handles several namespaces in one file, nested namespace blocks and
-    file-scoped namespaces (`namespace X;`)."""
-    t = re.sub(r"'(?:[^'\\\n]|\\.)'", "''", no_strings(text))
-    out, stack, file_ns = set(), [], ""
-    tok = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])"
-                     r"|\b(?:class|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\s*(<[^>{;]*>)?[^;{}]*\{|[{}]")
-    for m in tok.finditer(t):
-        if m.group(1):
-            if m.group(2) == ";": file_ns = m.group(1)
-            else: stack.append(("ns", m.group(1)))
-        elif m.group(3):
-            name = m.group(3) + (f"`{m.group(4).count(',') + 1}" if m.group(4) else "")
-            ns = ".".join(([file_ns] if file_ns else []) + [x for k, x in stack if k == "ns"])
-            outer = [x for k, x in stack if k == "cls"]
-            out.add((ns + "." if ns else "") + "/".join(outer + [name]))
-            stack.append(("cls", name))
-        elif m.group(0) == "{": stack.append(("", ""))
-        elif stack: stack.pop()
-    return out
-
-
 def dl1(a, b):   # one edit apart: a letter added, removed, changed, or two neighbours swapped
     if a == b or abs(len(a) - len(b)) > 1: return False
     if len(a) == len(b):
@@ -3210,7 +3187,8 @@ def calls(args):
         if bin_files:
             d = os.path.join(ROOT, ".ai", ".state", "migrations"); os.makedirs(d, exist_ok=True)
             m = {"version": 1, "kind": "calls", "created": time.strftime("%Y-%m-%d %H:%M"), "summary": f"{cls}.{old} → {new}",
-                 "class": cls, "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files,
+                 **class_ref(ROOT, cls, next((f for f, c in changes(False).items() if c != "D" and f.endswith(".cs") and stem(f) == cls), decl.get(cls))),
+                 "classes": sorted(names), "from": old, "to": new, "anim": anim_ok, "files": bin_files,
                  **job_stamp(ROOT, bin_files)}
             write_atomic(os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-calls-{cls}-{old}.json"), json.dumps(m, indent=1).encode())
             queued += bin_files
@@ -3558,19 +3536,33 @@ def max_job_days():   # the last JOB_MAX_DAYS= line wins, as for every setting i
     return days
 
 
+def applied_already(path):
+    """Did the bridge save every file of this job before Unity stopped (its mark says so), and are they still like that?"""
+    try: lines = open(path + ".running", encoding="utf-8").read().splitlines()
+    except OSError: return False
+    if "applied" not in lines: return False
+    rows = [l.split("\t") for l in lines[lines.index("applied") + 1:] if "\t" in l]
+    return all(len(r) == 2 and file_sha1(ROOT, r[0]) == r[1] for r in rows)
+
+
 def job_state(path, failed):
     """-> (job dict, problem or "") for one job, the way the bridge will see it."""
     try: j = json.load(open(path))
     except (OSError, ValueError): return {}, "unreadable"
+    if failed and j.get("problems"):   # some values couldn't be written: nothing was changed in the files it still names
+        return j, ("not finished, set aside: " + "; ".join(j["problems"][:5]) + (f"; and {len(j['problems']) - 5} more" if len(j["problems"]) > 5 else "")
+                   + f". Fix the cause and `jobs retry {job_id(path)}`; `jobs retry {job_id(path)} --partial` writes the values that fit; or set them by hand and `jobs drop {job_id(path)}`")
     if failed: return j, "set aside after failing repeatedly (see the log)"
+    if applied_already(path): return j, ""   # Unity stopped before it could remove the job; it does that next time
     if os.path.exists(path + ".running"): note = "interrupted while Unity applied it; "
     else: note = ""
     cur = repo_stamp(ROOT)
+    if j.get("head") and not cur.get("head"): return j, note + "Git can't say which branch and commit the project is on"
     if j.get("branch") and cur.get("branch") != j.get("branch"):
         return j, note + f"queued on branch {j['branch']}; the project is on {cur.get('branch') or 'a detached HEAD'}"
     if j.get("head") and cur.get("head") and j["head"] != cur["head"]:
         r = subprocess.run(["git", "-C", ROOT, "merge-base", "--is-ancestor", j["head"], cur["head"]], capture_output=True)
-        if r.returncode == 1: return j, note + "its commit is no longer in this branch's history"
+        if r.returncode != 0: return j, note + ("its commit is no longer in this branch's history" if r.returncode == 1 else "its commit can't be compared with this branch's history")
     try:
         when = time.mktime(time.strptime(j.get("created", ""), "%Y-%m-%d %H:%M:%S" if j.get("created", "").count(":") == 2 else "%Y-%m-%d %H:%M"))
         days = max_job_days()
@@ -3634,6 +3626,8 @@ def jobs(args):
         if args[0] == "drop":
             os.remove(path); print(f"Dropped {args[1]}."); log_job(path, "dropped by hand"); return 0
         j = json.load(open(path))
+        for k in ("branch", "head", "problems", "partial"): j.pop(k, None)   # stamped again below, if git can say
+        if "--partial" in args: j["partial"] = True
         files = list((j.get("hashes") or {}).keys()) or ([j["file"]] if j.get("file") else j.get("files", []))
         j.update(created=time.strftime("%Y-%m-%d %H:%M:%S"), **job_stamp(ROOT, files))
         new = path[:-len(".failed")] if failed else path

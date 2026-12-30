@@ -1609,6 +1609,52 @@ def repo_stamp(root):
     return {"branch": git("symbolic-ref", "--short", "-q", "HEAD"), "head": head} if head else {}
 
 
+# ---------------------------------------------------------------- which class a queued job means
+def _no_strings(t):   # C# without comments and with string literals emptied
+    t = re.sub(r"/\*.*?\*/", " ", t, flags=re.S)
+    t = re.sub(r"//[^\n]*", "", t)
+    t = re.sub(r'@"(?:[^"]|"")*"', '""', t)
+    return re.sub(r'"(?:[^"\\\n]|\\.)*"', '""', t)
+
+
+def qualified_classes(text):
+    """The names [SerializeReference] data saves for each class in a C# file: "Namespace.Class", "Namespace.Outer/Inner"
+    for nested classes, "Class`1" for generic ones. Handles several namespaces in one file, nested namespace blocks and
+    file-scoped namespaces (`namespace X;`)."""
+    t = re.sub(r"'(?:[^'\\\n]|\\.)'", "''", _no_strings(text))
+    out, stack, file_ns = set(), [], ""
+    tok = re.compile(r"\bnamespace\s+([\w.]+)\s*([;{])"
+                     r"|\b(?:class|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\s*(<[^>{;]*>)?[^;{}]*\{|[{}]")
+    for m in tok.finditer(t):
+        if m.group(1):
+            if m.group(2) == ";": file_ns = m.group(1)
+            else: stack.append(("ns", m.group(1)))
+        elif m.group(3):
+            name = m.group(3) + (f"`{m.group(4).count(',') + 1}" if m.group(4) else "")
+            ns = ".".join(([file_ns] if file_ns else []) + [x for k, x in stack if k == "ns"])
+            outer = [x for k, x in stack if k == "cls"]
+            out.add((ns + "." if ns else "") + "/".join(outer + [name]))
+            stack.append(("cls", name))
+        elif m.group(0) == "{": stack.append(("", ""))
+        elif stack: stack.pop()
+    return out
+
+
+def class_ref(root, cls, path, text=None):
+    """{"class", "script", "full"}: what a job for the Unity bridge says about the class it is for. Two classes can have one
+    name in different namespaces, so the script's guid and the full name (as .NET writes it: "Game.Outer+Enemy") go with it."""
+    out = {"class": cls}
+    try:
+        if text is None: text = to_utf8(open(os.path.join(root, path), "rb").read()).decode("utf-8", "replace")
+        full = {q for q in qualified_classes(text) if re.split(r"[./]", q)[-1].split("`")[0] == cls}
+        if len(full) == 1: out["full"] = full.pop().replace("/", "+")
+        m = re.search(rb"guid: ([0-9a-f]{32})", open(os.path.join(root, path + ".meta"), "rb").read(512))
+        if m: out["script"] = m.group(1).decode()
+    except (OSError, TypeError):
+        pass
+    return out
+
+
 # ---------------------------------------------------------------- the Unity version a file was saved with
 def saved_with(data):
     """Unity version a binary scene/prefab/asset was saved with (e.g. "5.6.0p3"), or None (text files don't say)."""

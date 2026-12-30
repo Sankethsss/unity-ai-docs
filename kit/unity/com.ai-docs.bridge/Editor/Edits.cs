@@ -34,6 +34,7 @@ namespace AiDocs.Bridge
         internal static void ApplyAll()
         {
             if (!Bridge.Enabled || !Directory.Exists(Dir) || Bridge.Busy || EditorUtility.scriptCompilationFailed) return;
+            Jobs.DropOldMarks(Dir);
             var files = Directory.GetFiles(Dir, "*.json").Where(f => !f.EndsWith(".result.json")).OrderBy(f => f).ToArray();
             foreach (var file in files)
             {
@@ -42,25 +43,31 @@ namespace AiDocs.Bridge
                 try
                 {
                     var e = (Dictionary<string, object>)Json.Parse(File.ReadAllText(file));
-                    var why = Jobs.Blocked(e, file);
+                    List<string> done; bool logged;
+                    bool finished = Jobs.WasApplied(file, e, out done, out logged);   // saved before Unity stopped: only its result is missing
+                    var why = finished ? null : Jobs.Blocked(e, file);
                     if (why != null) { Jobs.WarnOnce(file, "Edit " + id, why); continue; }
                     // Unity stopped while applying it last time: an edit that adds something (an object, a component, a
                     // button call) may already be there, so it isn't repeated
-                    if (Jobs.WasInterrupted(file) && Again.Contains(Str(e, "op")) == false)
+                    if (finished)
+                    {
+                        ok = true;
+                        message = Str(e, "op") + " `" + Str(e, "path") + "` in `" + Str(e, "file") + "` (it was saved before Unity stopped)";
+                    }
+                    else if (Jobs.WasInterrupted(file) && Again.Contains(Str(e, "op")) == false)
                     {
                         ok = false;
                         message = "interrupted: Unity stopped while applying `" + Str(e, "op") + "` to `" + Str(e, "file") + "`, and that operation isn't safe to repeat. " +
                                   "Look at the scene (`bash .ai/bin/ai-log.sh scene ...`) and queue the edit again if it's missing";
-                        Jobs.End(file);
                     }
                     else
                     {
                         var before = Jobs.Take(Jobs.Files(e));
                         Jobs.Begin(file);
-                        try { ok = Apply(e, out message); }
-                        finally { Jobs.End(file); }
+                        ok = Apply(e, out message);
                         if (ok)
                         {
+                            Jobs.Applied(file, new[] { Str(e, "file") });
                             var notes = Jobs.RewriteNotes(before);
                             if (notes.Count > 0) message += ". " + string.Join(". ", notes.ToArray());
                             Jobs.Rechain(before, file);
@@ -74,8 +81,13 @@ namespace AiDocs.Bridge
                         "{\"ok\": " + (ok ? "true" : "false") + ", \"message\": \"" + Escape(message) + "\"}\n");
                     File.Delete(file);
                 }
-                catch (Exception) { }
-                Jobs.Done(file);
+                catch (Exception ex)   // the job is still there: its mark stays too, so it isn't applied twice
+                {
+                    Jobs.Log(file, (ok ? "applied" : "failed") + ", but the job couldn't be removed: " + ex.Message);
+                    Debug.LogWarning("[AI Docs] Edit " + id + (ok ? " was applied" : " failed") + ", but its job file couldn't be removed: " + ex.Message);
+                    continue;
+                }
+                Jobs.Done(file);   // removes the running mark, last
                 Jobs.Log(file, (ok ? "applied: " : "failed: ") + message);
                 if (ok) Debug.Log("[AI Docs] Edit: " + message);
                 else Debug.LogWarning("[AI Docs] Edit failed: " + message);
@@ -130,7 +142,7 @@ namespace AiDocs.Bridge
                     });
                     if (err != null) { message = what + ": " + err; return false; }
                     EditorSceneManager.MarkSceneDirty(scene);
-                    EditorSceneManager.SaveScene(scene);
+                    if (!EditorSceneManager.SaveScene(scene)) { message = what + ": Unity couldn't save the scene"; return false; }
                 }
                 finally { if (!wasLoaded) EditorSceneManager.CloseScene(scene, true); }
             }
@@ -141,7 +153,8 @@ namespace AiDocs.Bridge
                 {
                     string err = Do(op, path, args, p => Find(new[] { root }, p), (go, parent) => { if (parent == null) go.transform.SetParent(root.transform, false); });
                     if (err != null) { message = what + ": " + err; return false; }
-                    PrefabUtility.SaveAsPrefabAsset(root, file);
+                    bool saved; PrefabUtility.SaveAsPrefabAsset(root, file, out saved);
+                    if (!saved) { message = what + ": Unity couldn't save the prefab"; return false; }
                 }
                 finally { PrefabUtility.UnloadPrefabContents(root); }
             }
@@ -186,7 +199,10 @@ namespace AiDocs.Bridge
                 case "unwire": return Unwire(go, args[0], args[1]);
                 case "add-component":
                 {
-                    var t = TypeCache.GetTypesDerivedFrom<Component>().FirstOrDefault(x => x.Name == args[0] || x.FullName == args[0]);
+                    var named = TypeCache.GetTypesDerivedFrom<Component>().Where(x => x.Name == args[0] || x.FullName == args[0]).ToList();
+                    if (named.Count > 1 && named.All(x => x.FullName != args[0]))
+                        return "several components are named `" + args[0] + "`; give the full name: " + string.Join(", ", named.Select(x => x.FullName).ToArray());
+                    var t = named.FirstOrDefault(x => x.FullName == args[0]) ?? named.FirstOrDefault();
                     if (t == null) return "no component type `" + args[0] + "` (is the script compiled?)";
                     if (go.AddComponent(t) == null) return "Unity refused to add `" + args[0] + "`";
                     return null;

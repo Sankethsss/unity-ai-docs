@@ -1,7 +1,10 @@
 // Queued jobs (.ai/.state/edits/*.json, .ai/.state/migrations/*.json): when they may run, and what happened to them.
 // - A job runs only on the branch it was queued on, while the files it changes still have the content they had when
 //   it was queued ("hashes"), and while it is younger than JOB_MAX_DAYS. Otherwise it waits.
-// - "<job>.running" marks a job being applied; finding one later means Unity stopped mid-way (crash or quit).
+// - "<job>.running" marks a job being applied; it goes only after the job itself is gone. Finding one later means Unity
+//   stopped mid-way (crash or quit). Once every file is saved it says "applied" with their content: such a job is only
+//   finished off (logged and removed), not run again.
+// - A job whose values couldn't all be written is set aside as "<job>.failed" with the files that are still to do.
 // - Jobs that keep throwing are set aside as "<job>.failed" after a few attempts.
 // - Every step is logged in .ai/.state/jobs.log (`bash .ai/bin/ai-log.sh jobs` shows the queue and the log).
 // - After a save, a file that Unity rewrote far beyond the change (a format upgrade) is reported.
@@ -117,6 +120,77 @@ namespace AiDocs.Bridge
             try { File.Delete(jobFile + ".running"); } catch (Exception) { }
         }
 
+        // every file of the job is saved: note what they contain now, so a stop from here on isn't taken for a half-done job
+        internal static void Applied(string jobFile, IEnumerable<string> changed)
+        {
+            try { File.AppendAllText(jobFile + ".running", "\napplied\n" + string.Join("\n", changed.Distinct().Select(f => f + "\t" + Sha1(f)).ToArray())); }
+            catch (Exception) { }
+        }
+
+        internal static void Logged(string jobFile)
+        {
+            try { File.AppendAllText(jobFile + ".running", "\nlogged"); } catch (Exception) { }
+        }
+
+        // Was the job applied in full before Unity stopped, and are its files still as it left them?
+        internal static bool WasApplied(string jobFile, Dictionary<string, object> job, out List<string> changed, out bool logged)
+        {
+            changed = new List<string>(); logged = false;
+            try
+            {
+                if (!WasInterrupted(jobFile)) return false;
+                var lines = File.ReadAllLines(jobFile + ".running");
+                int i = Array.IndexOf(lines, "applied");
+                if (i < 0) return false;
+                var hashes = Hashes(job);
+                var moved = new Dictionary<string, string>();
+                foreach (var l in lines.Skip(i + 1))
+                {
+                    if (l == "logged") { logged = true; continue; }
+                    var p = l.Split('\t');
+                    if (p.Length != 2) continue;
+                    if (Sha1(p[0]) != p[1]) return false;   // changed since (e.g. reverted): not done any more
+                    changed.Add(p[0]);
+                    string was;
+                    if (hashes.TryGetValue(p[0], out was) && was != null && was != p[1]) moved[was] = p[1];
+                }
+                Rechain(moved, jobFile);
+                return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // marks whose job is gone: Unity stopped between removing the job and removing its mark
+        internal static void DropOldMarks(string dir)
+        {
+            try { foreach (var f in Directory.GetFiles(dir, "*.running")) if (!File.Exists(f.Substring(0, f.Length - 8))) File.Delete(f); }
+            catch (Exception) { }
+        }
+
+        internal static bool Touched(Snapshot before)
+        {
+            return before != null && before.hash.Any(kv => Sha1(kv.Key) != kv.Value);
+        }
+
+        // Some of the job's files couldn't be changed: the job stays, set aside, with only those files in it.
+        internal static void SetAside(string jobFile, Dictionary<string, object> job, Dictionary<string, List<string>> failed)
+        {
+            foreach (var k in new[] { "values", "overrides" })
+                if (job.ContainsKey(k) && job[k] is List<object>)
+                    job[k] = ((List<object>)job[k]).Where(x => x is Dictionary<string, object> && failed.ContainsKey(Convert.ToString(((Dictionary<string, object>)x)["file"]))).ToList();
+            foreach (var k in new[] { "files", "reserialize" })
+                if (job.ContainsKey(k) && job[k] is List<object>) job[k] = ((List<object>)job[k]).Where(x => failed.ContainsKey(Convert.ToString(x))).ToList();
+            if (job.ContainsKey("hashes") && job["hashes"] is Dictionary<string, object>)
+                job["hashes"] = ((Dictionary<string, object>)job["hashes"]).Where(kv => failed.ContainsKey(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value);
+            job["problems"] = failed.SelectMany(kv => kv.Value).Select(x => (object)x).ToList();
+            var tmp = jobFile + ".tmp";
+            File.WriteAllText(tmp, Json.Write(job));
+            if (File.Exists(jobFile + ".failed")) File.Delete(jobFile + ".failed");
+            File.Move(tmp, jobFile + ".failed");
+            File.Delete(jobFile);
+            Log(jobFile, "set aside, not finished: " + string.Join("; ", failed.SelectMany(kv => kv.Value).Take(10).ToArray()));
+        }
+
         // a job that threw: after MaxFailures attempts it is set aside (renamed to .failed) instead of retried forever
         internal static void Failed(string jobFile, string error)
         {
@@ -131,6 +205,7 @@ namespace AiDocs.Bridge
                 if (File.Exists(jobFile + ".failed")) File.Delete(jobFile + ".failed");
                 File.Move(jobFile, jobFile + ".failed");
                 File.Delete(jobFile + ".failures");
+                End(jobFile);
             }
             catch (Exception) { }
             Debug.LogWarning("[AI Docs] " + Path.GetFileName(jobFile) + " failed " + n + " times and was set aside (" + error +
@@ -185,6 +260,11 @@ namespace AiDocs.Bridge
                 var now = Sha1(kv.Key);
                 if (kv.Value != null && now != null && now != kv.Value) moved[kv.Value] = now;
             }
+            Rechain(moved, jobFile);
+        }
+
+        static void Rechain(Dictionary<string, string> moved, string jobFile)   // {old content: new content}
+        {
             if (moved.Count == 0) return;
             foreach (var dir in new[] { Path.Combine(".state", "edits"), Path.Combine(".state", "migrations") })
             {

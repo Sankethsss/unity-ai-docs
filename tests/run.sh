@@ -4358,7 +4358,7 @@ if ! skip; then
   cv 'int[] nums' 'List<string> nums';   has "a list goes through Unity"      "$out" "Queued for Unity: 1 value(s) in 1 file(s)"
   job="$(cat "$P"/.ai/.state/migrations/*.json)"
   equals "...with the converted items"                  "$(printf '%s' "$job" | jq -c '.values[0] | [.path, .value]')" '["nums",["1","2"]]'
-  equals "...and the type to wait for"                  "$(printf '%s' "$job" | jq -c '.types[0]')" '{"class":"Turret","field":"nums","type":"string[]"}'
+  equals "...and the type to wait for"                  "$(printf '%s' "$job" | jq -c '.types[0] | [.class, .field, .type]')" '["Turret","nums","string[]"]'
   out="$(cli "$P" guard 2>&1)"
   equals "...the guard waits for Unity"                 "$(printf '%s' "$out" | head -1)" "UNITY"
   has  "...a second run queues nothing"                 "$(cli "$P" fields convert 2>&1)" "Nothing to convert"
@@ -4487,6 +4487,50 @@ for d, _, fs in os.walk(sys.argv[2]):
 print("ok" if n > 25 and not bad else f"{bad} of {n} differ")
 EOF
 )" "ok"
+fi
+
+section "samename"   # two classes of one name in different namespaces; jobs that couldn't be finished (the bridge side: tests/unity/)
+if ! skip; then
+  P=$(new_project samename); mkdir -p "$P/Assets/Game" "$P/Assets/Other"
+  for x in "Game 1" "Other 2"; do set -- $x
+    printf 'namespace %s {\n  public class Goblin : UnityEngine.MonoBehaviour { public int hp; }\n}\n' "$1" > "$P/Assets/$1/Goblin.cs"; printf 'fileFormatVersion: 2\nguid: aaaa000000000000000000000000000%s\n' "$2" > "$P/Assets/$1/Goblin.cs.meta"
+    printf '%%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: E\n--- !u!114 &12\nMonoBehaviour:\n  m_GameObject: {fileID: 10}\n  m_Script: {fileID: 11500000, guid: aaaa000000000000000000000000000%s, type: 3}\n  hp: 7\n' "$2" > "$P/Assets/$1.prefab"; printf 'fileFormatVersion: 2\nguid: bbbb000000000000000000000000000%s\n' "$2" > "$P/Assets/$1.prefab.meta"
+  done
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  for x in "Other Game" "Game Other"; do set -- $x   # both ways round: which class was read last used to decide
+    ( cd "$P" && git checkout -q -- Assets ); sub "$P/Assets/$1/Goblin.cs" ' hp;' ' stamina;'; cli "$P" fields apply >/dev/null 2>&1
+    has  "same name: the value of $1.Goblin's field moves" "$(cat "$P/Assets/$1.prefab")" "  stamina: 7"
+    has  "...the one of $2.Goblin stays"                 "$(cat "$P/Assets/$2.prefab")" "  hp: 7"
+  done
+  ( cd "$P" && git checkout -q -- Assets ); sub "$P/Assets/Other/Goblin.cs" 'int hp;' 'List<int> hp;'; out="$(cli "$P" fields convert 2>&1)"
+  job="$(cat "$P"/.ai/.state/migrations/*-convert.json)"
+  equals "a job names the script and the full class name" "$(printf '%s' "$job" | jq -c '.types[0] | [.class, .full, .script]')" '["Goblin","Other.Goblin","aaaa0000000000000000000000000002"]'
+  equals "...and only the changed class's files"        "$(printf '%s' "$job" | jq -c '[.values[].file]')" '["Assets/Other.prefab"]'
+  equals "nested and generic classes, file-scoped namespaces" "$(python3 -B - "$ROOT/kit/.ai/bin" <<'EOF'
+import sys; sys.path.insert(0, sys.argv[1]); from ai_unity_reader import class_ref
+f = lambda c, t: class_ref("/", c, None, t).get("full")
+print(f("Foe", "namespace A.B { class X { class Foe { } } }"), f("Foe", "namespace A;\n// class Foe {}\nclass Foe : Y { }"), f("Foe", "class Foe { }"), f("Foe", "namespace A { class Foe {} } namespace B { class Foe {} }"))
+EOF
+)" "A.B.X+Foe A.Foe Foe None"
+  # a job the bridge set aside because some values didn't fit
+  J="$(ls "$P"/.ai/.state/migrations/*-convert.json)"; id="$(basename "$J" .json)"; jq '.problems = ["`Assets/Other.prefab`: the object with id 9 was not found"]' "$J" > "$J.failed"; rm "$J"; out="$(cli "$P" jobs)"
+  has  "jobs: what couldn't be written"                 "$out" "not finished, set aside: \`Assets/Other.prefab\`: the object with id 9 was not found"
+  has  "...and what to do about it"                     "$out" "jobs retry $id --partial"
+  cli "$P" jobs retry "$id" --partial >/dev/null
+  equals "jobs retry --partial says so in the job"      "$(jq -c '[.partial, .problems]' "$J")" "[true,null]"
+  cli "$P" jobs retry "$id" >/dev/null
+  equals "...a plain retry doesn't"                     "$(jq -c '.partial' "$J")" "null"
+  # applied, and Unity stopped before it could remove the job
+  h="$(shasum "$P/Assets/Other.prefab" | cut -d' ' -f1)"; printf '2026-12-30 10:00:00\napplied\nAssets/Other.prefab\t%s\n' "$h" > "$J.running"; jq '.hashes["Assets/Other.prefab"] = "0"' "$J" > "$J.t"; mv "$J.t" "$J"
+  hasnt "an applied job isn't reported as half done"    "$(cli "$P" jobs)" "may already hold part"
+  printf '\n' >> "$P/Assets/Other.prefab"
+  has  "...but is once its file changed again"          "$(cli "$P" jobs)" "Unity stopped while applying it"
+  # no git: a job that names a commit waits, and a retry takes the files as they are
+  rm -f "$J.running"; mv "$P/.git" "$P/.git-away"; export GIT_CEILING_DIRECTORIES="$TMP"   # (the test folder is inside the kit's own repository)
+  has  "without a repository a stamped job waits"       "$(cli "$P" jobs)" "Git can't say which branch and commit"
+  cli "$P" jobs retry "$id" >/dev/null
+  equals "...and a retry drops the old stamp"           "$(jq -c '.head' "$J")" "null"
+  unset GIT_CEILING_DIRECTORIES
 fi
 
 # ---------------------------------------------------------------- summary

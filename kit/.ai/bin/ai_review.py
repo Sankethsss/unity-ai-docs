@@ -615,6 +615,7 @@ def changed_types(st, staged, files_of, code):
     changed = {k: v for k, v in changed.items() if key(k) not in accepted}
     if not changed: return {}, where, key, None, [], []
     src, decl, bases = code()
+    decl = {**decl, **{c: where[c] for c, _ in changed if c in where}}   # the class that changed, not another one of its name
     D = TypeData(src, decl, bases, changed, old_cls, old_enums)
     found, unread = find_saved(D, st, staged, files_of(), decl)
     return changed, where, key, D, found, unread
@@ -841,7 +842,7 @@ def convert_fields(args):
                 else: values.append({"file": f, "id": str(pid), "path": _unity_path(path), "value": F.to_json(v)})
         job = {"version": 1, "kind": "convert", "created": F.time.strftime("%Y-%m-%d %H:%M:%S"),
                "summary": ", ".join(f"{key(k).split(':')[0]} ({changed[k][0]} → {changed[k][1]})" for k in keys), "keys": [key(k) for k in keys],
-               "types": [{"class": k[0], "field": k[1], "type": canon(changed[k][1])} for k in keys],
+               "types": [{**F.class_ref(S.ROOT, k[0], where[k[0]]), "field": k[1], "type": canon(changed[k][1])} for k in keys],
                "values": values, "overrides": overs, **F.job_stamp(S.ROOT, sorted(jobs))}
         os.makedirs(F.migrations_dir(), exist_ok=True)
         name = F.time.strftime("%Y%m%d-%H%M%S") + "-convert.json"

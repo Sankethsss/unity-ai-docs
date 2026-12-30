@@ -6,6 +6,22 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.28.2 (2026-12-30)
+
+Fixes for the queue of jobs the Unity Editor applies, from a review. Each was reproduced in Unity first.
+
+- **A job no longer runs unchecked when git doesn't answer.** If the current branch and commit can't be read (through git, or from the repository's own files), or the job's commit can't be compared with them, the job waits and says why. Before, it ran.
+- **The right class when two share a name.** Jobs now name the script and the full class name (`Other.Enemy`), so a job isn't held up by, or checked against, a class of the same name in another namespace.
+- **`fields apply` no longer touches another class of the same name.** Renaming a field in `Other.Enemy` also renamed the saved values of `Game.Enemy`, which then lost them. The check for changed types had the same mix-up.
+- **A job with values that couldn't be written isn't called applied.** Each file gets all of its values or none. Files that can't be completed stay unchanged, and the job is set aside with the reasons (`jobs`; `jobs retry <id> --partial` writes the rest). A failed save counts too.
+- **The mark for an interrupted job goes last,** after the job is removed. If Unity stops in between, the next start finishes the job off instead of leaving it waiting or repeating it.
+- `AnimationCurve` values are carried over. `edit ... add-component` asks for the full name when several components share it.
+- New: `tests/unity/bridge-jobs.sh` checks all this in a real Editor (run with 2022.3 and 6000.0).
+
+**Upgrade note:** jobs still queued by an older version have no full class name. They run unless two classes share the name; then drop the job and queue it again.
+
+---
+
 ## 0.28.1 (2026-12-30)
 
 Two fixes for what the v0.28.0 benchmark showed.

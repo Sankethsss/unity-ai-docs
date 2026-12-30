@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp  # noqa: E402
+from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp, class_ref  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -542,21 +542,23 @@ def analyse():
                          "dropped" if key in state["drops"] else ("renamed" if nf else "removed")))
     if not gone: return [], []
     # which scripts store each class: its own .meta guid, and those of its subclasses
-    all_cs = {}
+    all_cs = []   # (file name without .cs, path): two classes in different namespaces can share a name
     for d, dirs, files in os.walk(os.path.join(ROOT, "Assets")):
         for f in files:
             if f.endswith(".cs"):
                 p = os.path.relpath(os.path.join(d, f), ROOT).replace(os.sep, "/")
-                all_cs[os.path.splitext(f)[0]] = p
+                all_cs.append((os.path.splitext(f)[0], p))
     bases = {}
-    for name, p in all_cs.items():
+    for name, p in all_cs:
         try: text = read_code(os.path.join(ROOT, p))
         except OSError: continue
         for m in re.finditer(r"class\s+(\w+)\s*(?:<[^>]*>)?\s*:\s*([\w.]+)", text):
             bases[m.group(1)] = m.group(2).split(".")[-1]
     def guids_for(cls):
         out = set()
-        for name, p in all_cs.items():
+        for name, p in all_cs:
+            if name == cls and p != old_where.get(cls) and any(q == old_where.get(cls) for n, q in all_cs if n == cls):
+                continue   # another class of the same name, not the one that changed
             c, seen = name, set()
             while c and c not in seen:
                 if c == cls:
@@ -596,7 +598,7 @@ def analyse():
         od = default_of(init, strs, enums)
         nd = default_of(new_init, nstrs, enums) if to else UNKNOWN
         guids = guids_for(cls)
-        r = {"class": cls, "field": name, "type": ftype, "to": to, "reason": reason, "old_default": od,
+        r = {"class": cls, "field": name, "type": ftype, "to": to, "where": old_where.get(cls), "reason": reason, "old_default": od,
              "new_default": nd, "set": [], "defaults": [], "overrides": [], "unread": [], "guids": sorted(guids), "clips": []}
         for p in anims:   # animation clips that animate the field by name (as the files are now)
             data = target_file(p)
@@ -921,7 +923,7 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
     if binary or ov_bin or reserialize:
         mig = {"version": 1, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                "summary": f"{key} → {r['to']}",
-               "fields": [{"class": r["class"], "from": r["field"], "to": r["to"]}],
+               "fields": [{**class_ref(ROOT, r["class"], r["where"]), "from": r["field"], "to": r["to"]}],
                "values": [{"file": p, "id": str(pid), "path": r["to"], "value": to_json(v)} for p, pid, v, _ in binary],
                "overrides": [{"file": p, "prefab": g, "target": str(tid), "from": ppath, "to": r["to"] + ppath[len(r["field"]):]}
                              for p, g, tid, ppath, val, _ in ov_bin],
@@ -957,7 +959,7 @@ def apply_clips(r, text_c, bin_c):
     if bin_c and not anims_pending_for(key):
         job = {"version": 1, "kind": "anims", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                "summary": f"{key} → {r['to']} in {len(bin_c)} clip(s)", "files": bin_c, "paths": [],
-               "fields": [{"class": r["class"], "from": r["field"], "to": r["to"]}], **job_stamp(ROOT, bin_c)}
+               "fields": [{**class_ref(ROOT, r["class"], r["where"]), "from": r["field"], "to": r["to"]}], **job_stamp(ROOT, bin_c)}
         os.makedirs(migrations_dir(), exist_ok=True)
         name = time.strftime("%Y%m%d-%H%M%S") + f"-anims-{r['class']}-{r['field']}.json"
         write_atomic(os.path.join(migrations_dir(), name), json.dumps(job, indent=1).encode())

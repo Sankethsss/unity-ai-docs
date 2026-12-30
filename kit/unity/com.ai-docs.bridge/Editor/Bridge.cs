@@ -60,10 +60,49 @@ namespace AiDocs.Bridge
                 code = p.ExitCode;
                 return o.Trim();
             }
-            catch (Exception) { return null; }   // no git: jobs are applied as before
+            catch (Exception) { return null; }   // git can't be started
         }
 
-        // null if the job can run now, else why it waits
+        // The commit and branch read from the repository's own files, for when git can't be started or doesn't answer.
+        static bool HeadFromFiles(out string head, out string branch)
+        {
+            head = null; branch = "";
+            try
+            {
+                string git = null;
+                for (var d = Root; !string.IsNullOrEmpty(d) && git == null; d = Path.GetDirectoryName(d))
+                {
+                    var g = Path.Combine(d, ".git");
+                    if (Directory.Exists(g)) git = g;
+                    else if (File.Exists(g))   // a worktree or submodule: "gitdir: <path>"
+                    {
+                        var t = File.ReadAllText(g).Trim();
+                        if (!t.StartsWith("gitdir: ")) return false;
+                        git = Path.Combine(d, t.Substring(8).Trim());
+                    }
+                }
+                if (git == null) return false;
+                var common = Path.Combine(git, "commondir");   // a worktree keeps its branches in the main repository
+                common = File.Exists(common) ? Path.Combine(git, File.ReadAllText(common).Trim()) : git;
+                var h = File.ReadAllText(Path.Combine(git, "HEAD")).Trim();
+                if (h.StartsWith("ref: "))
+                {
+                    var r = h.Substring(5).Trim();
+                    if (r.StartsWith("refs/heads/")) branch = r.Substring(11);
+                    h = null;
+                    foreach (var dir in new[] { git, common })
+                        if (h == null && File.Exists(Path.Combine(dir, r))) h = File.ReadAllText(Path.Combine(dir, r)).Trim();
+                    var packed = Path.Combine(common, "packed-refs");
+                    if (h == null && File.Exists(packed))
+                        foreach (var line in File.ReadAllLines(packed)) if (line.EndsWith(" " + r)) h = line.Substring(0, line.IndexOf(' '));
+                }
+                if (h == null || h.Length < 40 || h.Any(c => "0123456789abcdef".IndexOf(c) < 0)) return false;
+                head = h; return true;
+            }
+            catch (Exception) { return false; }
+        }
+
+        // null if the job can run now, else why it waits. A job that names a commit runs only when that can be checked.
         internal static string WrongRepoState(Dictionary<string, object> job)
         {
             object b, h;
@@ -76,14 +115,18 @@ namespace AiDocs.Bridge
                 gitAt = EditorApplication.timeSinceStartup;
                 gitHead = Git("rev-parse HEAD", out code); if (code != 0) gitHead = null;
                 gitBranch = Git("symbolic-ref --short -q HEAD", out code) ?? "";
+                if (string.IsNullOrEmpty(gitHead) && !HeadFromFiles(out gitHead, out gitBranch)) gitHead = null;
             }
-            if (string.IsNullOrEmpty(gitHead)) return null;
+            if (string.IsNullOrEmpty(gitHead))
+                return "Git can't say which branch and commit the project is on, so it can't be checked that this is still the project it was queued for; " +
+                       "make `git status` work in the project folder, or `bash .ai/bin/ai-log.sh jobs retry <id>` queues it for the files as they are now";
             if (!string.IsNullOrEmpty(jb) && jb != gitBranch)
                 return "it was queued on branch " + jb + ", and the project is on " + (gitBranch == "" ? "a detached HEAD" : "branch " + gitBranch) + " now";
             if (jh != gitHead)
             {
                 int code; Git("merge-base --is-ancestor " + jh + " " + gitHead, out code);
-                if (code == 1) return "the commit it was queued on (" + jh.Substring(0, Math.Min(9, jh.Length)) + ") is no longer in this branch's history";
+                if (code != 0) return "the commit it was queued on (" + jh.Substring(0, Math.Min(9, jh.Length)) + ") " +
+                                      (code == 1 ? "is no longer in this branch's history" : "can't be compared with this branch's history (git doesn't know it, or didn't answer)");
             }
             return null;
         }

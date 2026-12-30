@@ -1,4 +1,4 @@
-// A small JSON reader for the migration files (objects, arrays, strings, numbers, true/false/null).
+// A small JSON reader and writer for the migration files (objects, arrays, strings, numbers, true/false/null).
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -15,6 +15,40 @@ namespace AiDocs.Bridge
             Skip(s, ref i);
             if (i != s.Length) throw new FormatException("unexpected text at " + i);
             return v;
+        }
+
+        public static string Write(object v)
+        {
+            var d = v as Dictionary<string, object>;
+            if (d != null)
+            {
+                var parts = new List<string>();
+                foreach (var kv in d) parts.Add(Quote(kv.Key) + ": " + Write(kv.Value));
+                return "{" + string.Join(", ", parts.ToArray()) + "}";
+            }
+            var l = v as List<object>;
+            if (l != null)
+            {
+                var parts = new List<string>();
+                foreach (var x in l) parts.Add(Write(x));
+                return "[" + string.Join(", ", parts.ToArray()) + "]";
+            }
+            if (v == null) return "null";
+            if (v is bool) return (bool)v ? "true" : "false";
+            if (v is double) return ((double)v).ToString("R", CultureInfo.InvariantCulture);
+            return Quote(Convert.ToString(v, CultureInfo.InvariantCulture));
+        }
+
+        static string Quote(string s)
+        {
+            var sb = new StringBuilder("\"");
+            foreach (var c in s)
+            {
+                if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+                else if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4"));
+                else sb.Append(c);
+            }
+            return sb.Append('"').ToString();
         }
 
         static void Skip(string s, ref int i) { while (i < s.Length && char.IsWhiteSpace(s[i])) i++; }
