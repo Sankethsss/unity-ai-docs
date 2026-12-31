@@ -3476,6 +3476,17 @@ def upgrade_warning(files):
     return old
 
 
+def missing_on(doc, but=()):
+    """Path of the first GameObject with a missing script, or None. but: paths of objects that will be deleted."""
+    def look(n, seen):
+        if n in seen or doc.path(n) in but: return None
+        seen.add(n)
+        if any(doc.comp_name(c)[1] == "missing" for c in doc.components(n)): return doc.path(n)
+        return next((x for x in (look(k, seen) for k in doc.children(n)) if x), None)
+    seen = set()
+    return next((x for x in (look(r, seen) for r in doc.roots()) if x), None)
+
+
 def edit(args):
     if args[:1] == ["status"]: return edit_status()
     allow_upgrade = "--allow-upgrade" in args
@@ -3517,6 +3528,14 @@ def edit(args):
         return False
     if not (op == "create" and rest[0].strip("/") == "") and not check_path(rest[0]): return 1
     if op == "wire" and not check_path(rest[2]): return 1
+    if doc and f.endswith(".prefab"):
+        gone = {q["path"].strip("/") for q in queued_edits() if q.get("file") == f and q.get("op") == "delete"}
+        if op == "delete": gone.add(rest[0].strip("/"))
+        bad = missing_on(doc, gone)
+        if bad:
+            print(f"Not queued: Unity can't save a prefab with a missing script, and `{f}` has one on `{bad}`. "
+                  "`bash .ai/bin/ai-log.sh fix-guid` lists missing scripts and the script each one probably was, with the command that "
+                  "repoints it. If the script is gone for good, someone removes that component in the Unity Editor first."); return 1
     os.makedirs(edits_dir(), exist_ok=True)
     eid = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}-{os.getpid() % 1000:03d}"
     q = {"version": 1, "id": eid, "file": f, "op": op, "path": rest[0].strip("/"), "args": rest[1:],

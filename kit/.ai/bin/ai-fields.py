@@ -1032,13 +1032,18 @@ def main():
     if cmd == "apply":
         action, unity, info, done = check(apply=True)
         action = [a for a in action if "fields apply" not in a]
-        if done:
+        notes = [d for d in done if d.startswith("Note: ")]   # what was written here, what only Unity can write, notes
+        jobs = [d for d in done if d.startswith(".ai/")]
+        files = [d for d in done if d not in notes and d not in jobs]
+        if files:
             print("Moved saved values to the renamed fields:")
-            for d in done: print(f"  - {d}")
-            text_files = [d for d in done if not d.startswith(".ai/")]
-            if text_files:
-                print("Name these files in your changelog entry (e.g. \"" + text_files[0] + " - moved saved values of the renamed field\").")
-        else:
+            for d in files: print(f"  - {d}")
+            print("Name these files in your changelog entry (e.g. \"" + files[0] + " - moved saved values of the renamed field\").")
+        if jobs:
+            print("Queued for Unity (the Editor writes them once the new code has compiled, and logs the files it changed):")
+            for d in jobs: print(f"  - {d}")
+        for d in notes: print(d)
+        if not done:
             print("Nothing to move.")
         for a in action: print("Still to do: " + a)
         sys.exit(1 if action else 0)

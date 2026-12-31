@@ -154,7 +154,7 @@ namespace AiDocs.Bridge
                     string err = Do(op, path, args, p => Find(new[] { root }, p), (go, parent) => { if (parent == null) go.transform.SetParent(root.transform, false); });
                     if (err != null) { message = what + ": " + err; return false; }
                     bool saved; PrefabUtility.SaveAsPrefabAsset(root, file, out saved);
-                    if (!saved) { message = what + ": Unity couldn't save the prefab"; return false; }
+                    if (!saved) { message = what + ": " + Jobs.NotSaved(root); return false; }
                 }
                 finally { PrefabUtility.UnloadPrefabContents(root); }
             }

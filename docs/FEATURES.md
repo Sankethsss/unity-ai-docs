@@ -261,7 +261,7 @@ A guid that nothing uses can change without breaking anything, so a lost or chan
 
 `calls apply` renames the saved calls at once, in text files and in binary scenes and prefabs; a file it can't rewrite safely goes through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
 
-**Missing scripts:** `fix-guid` with no arguments lists every missing script and the script that declares the fields it saved, with the command to repoint them (`fix-guid <missing guid> <script>`), which works in text and binary files.
+**Missing scripts:** `fix-guid` with no arguments lists every missing script and the script that declares the fields it saved, with the command to repoint them (`fix-guid <missing guid> <script>`), which works in text and binary files. Unity can't save a prefab that has one, so `edit` refuses to change such a prefab and says which object it is on.
 
 ## 13. Scene and prefab edits: `edit`
 ```bash

@@ -213,6 +213,14 @@ namespace AiDocs.Bridge
             Log(jobFile, "set aside after " + n + " failed attempts");
         }
 
+        internal static string NotSaved(GameObject root)   // why Unity didn't save a prefab, as far as it can be told
+        {
+            foreach (var t in root.GetComponentsInChildren<Transform>(true))
+                if (UnityEditor.GameObjectUtility.GetMonoBehavioursWithMissingScriptCount(t.gameObject) > 0)
+                    return "Unity can't save a prefab with a missing script, and `" + t.name + "` has one: repoint or remove it first";
+            return "Unity couldn't save the prefab";
+        }
+
         internal static void Done(string jobFile)
         {
             try { File.Delete(jobFile + ".failures"); } catch (Exception) { }

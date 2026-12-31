@@ -100,5 +100,14 @@ is  "...one changelog entry"                           "$(grep -c 'n-stop' "$P/.
 cli edit Assets/S.unity create Root Popup >/dev/null; mkfifo "$E/zz.json"; is "stopped after saving an edit that adds an object" "$(stopped Assets/S.unity)" "changed"
 rm -f "${E:?}/zz.json"; unity AiDocs.Bridge.Bridge.RunOnce run6; has "...the next start reports it as done" "$(cat "$E"/*.result.json)" '"ok": true'
 unity T.Dump dump2; has "...and the object is there once" "$(tr '\n' ' ' < "$P/values.txt")" "S=1 "
+
+# ---- a prefab that got a missing script after the edit was queued: Unity won't save it, and the message says why
+lamp() { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &1000\nGameObject:\n  serializedVersion: 6\n  m_Component:\n  - component: {fileID: 1001}\n'"$1"'  m_Name: Lamp\n  m_IsActive: 1\n--- !u!4 &1001\nTransform:\n  m_GameObject: {fileID: 1000}\n  m_LocalScale: {x: 1, y: 1, z: 1}\n  m_Children: []\n  m_Father: {fileID: 0}\n'"${2:-}" > "$P/Assets/Lamp.prefab"; }
+lamp ""; printf 'fileFormatVersion: 2\nguid: fedcba9876543210fedcba9876543210\n' > "$P/Assets/Lamp.prefab.meta"; ( cd "$P" && git add -A && git commit -qm lamp )
+cli edit Assets/Lamp.prefab create Lamp Bulb >/dev/null
+lamp '  - component: {fileID: 1002}\n' '--- !u!114 &1002\nMonoBehaviour:\n  m_GameObject: {fileID: 1000}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: 0123456789abcdef0123456789abcdef, type: 3}\n'
+cli jobs retry "$(basename "$(ls "$E"/*.json | grep -v result | head -n1)" .json)" >/dev/null   # the file changed since: apply it anyway
+unity AiDocs.Bridge.Bridge.RunOnce run7; has "a prefab with a missing script: the edit says why it failed" "$(cli edit status)" "can't save a prefab with a missing script, and \`Lamp\` has one"
+has "...and a new edit is refused at once"             "$(cli edit Assets/Lamp.prefab create Lamp Bulb2)" "Not queued: Unity can't save a prefab with a missing script"
 echo; echo "$PASS passed, $FAIL failed"; [ "$FAIL" = 0 ] && rm -rf "${P:?}" || echo "The project is kept in $P"
 exit "$FAIL"

@@ -1763,6 +1763,24 @@ open(sys.argv[1],'wb').write(h)" "$P/Assets/Scenes/Old.unity"
   cli "$P" edit Old active "Canvas" false --allow-upgrade >/dev/null 2>&1
   ls "$P/.ai/.state/edits/"*.json >/dev/null 2>&1 && ok "--allow-upgrade queues it" || bad "--allow-upgrade queues it"
   rm -f "$P/.ai/.state/edits/"*.json "$P/Assets/Scenes/Old.unity"
+  # Unity can't save a prefab with a missing script: edit says so before it queues anything
+  printf '%%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Component:\n  - component: {fileID: 2}\n  m_Name: Lamp\n--- !u!4 &2\nTransform:\n  m_GameObject: {fileID: 1}\n  m_Children:\n  - {fileID: 4}\n  m_Father: {fileID: 0}\n--- !u!1 &3\nGameObject:\n  m_Component:\n  - component: {fileID: 4}\n  - component: {fileID: 5}\n  m_Name: Bulb\n--- !u!4 &4\nTransform:\n  m_GameObject: {fileID: 3}\n  m_Children: []\n  m_Father: {fileID: 2}\n--- !u!114 &5\nMonoBehaviour:\n  m_GameObject: {fileID: 3}\n  m_Script: {fileID: 11500000, guid: 0123456789abcdef0123456789abcdef, type: 3}\n  watts: 5\n' > "$P/Assets/Prefabs/Lamp.prefab"
+  printf 'fileFormatVersion: 2\nguid: fedcba9876543210fedcba9876543210\n' > "$P/Assets/Prefabs/Lamp.prefab.meta"
+  mkdir -p "$P/Library/PackageCache/com.unity.x@1"; printf 'x' > "$P/Library/PackageCache/com.unity.x@1/M.mat"; printf 'fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n' > "$P/Library/PackageCache/com.unity.x@1/M.mat.meta"
+  queued() { ls "$P/.ai/.state/edits/"*.json 2>/dev/null | wc -l | tr -d ' '; }
+  out="$(cli "$P" edit Lamp active Lamp false)"; rc=$?
+  has  "edit: a prefab with a missing script is refused" "$out" "Unity can't save a prefab with a missing script, and \`Assets/Prefabs/Lamp.prefab\` has one on \`Lamp/Bulb\`"
+  has  "...with the command that lists what to repoint" "$out" "fix-guid"
+  equals "...it fails"                               "$rc" "1"
+  equals "...and queues nothing"                     "$(queued)" "0"
+  cli "$P" edit Lamp delete Lamp/Bulb >/dev/null
+  equals "...deleting the object that has it works"  "$(queued)" "1"
+  cli "$P" edit Lamp active Lamp false >/dev/null
+  equals "...and so do edits after that"             "$(queued)" "2"
+  rm -f "$P/.ai/.state/edits/"*.json; cp "$P/Assets/Prefabs/Lamp.prefab" "$P/Assets/Scenes/Lamps.unity"
+  cli "$P" edit Lamps active Lamp false >/dev/null
+  equals "...a scene with one can be saved"          "$(queued)" "1"
+  rm -rf "$P/.ai/.state/edits/"*.json "$P/Assets/Prefabs/Lamp.prefab" "$P/Assets/Prefabs/Lamp.prefab.meta" "$P/Assets/Scenes/Lamps.unity" "$P/Library/PackageCache"
   # hooks mark agent activity (the bridge refreshes in the background only then)
   rm -f "$P/.ai/.state/agent-active"; turn "$P"
   [ -f "$P/.ai/.state/agent-active" ] && ok "a turn marks agent activity" || bad "a turn marks agent activity"
@@ -4595,6 +4613,18 @@ EOF
   equals "a new default: the prefab is done here"       "$(only "$FX/before-Turret.prefab" "$F1" count amount)" "same"
   equals "...the scene waits for Unity"                 "$(jq -c '[.reserialize, [.overrides[].to]]' "$P"/.ai/.state/migrations/*.json)" '[["Assets/Scenes/Main.unity"],["amount"]]'
   equals "...and isn't touched"                         "$(cmp "$FX/before-Main.unity" "$F2" && echo same)" "same"
+  # what is only queued, and notes about it, aren't files to name in the changelog
+  back; mkdir -p "$P/ProjectSettings"; printf 'm_EditorVersion: 6000.0.68f1\n' > "$P/ProjectSettings/ProjectVersion.txt"; sub "$T" " count;" " amount = 5;"; out="$(cli "$P" fields apply 2>&1)"
+  has  "fields apply: files it wrote"                   "$(printf '%s\n' "$out" | sed -n '/^Moved/,/^[A-Z]/p')" "  - Assets/Prefabs/Turret.prefab"
+  has  "...the file to name is one"                     "$out" 'changelog entry (e.g. "Assets/Prefabs/Turret.prefab - moved'
+  has  "...what waits for Unity is said apart"          "$out" "Queued for Unity"
+  has  "...with the note about the upgrade"             "$out" "Note: Unity re-saves these in its current version"
+  hasnt "...which isn't listed as a file"               "$out" "  - Note"
+  back; printf 'x' >> "$F1"; printf 'x' >> "$F2"; ( cd "$P" && git add -A && git commit -qm odd --no-verify ); sub "$T" " speed;" " pace;"; out="$(cli "$P" fields apply 2>&1)"
+  has  "only queued: says so"                           "$out" "Queued for Unity"
+  hasnt "...not that values were moved"                 "$out" "Moved saved values"
+  hasnt "...and asks for no changelog line now"         "$out" "Name these files"
+  ( cd "$P" && git checkout -q -- . && cp "$FX/before-Turret.prefab" "$F1" && cp "$FX/before-Main.unity" "$F2" && git add -A && git commit -qm even --no-verify )
   # a layout this doesn't understand
   back; sub "$T" " speed;" " pace;"; printf 'x' >> "$F1"; before="$(cksum < "$F1")"; cli "$P" fields apply >/dev/null 2>&1
   equals "an unusual file goes through Unity"           "$(jq -c '[.values[].file]' "$P"/.ai/.state/migrations/*.json)" '["Assets/Prefabs/Turret.prefab"]'

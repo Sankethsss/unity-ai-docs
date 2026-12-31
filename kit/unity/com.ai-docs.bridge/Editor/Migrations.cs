@@ -355,7 +355,7 @@ namespace AiDocs.Bridge
                 if (saved == null || mods.Count == 0) return;
                 foreach (var kv in mods) PrefabUtility.SetPropertyModifications(kv.Key, kv.Value);
                 bool ok; PrefabUtility.SaveAsPrefabAsset(contents, path, out ok);
-                if (!ok) saved.Add("Unity couldn't save the prefab");
+                if (!ok) saved.Add(Jobs.NotSaved(contents));
             }
             finally { PrefabUtility.UnloadPrefabContents(contents); }
         }
@@ -612,7 +612,7 @@ namespace AiDocs.Bridge
                         if (n > 0)
                         {
                             bool saved; PrefabUtility.SaveAsPrefabAsset(root, path, out saved);
-                            if (!saved) Problem(failed, path, "Unity couldn't save the prefab");
+                            if (!saved) Problem(failed, path, Jobs.NotSaved(root));
                         }
                     }
                     finally { PrefabUtility.UnloadPrefabContents(root); }
