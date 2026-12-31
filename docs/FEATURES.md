@@ -316,7 +316,7 @@ Installed into each clone (`bash .ai/bin/ai-log.sh git-hooks` for teammates). Th
 - Skip once with `AI_DOCS_SKIP=1 git commit ...`. Existing hooks are kept.
 - **Kept fast, so nobody reaches for `--no-verify`:** the reference and field checks run in one process within `COMMIT_CHECK_BUDGET` (3 s). A slower run (empty caches in a new clone) is stopped instead of holding the commit: the commit goes through marked `AI-Docs-Skipped: checks timed out`, and the caches are built in the background (also right after install, and at the first session in a new clone). It never blocks over formatting, and people's own commits need no changelog entry by default.
 - **Skips are recorded:** `AI_DOCS_SKIP=1` adds an `AI-Docs-Skipped: yes` trailer. Commits with that trailer, and AI commits without a changelog entry (committed with `--no-verify`), are listed in the session summary, in `stats`, and checked by CI.
-- **Shared decisions:** `guard accept`, `fields rename` and `fields drop` are saved in `.ai/checks.json`; commit it so teammates and CI see the same decisions.
+- **Shared decisions:** `guard accept`, `fields rename` and `fields drop` are saved in `.ai/checks.json`; commit it so teammates and CI see the same decisions. A decision holds for the change it was made for: once it is committed, a later change to the same field, method or asset is asked about again. Two accepts stay: a script with Editor code that no build includes, and what `empty` leaves out.
 - **Changelog merge driver** (feature 4), set up by the same `git-hooks` command.
 - The pre-commit check also runs the guard (feature 12): commits that break references are blocked.
 

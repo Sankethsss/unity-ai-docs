@@ -1691,7 +1691,42 @@ def load_checks(root, section, old_path=None):
     return out
 
 
+def committed_checks(root, section, rev):   # the same section as it was in a commit
+    try:
+        r = subprocess.run(["git", "-C", root, "show", f"{rev}:./.ai/checks.json"], capture_output=True)
+        return (json.loads(r.stdout.decode("utf-8")).get(section) or {}) if r.returncode == 0 else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def live_checks(root, section, now, base):
+    """`now` without the decisions that `base` already has: those were made for an earlier change. A field, method or
+    asset can come back, or the change was never made, and the old answer must not hide what happens to it now.
+    "at" tells a decision that was made again (decide()) from the old one."""
+    if not any(now.values()): return now
+    was = committed_checks(root, section, base)
+    at, was_at = now.get("at", {}), was.get("at", {})
+    old = lambda k: at.get(k) == was_at.get(k)
+    out = {}
+    for name, v in now.items():
+        w = was.get(name) or ({} if isinstance(v, dict) else [])
+        if name == "at": out[name] = v
+        elif isinstance(v, dict): out[name] = {k: x for k, x in v.items() if not (k in w and w[k] == x and old(k))}
+        else: out[name] = [k for k in v if not (k in w and old(k))]
+    return out
+
+
+def decide(root, section, state, key):
+    """Call when a decision about `key` is made: if the last commit has one for it already, note that this one is new."""
+    was = committed_checks(root, section, "HEAD")
+    if any(key in (v or ()) for name, v in was.items() if name != "at"):
+        r = subprocess.run(["git", "-C", root, "rev-parse", "--short=10", "HEAD"], capture_output=True, text=True)
+        state.setdefault("at", {})[key] = r.stdout.strip()
+
+
 def save_checks(root, section, data):
+    at = {k: v for k, v in (data.pop("at", None) or {}).items() if any(k in v2 for v2 in data.values())}
+    if at: data["at"] = at
     p = checks_path(root)
     try: j = json.load(open(p, encoding="utf-8"))
     except (OSError, ValueError): j = {}

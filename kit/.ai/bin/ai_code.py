@@ -158,7 +158,8 @@ def editor_uses(text, symbols, decl):
 
 
 def build_checks(st, staged, code, accepted, moves):
-    """-> (problems, notes): Editor code this change brings into the game."""
+    """-> (problems, notes): Editor code this change brings into the game. `accepted` has earlier decisions too: a script
+    that no build includes stays that way."""
     todo = [p for p, c in st.items() if p.endswith(".cs") and c in "AM" and not S.third_party(p) and p not in accepted and in_game(p)]
     problems, symbols = [], None
     for p in sorted(todo):

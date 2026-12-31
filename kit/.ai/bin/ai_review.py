@@ -802,7 +802,7 @@ def convert_fields(args):
     if args:
         print("Usage: bash .ai/bin/ai-log.sh fields convert   (every field whose type changed since the last commit; leave one out with\n"
               "       guard accept '<Class.field:NewType>')"); return 2
-    st = S.changes(False); S.accepted_now().clear(); S.accepted_now().update(S.guard_state().get("accept", []))
+    st = S.changes(False); S.accepted_now().clear(); S.accepted_now().update(S.live_guard_state().get("accept", []))
     changed, where, key, D, found, unread = changed_types(st, False, S.project_files, lambda: S.code_index(S.project_files()))
     if not changed: print("No serialized field changed its type since the last commit."); return 0
     C, text, jobs, left, zero = Converter(D), {}, {}, [], F.is_zero

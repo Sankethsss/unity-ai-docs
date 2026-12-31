@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp, class_ref, rename_fields, rewrite_strings  # noqa: E402
+from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, live_checks, decide, save_checks, repo_stamp, upgrades, job_stamp, class_ref, rename_fields, rewrite_strings  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -493,7 +493,7 @@ def analyse():
                                     "its saved values when it saves a scene or prefab. Keep serialized fields outside #if if you can")
     old_cls, old_enums, old_where = load_classes(cs, base_file)
     new_cls, new_enums, _ = load_classes(cs, target_file)
-    state = load_state()
+    state = live_checks(ROOT, "fields", load_state(), BASE)   # decisions made for this change
     found_cls = dict(new_cls)
     def inherited(c, seen=()):   # fields the class gets from its base classes in the new code (moving a field up keeps its values)
         out, b = [], c.get("base")
@@ -665,11 +665,11 @@ def migrations_dir(): return os.path.join(ROOT, ".ai", ".state", "migrations")
 
 def load_state():   # renames and drops: .ai/checks.json (committed), and the older .ai/.state/fields.json
     s = load_checks(ROOT, "fields", state_path())
-    return {"renames": s.get("renames", {}), "drops": s.get("drops", [])}
+    return {"renames": s.get("renames", {}), "drops": s.get("drops", []), "at": s.get("at", {})}
 
 
 def save_state(s):
-    save_checks(ROOT, "fields", {"renames": s.get("renames", {}), "drops": s.get("drops", [])})
+    save_checks(ROOT, "fields", {"renames": s.get("renames", {}), "drops": s.get("drops", []), "at": s.get("at", {})})
     try: os.remove(state_path())   # merged into .ai/checks.json
     except OSError: pass
 
@@ -1024,6 +1024,7 @@ def main():
             if len(args) < 3 or "." not in args[2]: sys.exit("usage: fields drop <Class.field>")
             if args[2] not in st["drops"]: st["drops"].append(args[2])
             st["renames"].pop(args[2], None)
+        decide(ROOT, "fields", st, args[2])
         save_state(st)
         print(f"Noted: {args[2]} " + (f"was renamed to {args[3]}." if cmd == "rename" else "can be dropped."))
         if cmd == "drop": return

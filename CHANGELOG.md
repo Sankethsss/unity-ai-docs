@@ -6,6 +6,13 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.32.1 (2026-12-31)
+
+- **Fixed: an old decision hid a later change, and saved values could be lost.** `fields drop`, `fields rename`, `calls rename` and `guard accept` are kept in `.ai/checks.json`, and nothing ended them. If a field had been dropped once and was still there (or came back), renaming it later said "Nothing to move", and the commit passed without its saved values. The same went for a deleted asset or a removed method that was accepted before. A decision now holds only for the change it was made for: those already in the last commit (in CI: in the branch's base) are ignored, and the kit asks again. Making the same decision again works. Accepting a script with Editor code that no build includes still lasts.
+- Projects need no change: old entries in `.ai/checks.json` simply stop counting.
+
+---
+
 ## 0.32.0 (2026-12-31)
 
 A leaner kit: checks were timed and counted on 96 real commits, and what cost more than it gave is gone.

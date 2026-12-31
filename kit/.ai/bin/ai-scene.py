@@ -20,7 +20,7 @@ import os, re, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ai_unity_reader import (addr_entries, addr_label_table, tag_manager, BUILTIN_TAGS, uxml_names, loc_tables, graph_members, input_actions, input_names, input_message, PLAYER_INPUT_BEHAVIORS, write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, KNOWN_PACKAGE_SCRIPTS, deleted_assets, clip_bindings, rebind_clip_text, packages_known as all_packages_known, read_objects, guid_of, is_pptr, asset_index, scan_index, rewrite_strings, qualified_classes, class_ref, GitFiles, BUILTIN_GUID,
-                              REMAPPED_GUIDS, OLD_UI, load_checks, save_checks, repo_stamp, upgrades, job_stamp,
+                              REMAPPED_GUIDS, OLD_UI, load_checks, live_checks, decide, save_checks, repo_stamp, upgrades, job_stamp,
                               file_sha1)
 
 
@@ -2397,11 +2397,15 @@ def guard_state_path(): return os.path.join(ROOT, ".ai", ".state", "guard.json")
 
 def guard_state():   # accepted breaks and renames: .ai/checks.json (committed), and the older .ai/.state/guard.json
     s = load_checks(ROOT, "guard", guard_state_path())
-    return {"accept": s.get("accept", []), "renames": s.get("renames", {})}
+    return {"accept": s.get("accept", []), "renames": s.get("renames", {}), "at": s.get("at", {})}
+
+
+def live_guard_state():   # only what was decided for the change being checked
+    return live_checks(ROOT, "guard", guard_state(), BASE)
 
 
 def save_guard_state(st):
-    save_checks(ROOT, "guard", {"accept": st.get("accept", []), "renames": st.get("renames", {})})
+    save_checks(ROOT, "guard", {"accept": st.get("accept", []), "renames": st.get("renames", {}), "at": st.get("at", {})})
     try: os.remove(guard_state_path())   # merged into .ai/checks.json
     except OSError: pass
 
@@ -2614,7 +2618,7 @@ def analyse_guard(staged=False):
     if git_out("rev-parse", "--verify", "-q", BASE) is None: return problems, notes, waiting, renames
     st = changes(staged)
     if not st: return problems, notes, waiting, renames
-    gstate = guard_state()
+    gstate = live_guard_state()
     accepted = set(gstate.get("accept", []))
     # only deleted files, changed .meta files and changed scripts can break references: skip the project scan otherwise
     need_scan = any(c == "D" or p.endswith(".meta") or (c == "M" and p.endswith(".cs")) for p, c in st.items())
@@ -2944,7 +2948,7 @@ def analyse_guard(staged=False):
             if "all" not in moved: moved["all"] = review()._moves(st, staged)
             return moved["all"]
         K = later()
-        for problems_, notes_ in (K.build_checks(st, staged, code_now, accepted, moves), K.empty_checks(st, staged, every_file, code_now, accepted)):
+        for problems_, notes_ in (K.build_checks(st, staged, code_now, set(guard_state()["accept"]), moves), K.empty_checks(st, staged, every_file, code_now, accepted)):
             problems += problems_; notes += notes_
 
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
@@ -3168,8 +3172,9 @@ def guard(args):
         st = guard_state()
         for x in rest[1:]:
             if x not in st.setdefault("accept", []): st["accept"].append(x)
+            decide(ROOT, "guard", st, x)
         save_guard_state(st)
-        print("Accepted: " + ", ".join(f"`{x}`" for x in rest[1:]) + ". The guard won't report them again."); return 0
+        print("Accepted: " + ", ".join(f"`{x}`" for x in rest[1:]) + ". The guard won't report them for this change."); return 0
     problems, notes, waiting, renames = analyse_guard(staged)
     print("ACTION" if problems else ("UNITY" if waiting else "OK"))
     for p in problems: print("- " + p)
@@ -3184,7 +3189,7 @@ def guard(args):
 def calls(args):
     st = guard_state()
     if args[:1] == ["rename"] and len(args) == 3 and re.fullmatch(r"\w+\.\w+", args[1]) and re.fullmatch(r"\w+", args[2]):
-        st.setdefault("renames", {})[args[1]] = args[2]; save_guard_state(st)
+        st.setdefault("renames", {})[args[1]] = args[2]; decide(ROOT, "guard", st, args[1]); save_guard_state(st)
         print(f"Noted: `{args[1]}` was renamed to `{args[2]}`. Now run `bash .ai/bin/ai-log.sh calls apply`."); return 0
     if args[:1] not in (["apply"], []):
         print("Usage: bash .ai/bin/ai-log.sh calls [apply | rename <Class.Old> <New>]"); return 2

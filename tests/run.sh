@@ -1632,6 +1632,73 @@ if ! skip; then
   has  "ci: renamed method buttons still call"       "$(cli "$Q" ci base)" "\`Menu.Open\` looks renamed to \`Show\`"
 fi
 
+section "decisions"
+if ! skip; then
+  # a decision (fields drop / rename, guard accept) holds for the change it was made for, not for a later one
+  P=$(new_project decisions); C="$P/Assets/Scripts/Cfg.cs"; S1="$P/Assets/Scenes/Cfg.unity"
+  cfg() { printf 'using UnityEngine;\npublic class Cfg : MonoBehaviour { %s }\n' "$1" > "$C"; }
+  com() { ( cd "$P" && git add -A && git commit -q --no-verify -m "$1" ); }
+  fc() { cli "$P" fields check | head -n1; }
+  scene_fixture "$P"; cfg "public int a = 1; public int b = 2;"
+  printf 'fileFormatVersion: 2\nguid: 77770000777700007777000077770000\n' > "$C.meta"
+  printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: 77770000777700007777000077770000, type: 3}\n  a: 4\n  b: 9\n' > "$S1"
+  install_kit "$P"; com kit; ( cd "$P" && git branch base )
+  cfg "public int b = 2;"
+  equals "removing a field with saved values: asked"  "$(fc)" "ACTION"
+  cli "$P" fields drop Cfg.a >/dev/null
+  equals "dropped: accepted for this change"          "$(fc)" "OK"
+  hasnt "...and stored without extra data"            "$(cat "$P/.ai/checks.json")" '"at"'
+  # the decision is committed, but the field stays (or comes back)
+  cfg "public int a = 1; public int b = 2;"; com "drop decision"
+  equals "nothing removed: OK"                        "$(fc)" "OK"
+  cfg "public int start = 1; public int b = 2;"
+  equals "an old drop doesn't hide a later rename"    "$(fc)" "ACTION"
+  cli "$P" fields apply >/dev/null
+  has  "...whose value is moved"                      "$(cat "$S1")" "  start: 4"
+  ( cd "$P" && git checkout -q -- Assets )
+  cfg "public int b = 2;"
+  equals "an old drop doesn't cover a later removal"  "$(fc)" "ACTION"
+  cli "$P" fields drop Cfg.a >/dev/null
+  equals "...dropping it again does"                  "$(fc)" "OK"
+  equals "...the drop is listed once"                 "$(grep -cE '"Cfg\.a",?$' "$P/.ai/checks.json")" "1"
+  com "remove a"
+  equals "CI over the branch respects it"             "$(python3 "$P/.ai/bin/ai-fields.py" "$P" check --base base | head -n1)" "OK"
+  # an old explicit rename
+  ( cd "$P" && git reset -q --hard base )
+  cfg "public int x = 1; public int y = 2;"
+  cli "$P" fields rename Cfg.a y >/dev/null; cli "$P" fields rename Cfg.b x >/dev/null
+  has  "an explicit rename is followed"               "$(cat "$S1")" "  y: 4"
+  ( cd "$P" && git checkout -q -- Assets ); com "rename decision"
+  cfg "public int x = 1; public int y = 2;"
+  has  "an old rename isn't followed later"           "$(cli "$P" fields check)" "It may be renamed to one of"
+  cli "$P" fields rename Cfg.a x >/dev/null; cli "$P" fields rename Cfg.b y >/dev/null
+  has  "...a new one is"                              "$(cat "$S1")" "  x: 4"
+  has  "...also with the same name as before"         "$(cat "$S1")" "  y: 9"
+  # guard accept
+  ( cd "$P" && git reset -q --hard base )
+  gone() { ( cd "$P" && git rm -q Assets/Prefabs/Popup.prefab Assets/Prefabs/Popup.prefab.meta ); }
+  gone; cli "$P" guard accept Assets/Prefabs/Popup.prefab >/dev/null
+  equals "guard accept: accepted for this change"     "$(cli "$P" guard | head -n1)" "OK"
+  com "delete popup"
+  equals "...committed: OK"                           "$(cli "$P" guard | head -n1)" "OK"
+  equals "...and for CI over the branch"              "$(cli "$P" guard --base base | head -n1)" "OK"
+  ( cd "$P" && git checkout -q base -- Assets/Prefabs ); com "popup is back"; gone
+  has  "an old accept doesn't cover a later deletion" "$(cli "$P" guard)" "\`Assets/Prefabs/Popup.prefab\` was deleted but is still used"
+  cli "$P" guard accept Assets/Prefabs/Popup.prefab >/dev/null
+  equals "...accepting it again does"                 "$(cli "$P" guard | head -n1)" "OK"
+  # an old `calls rename` doesn't point a later rename at the wrong method
+  ( cd "$P" && git reset -q --hard base )
+  cli "$P" calls rename Menu.Open Nowhere >/dev/null; com "old calls rename"
+  sed -i.bak 's/public void Open(string s)/public void Show(string s)/' "$P/Assets/Scripts/Menu.cs" && rm "$P/Assets/Scripts/Menu.cs.bak"
+  has  "an old calls rename isn't followed later"     "$(cli "$P" guard)" "\`Menu.Open\` looks renamed to \`Show\`"
+  # Editor code in a script no build includes stays accepted
+  ( cd "$P" && git reset -q --hard base )
+  tool() { printf 'using UnityEngine;\npublic class DevTool : MonoBehaviour { void A() { UnityEditor.AssetDatabase.Refresh(); %s } }\n' "$1" > "$P/Assets/Scripts/DevTool.cs"; printf 'fileFormatVersion: 2\nguid: 66660000666600006666000066660000\n' > "$P/Assets/Scripts/DevTool.cs.meta"; }
+  tool ""; cli "$P" guard accept Assets/Scripts/DevTool.cs >/dev/null; com tool
+  tool "UnityEditor.EditorUtility.ClearProgressBar();"
+  hasnt "a script no build includes stays accepted"   "$(cli "$P" guard)" "uses the Unity Editor"
+fi
+
 section "factsmerge"
 if ! skip; then
   P=$(new_project factsmerge); scene_fixture "$P"; install_kit "$P"; ( cd "$P" && git add -A && git commit -qm kit )
