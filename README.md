@@ -126,7 +126,7 @@ bash .ai/bin/ai-log.sh verify      # are this working tree's changes logged? exi
 bash .ai/bin/ai-log.sh fields      # serialized fields renamed/removed since the last commit: what happens to their saved values
 ```
 ```bash
-bash .ai/bin/ai-log.sh fields apply   # move saved values to renamed fields (text files now, binary ones via Unity)
+bash .ai/bin/ai-log.sh fields apply   # move saved values to renamed fields (binary files too)
 ```
 ```bash
 bash .ai/bin/ai-log.sh fields convert                # carry saved values over to a field's new type (float to int, int to string, ...)
@@ -294,7 +294,7 @@ The session summary shows one line, e.g. `Map coverage: 96% (scripts 119/122, pr
 When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), `ai-fields.py` finds the values saved for it in project scenes, prefabs and `.asset` files (text and binary, components of that script and its subclasses, and prefab-instance overrides):
 - **Moved into a base class** (same name and type): kept, since Unity keeps the value. Moved and renamed counts as a rename.
 - **Nothing saved, or every saved value equals the field's default** (from its initializer: numbers, strings, bools, enums, `Vector2/3/4`, `Color`, `Quaternion`, empty lists): the field just goes.
-- **Renamed** (one removed and one added field of the same type in the class, or said with `fields rename`): `fields apply` moves the values to the new name. Text files are rewritten at once (overrides too). Binary files are queued in `.ai/.state/migrations/` and the bridge applies them in the Editor once the new code compiles, then logs it in the changelog. **Saved values equal to the old default are left out, so they take the new default**, and those files are re-saved so the new value is written into them. Customized values keep their value. No attribute is added to the code.
+- **Renamed** (one removed and one added field of the same type in the class, or said with `fields rename`): `fields apply` moves the values to the new name. Text and binary files are changed at once, overrides too: in a binary file only the field's name changes, so it keeps its values and its Unity version. A binary file where a component has to take a new default, or that can't be rewritten safely, is queued in `.ai/.state/migrations/`: the bridge changes it in the Editor once the new code compiles, then logs it in the changelog. **Saved values equal to the old default are left out, so they take the new default**, and those files are re-saved so the new value is written into them. Customized values keep their value. No attribute is added to the code.
 - **Removed and set somewhere**: reported until it's said to be a rename (`fields rename`) or that the values can go (`fields drop`).
 
 **A field that changed its type:** `fields convert` writes the saved values the new type would lose: numbers to the nearest whole number, numbers and text into each other, enum members to and from their names, a single value into a list, colors and vectors by position, and a GameObject reference to its component of the new type (and back). Lists, `[Serializable]` classes and prefab overrides are included. Simple values in text files are written at once; the rest is queued for the Unity Editor, which waits until the field has its new type. What can't be converted (`"abc"` to a number, a number too large for the type) is listed and left alone.
@@ -328,7 +328,8 @@ bash tests/run.sh          # everything (about 30 s); needs git, python3; the te
 bash tests/run.sh check    # only sections whose name contains "check"
 ```
 ```bash
-UNITY=/path/to/Unity bash tests/unity/bridge-jobs.sh   # the bridge's job queue in a real Editor, in a throwaway project (a few minutes)
+UNITY=/path/to/Unity bash tests/unity/bridge-jobs.sh     # the bridge's job queue in a real Editor, in a throwaway project (a few minutes)
+UNITY=/path/to/Unity bash tests/unity/field-renames.sh   # that Unity reads every value of fields renamed in binary files
 ```
 400 checks over install/upgrade/uninstall, the session summary, every Stop-hook case, fail-safes, lint, coverage, the pre-commit check (incl. subfolder repos and existing hooks), the facts generator (text and binary scenes), archiving, split-map, the `log` command, scene-field values, missing scripts and broken references, serialized-field renames and removals (text files, overrides, pre-commit), the Unity bridge integration (compile errors, heartbeat, opt-out), scene outlines and `refs` (prefab instances, button calls, subclasses, animation events, Build Settings), the guard (`.meta` problems, deleted assets in use, renamed methods still called, `calls apply`, `fix-guid`), queued `edit`s, changelog merges, Windows and symlinked paths, projects without git, the benchmark runner (with a fake `claude`), and every other agent: install for all tools, the Cursor, Gemini and Antigravity hook adapters (run with the exact commands from their settings), `brief`/`verify`, and the `commit-msg` policies. Run it before every change.
 
@@ -343,7 +344,7 @@ UNITY=/path/to/Unity bash tests/unity/bridge-jobs.sh   # the bridge's job queue 
 - "Possibly out of date" uses git commit times, so it needs git and only sees committed changes. Broad two-level folders (like `Assets/Scripts/`) are ignored, and so are commits that also add a changelog entry (whoever logged them was asked to fix the map if needed).
 - Compile errors are checked only while the Unity Editor is open with the bridge; a project opened with errors already in it shows them after the next compile.
 - Build Settings in binary form are read by a byte-layout heuristic; the facts file says so and asks to confirm in the Editor.
-- When the bridge saves a binary scene or prefab last saved by an older Unity (for `calls apply`, field migrations or `edit`), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. `edit` refuses such a file unless you add `--allow-upgrade`; `calls apply` and `fields apply` (which must update it) name the files that will be upgraded. The bridge names any new file; commit both. Text scenes don't record the Unity version, so they aren't checked.
+- When the bridge saves a binary scene or prefab last saved by an older Unity (for `edit`, `fields convert`, or a file `fields apply` or `calls apply` left to it), Unity upgrades the file (it can grow a lot) and may create a `<Scene>Settings.lighting` asset, exactly as when a person saves it. `edit` refuses such a file unless you add `--allow-upgrade`; the others (which must update it) name the files that will be upgraded. The bridge names any new file; commit both. Text scenes don't record the Unity version, so they aren't checked.
 
 ## Measuring whether it helps (the R&D part)
 `bench/` runs the comparison automatically in real Claude Code sessions: see `bench/README.md`. `BENCHMARK.md` has manual runs with subagents on one project. The latest (kit v0.25.1, Sonnet 5.6, 3 runs per task) used 27% fewer tokens with the docs, nearly all of it saved on the large planning task, and both sides got full marks on a blind rubric. It is too small to generalise from.

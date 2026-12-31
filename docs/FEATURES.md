@@ -6,7 +6,7 @@ Every feature in the kit, grouped by the problem it solves. For each one: what i
 
 ## At a glance
 
-**Core, on by default:** everything except what's listed as optional. **Needs the Unity Editor open:** scene edits (13) and the bridge (15); the binary-file parts of call renames (12) and field renames (14) wait for it. **Optional setup:** the CI check (22) and the tools beyond Claude Code (18).
+**Core, on by default:** everything except what's listed as optional. **Needs the Unity Editor open:** scene edits (13) and the bridge (15); binary files that call renames (12) and field renames (14) can't change themselves wait for it. **Optional setup:** the CI check (22) and the tools beyond Claude Code (18).
 
 **Shared memory** (1–6): the map, the changelog, and keeping them current
 
@@ -241,7 +241,7 @@ A guid that nothing uses can change without breaking anything, so a lost or chan
 
 **Writing files safely:** `anims apply`, `calls apply`, `fields apply` and `fix-guid` write each file to a temporary file and swap it in, so a failure (full disk, a killed process) leaves the asset whole; they name what was already updated, and running them again finishes the job (a temporary file left by a killed run is removed then, and the guard ignores it meanwhile). They refuse read-only files. The Unity bridge saves only the files a job changes (Unity 2021.2 and later), never other assets with unsaved changes.
 
-`calls apply` renames the saved calls in text files at once, and in binary scenes, prefabs and animation clips through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
+`calls apply` renames the saved calls at once, in text files and in binary scenes and prefabs; a file it can't rewrite safely goes through the Unity Editor once the new code compiles. Calls that were already broken before the change are shown as notes, not blocks: on the test project it found three menu buttons calling `Settings.Close` and `Settings.OpenStore`, which no longer exist.
 
 **Missing scripts:** `fix-guid` with no arguments lists every missing script and the script that declares the fields it saved, with the command to repoint them (`fix-guid <missing guid> <script>`), which works in text and binary files.
 
@@ -258,7 +258,7 @@ Agents can't safely edit binary scenes, and hand-written YAML wiring breaks easi
 When a `public` or `[SerializeField]` field disappears from a class (compared with the last commit), the kit finds the values saved for it in scenes, prefabs and `.asset` files (text and binary, subclasses, prefab-instance overrides) and decides:
 - **Moved into a base class** (same name and type): kept, since Unity keeps the value.
 - **Saved nowhere, or only with its default value:** it can just go.
-- **Renamed** (detected, or said with `fields rename`): `fields apply` moves the values to the new name. Text files are rewritten at once; binary files are finished by the Unity Editor bridge. **Values equal to the old default take the new default**, and those files are re-saved to show it. Customized values keep their value.
+- **Renamed** (detected, or said with `fields rename`): `fields apply` moves the values to the new name. Text and binary files are changed at once (in a binary file only the name changes, so old scenes aren't rewritten); a binary file where a component takes a new default, or that can't be rewritten safely, is finished by the Unity Editor bridge. **Values equal to the old default take the new default**, and those files are re-saved to show it. Customized values keep their value.
 - **Removed but set somewhere:** reported until it's declared a rename or `fields drop`ped.
 
 No attribute is ever added to the code. The Stop hook, `verify` and the pre-commit check block until the values have moved and are staged. Not covered yet: fields of nested `[Serializable]` classes, and `AnimationCurve`, `Gradient` and `[SerializeReference]` values.

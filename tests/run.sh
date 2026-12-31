@@ -4384,6 +4384,7 @@ if ! skip; then
   has  "...the scenes to retest"                        "$out" '- [ ] `Assets/Scenes/Level1.unity`: `Turret.prefab` on '
   has  "...what changed in the prefab"                  "$out" 'renamed from `Turret`'
   equals "...the fold is closed"                        "$(printf '%s' "$out" | tail -1)" "</details>"
+  equals "...--base works too, as in scene-diff"        "$(cli "$P" pr-summary --base main 2>&1)" "$out"
   has  "...an unknown base says so"                     "$(cli "$P" pr-summary nope 2>&1)" "base 'nope' not found"
   # files Unity saved in binary, before and after its bridge wrote the converted values
   P=$(new_project convertbin); mkdir -p "$P/Assets/Prefabs"; FX="$HERE/fixtures/binary/unity/convert"
@@ -4487,6 +4488,94 @@ for d, _, fs in os.walk(sys.argv[2]):
 print("ok" if n > 25 and not bad else f"{bad} of {n} differ")
 EOF
 )" "ok"
+fi
+
+section "binaryfields"   # fields apply in binary files, without Unity (that Unity reads the result: tests/unity/field-renames.sh)
+if ! skip; then
+  P=$(new_project binaryfields); mkdir -p "$P/Assets/Prefabs"; FX="$HERE/fixtures/binary/unity/convert"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  back() { ( cd "$P" && git checkout -q -- Assets .ai/AI_CHANGELOG.md && git clean -qfd Assets && rm -rf .ai/.state/migrations .ai/checks.json ); }
+  queue() { ls "$P"/.ai/.state/migrations/*.json 2>/dev/null | wc -l | tr -d ' '; }
+  T="$P/Assets/Scripts/Turret.cs"; F1="$P/Assets/Prefabs/Turret.prefab"; F2="$P/Assets/Scenes/Main.unity"
+  cp "$FX/before-Turret.prefab" "$F1"; m Assets/Prefabs/Turret.prefab d54d47cda2e504fcda08668f36a27cf1; cp "$FX/before-Main.unity" "$F2"; m Assets/Scenes/Main.unity c0000000000000000000000000000009
+  printf 'using UnityEngine;\npublic class Turret : MonoBehaviour {\n  public float speed;\n  public int count;\n  public string label;\n  public int[] nums;\n}\n' > "$T"; m Assets/Scripts/Turret.cs 5acb875e118d74f80a0f3e790418e03b
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  cat > "$P/../fieldcheck.py" <<'EOF'
+# fieldcheck.py <kit bin> <before> <after> <old> <new>: "same" when only the field's name differs, in components and overrides
+import re, sys; sys.path.insert(0, sys.argv[1]); import ai_unity_reader as R
+a, b = (R.objects(open(p, "rb").read()) for p in sys.argv[2:4]); old, new = sys.argv[4:6]
+t = repr(a).replace(f"'{old}': ", f"'{new}': "); t = re.sub(r"'propertyPath': '%s(?=['.])" % old, f"'propertyPath': '{new}", t)
+print("same" if t == repr(b) and t != repr(a) else "different")
+EOF
+  only() { python3 -B "$P/../fieldcheck.py" "$ROOT/kit/.ai/bin" "$@"; }
+  for x in "speed velocityOfTheTurretWhenItTurnsLeft" "count n" "label size" "nums numbers"; do set -- $x   # longer (more room needed), shorter, a name in Unity's own table, a list
+    back; sub "$T" " $1;" " $2;"
+    has  "binary fields: $1 needs moving"               "$(cli "$P" fields 2>&1)" "\`Turret.$1\` was renamed to \`$2\`"
+    out="$(cli "$P" fields apply 2>&1)"
+    has  "...fields apply writes the prefab"            "$out" "Assets/Prefabs/Turret.prefab"
+    equals "...without Unity"                           "$(queue)" "0"
+    equals "...only the name changed in the prefab"     "$(only "$FX/before-Turret.prefab" "$F1" "$1" "$2")" "same"
+    [ "$1" = speed ] || [ "$1" = count ] && equals "...and in the scene, overrides too" "$(only "$FX/before-Main.unity" "$F2" "$1" "$2")" "same"
+    equals "...nothing is left to do"                   "$(cli "$P" fields 2>&1 | head -1)" "OK"
+    equals "...the file keeps its Unity version"        "$(head -c 80 "$F1" | grep -ac '2022.3.62f3')" "1"
+  done
+  # a component at the old default takes the new one, which only Unity can write; files without one are done here
+  back; sub "$T" " count;" " amount = 5;"; out="$(cli "$P" fields apply 2>&1)"
+  equals "a new default: the prefab is done here"       "$(only "$FX/before-Turret.prefab" "$F1" count amount)" "same"
+  equals "...the scene waits for Unity"                 "$(jq -c '[.reserialize, [.overrides[].to]]' "$P"/.ai/.state/migrations/*.json)" '[["Assets/Scenes/Main.unity"],["amount"]]'
+  equals "...and isn't touched"                         "$(cmp "$FX/before-Main.unity" "$F2" && echo same)" "same"
+  # a layout this doesn't understand
+  back; sub "$T" " speed;" " pace;"; printf 'x' >> "$F1"; before="$(cksum < "$F1")"; cli "$P" fields apply >/dev/null 2>&1
+  equals "an unusual file goes through Unity"           "$(jq -c '[.values[].file]' "$P"/.ai/.state/migrations/*.json)" '["Assets/Prefabs/Turret.prefab"]'
+  equals "...and isn't touched here"                    "$(cksum < "$F1")" "$before"
+  # another class with a field of that name, in the same file
+  back; cp "$HERE/fixtures/binary/unity/Arena.unity" "$P/Assets/Scenes/Arena.unity"; ( cd "$P" && git add -A && git commit -qm arena --no-verify ); sub "$T" " speed;" " pace;"; cli "$P" fields apply >/dev/null 2>&1
+  equals "another class's field stays"                  "$(cmp "$HERE/fixtures/binary/unity/Arena.unity" "$P/Assets/Scenes/Arena.unity" && echo same)" "same"
+  # every script in every binary fixture, also as the older format 17 (Unity 5.5 to 2019)
+  equals "every binary fixture: renamed and back, nothing else changes" "$(python3 -B - "$ROOT/kit/.ai/bin" "$HERE/fixtures/binary" <<'EOF'
+import os, struct, sys; sys.path.insert(0, sys.argv[1]); import ai_unity_reader as R
+def to17(b):   # a format 22 file without [SerializeReference] data, written as format 17
+    rows = []; res = R.parse(b, rows)
+    if not res or res[3]: return None
+    v, doff, lay = rows[-1]; e = "<" if res[2] else ">"; r = R.R(b, res[2]); r.p = 48; r.cstr(); r.p += 5
+    if v != 22: return None
+    out = bytearray(b[48:r.p + 4]); n = r.u("i")
+    for t in range(n):
+        p = r.p; r.p = lay.trees[t]; out += b[p:r.p]; k, sl = r.u("i"), r.u("i"); out += struct.pack(e + "ii", k, sl)
+        for i in range(k): out += b[r.p:r.p + 24]; r.p += 32
+        out += b[r.p:r.p + sl]; r.p += sl; d = r.u("i"); r.p += 4 * d
+    n = r.u("i"); out += struct.pack(e + "i", n)
+    for _ in range(n):
+        r.align(); out += bytes(-(len(out) + 20) % 4); out += struct.pack(e + "q", r.u("q")) + struct.pack(e + "I", r.u("q")) + b[r.p:r.p + 8]; r.p += 8
+    n = r.u("i"); out += struct.pack(e + "i", n)
+    for _ in range(n): out += struct.pack(e + "i", r.u("i")); r.align(); out += bytes(-(len(out) + 20) % 4); out += struct.pack(e + "q", r.u("q"))
+    p = r.p; n = r.u("i")
+    for _ in range(n): r.cstr(); r.p += 20; r.cstr()
+    out += b[p:r.p] + b"\0"; at = -(-max(4096, len(out) + 20) // 16) * 16
+    f = struct.pack(">IIII", len(out), at + len(b) - doff, 17, at) + b[16:17] + bytes(3) + out
+    return bytes(f + bytes(at - len(f)) + b[doff:])
+n = old = 0; bad = []
+for d, _, fs in os.walk(sys.argv[2]):
+    for f in fs:
+        b = open(os.path.join(d, f), "rb").read()
+        if len(b) < 49 or b[:1] in b"%fB#" or not R.parse(b): continue
+        for x in (b, to17(b)):
+            if not x: continue
+            ext, objs = R.objects(x); seen = set()
+            for pid, cid, _, v in objs:
+                g = ext[v["m_Script"]["m_FileID"] - 1] if cid == 114 and v and v["m_Script"]["m_FileID"] > 0 else None
+                own = [k for k in v if not k.startswith("m_")] if g and g not in seen else []
+                if not own: continue
+                seen.add(g); y = R.rename_fields(x, {g}, {own[0]: "zz"}); z = y and R.rename_fields(y, {g}, {"zz": own[0]}); n += 1; old += x is not b
+                w = R.rename_fields(x, {g}, {own[-1]: "aNameThatIsLongerThanTheRoomThatIsLeft" * 120})
+                if not y or y == x or repr(R.objects(z)) != repr((ext, objs)) or not w or len(w) <= len(x): bad.append((f, own[0]))
+print("ok" if n > 25 and old > 10 and not bad else (n, old, bad[:5]))
+EOF
+)" "ok"
+  # files Unity adds beside a scene when it upgrades it
+  back; write_map "$P"; printf 'x' > "$P/Assets/Scenes/MainSettings.lighting"; m Assets/Scenes/MainSettings.lighting c0000000000000000000000000000012; printf 'public class Fresh { }\n' > "$P/Assets/Scripts/Fresh.cs"; m Assets/Scripts/Fresh.cs c0000000000000000000000000000013
+  cli "$P" log "Settings" "Assets/Scenes/MainSettings.lighting - added by Unity" "Assets/Scripts/Fresh.cs - new" >/dev/null 2>&1; out="$(cli "$P" verify 2>&1)"
+  has  "a new script is noted as not in the map"        "$out" "  - Assets/Scripts/Fresh.cs"
+  hasnt "...a scene's lighting settings aren't"         "$out" "  - Assets/Scenes/MainSettings.lighting"
 fi
 
 section "samename"   # two classes of one name in different namespaces; jobs that couldn't be finished (the bridge side: tests/unity/)

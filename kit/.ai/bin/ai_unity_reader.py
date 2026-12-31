@@ -43,6 +43,14 @@ class R:
         s.p = (s.p + 3) & ~3
 
 
+class Layout(R):   # a file's metadata, remembering where its type trees start and where it is padded to 4 bytes (for rename_fields)
+    def __init__(s, b, le=False):
+        super().__init__(b, le); s.trees, s.aligned = [], []
+
+    def align(s):
+        p = s.p; super().align(); s.aligned.append((p, s.p))
+
+
 # ---------------------------------------------------------------- writing project files safely
 WRITTEN = []   # project files written by this run, in order (named when a later write fails)
 
@@ -289,8 +297,8 @@ def guid_hex(b):
 def parse(data, rows=None):
     """-> (externals [guid hex], objects [(pathID, classID, tree, bytes)], little-endian, {[SerializeReference]
     class: its type tree} or None) or None. Type trees are shared between files: don't change them.
-    rows: a list that gets (path ID, where the object table holds the start, start, size) of every object, and then
-    (format version, where the objects' data begins)."""
+    rows: a list that gets (path ID, where the object table holds the start, start, size, index of its type) of every
+    object, and then (format version, where the objects' data begins, the metadata's Layout)."""
     h = R(data)
     msize, fsize, v, doff = h.u("I"), h.u("I"), h.u("I"), h.u("I")
     if v < 15 or v > 23: return None
@@ -298,7 +306,8 @@ def parse(data, rows=None):
     h.p = 20
     if v >= 22:
         msize, fsize, doff = h.u("I"), h.u("q"), h.u("q"); h.u("q")
-    r = R(data, le); r.p = h.p
+    r = R(data, le) if rows is None else Layout(data, le)
+    r.p = h.p
     r.cstr(); r.u("i"); has_tree = r.u("?")
     if not has_tree: return None
     types = []
@@ -308,6 +317,7 @@ def parse(data, rows=None):
         if v >= 17: r.u("h")
         if (v < 16 and cid < 0) or (v >= 16 and cid == 114): r.p += 16
         r.p += 16
+        if rows is not None: r.trees.append(r.p)
         tree = _read_tree(r, v)
         if v >= 21: k = r.u("i"); r.p += 4 * k
         types.append((cid, tree))
@@ -319,13 +329,14 @@ def parse(data, rows=None):
         if v < 17:
             cid = r.u("H"); r.u("h")
             if v >= 15: r.u("B")
-            tree = next((t for c, t in types if c == ti), None)
+            ti = next((n for n, (c, t) in enumerate(types) if c == ti), None)
+            tree = types[ti][1] if ti is not None else None
         else:
             cid, tree = types[ti]
-        if rows is not None: rows.append((pid, at, start, size))
+        if rows is not None: rows.append((pid, at, start, size, ti))
         if tree is not None:
             objs.append((pid, cid, tree, data[doff + start: doff + start + size]))
-    if rows is not None: rows.append((v, doff))
+    if rows is not None: rows.append((v, doff, r))
     for _ in range(r.u("i")):
         r.u("i"); r.align(); r.u("q")
     ext = []
@@ -366,19 +377,19 @@ def _rebuild(data, rows, le, new):
     """The file with some objects' bytes replaced ({path ID: bytes}), or None if its layout isn't one this understands.
     Only the objects' places and sizes and the file's length change; the type information stays as it is."""
     e = "<" if le else ">"
-    (v, doff), rows = rows[-1], sorted(rows[:-1], key=lambda x: x[2])
+    (v, doff, _), rows = rows[-1], sorted(rows[:-1], key=lambda x: x[2])
     if not rows or len({pid for pid, *_ in rows}) != len(rows): return None
     size_at = (24, ">q") if v >= 22 else (4, ">I")
     if struct.unpack_from(size_at[1], data, size_at[0])[0] != len(data): return None
     for step in (16, 8, 4):   # objects start at multiples of this (it depends on the Unity version)
         end = 0
-        for _, _, start, size in rows:
+        for _, _, start, size, _ in rows:
             if start != -(-end // step) * step: break
             end = start + size
         else: break
     else: return None
     head, body, end = bytearray(data[:doff]), bytearray(), 0
-    for pid, at, start, size in rows:
+    for pid, at, start, size, _ in rows:
         gap = data[doff + end:doff + start]
         if any(gap): return None   # something this doesn't know lies between two objects
         end = start + size
@@ -429,6 +440,102 @@ def rewrite_strings(data, pick):
             return v
         for (pid, cid, typ, v), (pid2, cid2, typ2, v2) in zip(vals, back[1]):
             if (pid, cid, typ) != (pid2, cid2, typ2) or repr(want(v, todo.get(pid, {}))) != repr(v2): return None
+        return done
+    except (ValueError, IndexError, KeyError, struct.error, RecursionError):
+        return None
+
+
+def _rename_in_tree(data, at, v, e, renames):
+    """One type tree with some of the type's own fields renamed ({old: new}) -> (its new bytes, where it ended)."""
+    rec = 32 if v >= 19 else 24
+    n, sl = struct.unpack_from(e + "ii", data, at)
+    begin = at + 8 + n * rec
+    table, buf = bytearray(data[at + 8:begin]), data[begin:begin + sl]
+    for old, new in renames.items():
+        rows = range(0, n * rec, rec)
+        offs = {i + k: struct.unpack_from(e + "I", table, i + k)[0] for i in rows for k in (4, 8)}   # type names, field names
+        for i in rows:
+            if table[i + 2] != 1 or _name(buf, offs[i + 8]) != old: continue   # level 1: a field of the script itself
+            o, common = offs[i + 8], next((c for c, s in COMMON_NAMES.items() if s == new), None)
+            if common is not None: struct.pack_into(e + "I", table, i + 8, common | 0x80000000)
+            elif o & 0x80000000 or sum(x == o for x in offs.values()) > 1:   # others use this text too: add a new one
+                struct.pack_into(e + "I", table, i + 8, len(buf)); buf += new.encode("utf-8") + b"\0"
+            else:
+                end = buf.index(b"\0", o); t = new.encode("utf-8")
+                buf = buf[:o] + t + buf[end:]
+                for w, x in offs.items():
+                    if not x & 0x80000000 and x > o: struct.pack_into(e + "I", table, w, x + len(t) - (end - o))
+            break
+    return struct.pack(e + "ii", n, len(buf)) + bytes(table) + buf, begin + sl
+
+
+def _new_metadata(data, layout, v, doff, e, trees):
+    """The file with some type trees replaced ({index of the type: bytes, where the old one ended}). Everything after them
+    in the metadata moves, and the objects' data only when the room before it isn't enough."""
+    head = 48 if v >= 22 else 20
+    msize = struct.unpack_from(">I", data, 20 if v >= 22 else 0)[0]
+    end = head + msize
+    if end > doff or any(data[end:doff]): return None
+    cuts = sorted([(p, q, None) for p, q in layout.aligned] + [(layout.trees[t], q, b) for t, (b, q) in trees.items()])
+    out, last = bytearray(data[:head]), head
+    for p, q, new in cuts:
+        if p < last or q > end: return None
+        out += data[last:p]
+        if new is None:
+            if any(data[p:q]): return None
+            out += bytes(-len(out) % 4)
+        else: out += new
+        last = q
+    out += data[last:end]
+    size = len(out) - head
+    at = doff if len(out) <= doff else doff + -(-(len(out) - doff) // 16) * 16
+    out += bytes(at - len(out)) + data[doff:]
+    if v >= 22: struct.pack_into(">Iqq", out, 20, size, len(out), at)
+    else: struct.pack_into(">II", out, 0, size, len(out)); struct.pack_into(">I", out, 12, at)
+    return bytes(out)
+
+
+def rename_fields(data, guids, renames):
+    """Rename fields of the scripts with these guids in a binary scene, prefab or asset, by changing the names in the
+    file's own description of them: the values, and the Unity version it was saved with, stay as they are. -> the new
+    file, the same data when it has none of those fields, or None when it can't be done safely (as rewrite_strings())."""
+    rows = []
+    try:
+        res = parse(data, rows)
+        if not res: return None
+        ext, objs, le, refs = res
+        v, doff, layout = rows[-1]
+        e, kind = "<" if le else ">", {pid: ti for pid, _, _, _, ti in rows[:-1]}
+        vals = []
+        for pid, cid, tree, b in objs:
+            rd = R(b, le); rd.refs = refs
+            try: vals.append((pid, cid, tree.type, read_value(rd, tree)))
+            except Exception: vals.append((pid, cid, tree.type, None))
+        mine, others = {}, set()
+        for (pid, cid, tree, _), (_, _, _, val) in zip(objs, vals):
+            if cid != 114: continue
+            ms = val.get("m_Script") if val else None
+            f = ms.get("m_FileID", 0) if ms else 0
+            if ms and 0 < f <= len(ext) and ext[f - 1] in guids: mine[kind[pid]] = tree
+            else: others.add(kind[pid])
+        todo = {}
+        for ti, tree in mine.items():
+            names = [k.name for k in tree.kids]
+            ren = {o: n for o, n in renames.items() if o in names}
+            if not ren: continue
+            if ti in others or any(n in names for n in ren.values()) or len(set(names)) != len(names): return None
+            todo[ti] = ren
+        if not todo: return data
+        same = {ti: _rename_in_tree(data, layout.trees[ti], v, e, {}) for ti in todo}
+        if _new_metadata(data, layout, v, doff, e, same) != data: return None
+        done = _new_metadata(data, layout, v, doff, e, {ti: _rename_in_tree(data, layout.trees[ti], v, e, ren) for ti, ren in todo.items()})
+        back = objects(done) if done else None
+        if not back or back[0] != ext or len(back[1]) != len(vals): return None
+        for (pid, cid, typ, val), (pid2, cid2, typ2, val2) in zip(vals, back[1]):
+            ren = todo.get(kind[pid])
+            if ren and val is None: return None
+            if ren: val = {ren.get(k, k): x for k, x in val.items()}
+            if (pid, cid, typ) != (pid2, cid2, typ2) or repr(val) != repr(val2): return None
         return done
     except (ValueError, IndexError, KeyError, struct.error, RecursionError):
         return None

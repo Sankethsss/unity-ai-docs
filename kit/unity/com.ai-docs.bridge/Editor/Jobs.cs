@@ -289,6 +289,7 @@ namespace AiDocs.Bridge
         internal static List<string> RewriteNotes(Snapshot before)
         {
             var notes = new List<string>();
+            var upgraded = new List<string>(); var from = new SortedSet<string>(StringComparer.Ordinal); string to = null;
             foreach (var kv in before.bytes)
             {
                 byte[] after;
@@ -297,14 +298,17 @@ namespace AiDocs.Bridge
                 if (b.Length > 0 && b[0] != (byte)'%')
                 {
                     string v0 = BinaryVersion(b), v1 = BinaryVersion(after);
-                    if (v0 != null && v1 != null && v0 != v1)
-                        notes.Add("Unity upgraded `" + kv.Key + "` from " + v0 + " to " + v1 + " when it saved it: the whole file was rewritten, so its diff is large");
+                    if (v0 != null && v1 != null && v0 != v1) { upgraded.Add(kv.Key); from.Add(v0); to = v1; }
                     continue;
                 }
                 int total, changed = ChangedLines(b, after, out total);
                 if (changed > 200 && changed > total / 5)
                     notes.Add("Unity rewrote " + changed + " of " + total + " lines of `" + kv.Key + "` when it saved it (a format upgrade, not just the change); its diff is large");
             }
+            if (upgraded.Count == 1)
+                notes.Add("Unity upgraded `" + upgraded[0] + "` from " + from.Min + " to " + to + " when it saved it: the whole file was rewritten, so its diff is large");
+            else if (upgraded.Count > 1)   // one line, however many files
+                notes.Add("Unity upgraded " + upgraded.Count + " files (from " + string.Join(", ", from.ToArray()) + ") to " + to + " when it saved them: they were rewritten whole, so their diff is large");
             return notes;
         }
 

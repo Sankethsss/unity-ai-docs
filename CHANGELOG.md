@@ -6,6 +6,16 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.29.0 (2026-12-30)
+
+- **`fields apply` renames fields in binary scenes, prefabs and assets itself,** without the Unity Editor. A binary file describes its own layout, field names included, so only the name changes there (and in prefab overrides): the values and the Unity version stay as they are, and old scenes are no longer rewritten whole for a rename. A file is written only if rebuilding it unchanged gives the same bytes and the result reads back with nothing else changed. Still done by Unity: files where a component takes a new default value, files a queued job already changes, layouts the kit doesn't understand, and `fields convert`.
+- New: `tests/unity/field-renames.sh` checks in a real Editor that every kind of field keeps its value (run with 2022.3 and 6000.0).
+- `verify` no longer suggests adding a scene's lighting settings and baked lighting files to the map.
+- A Unity job that upgrades several files says so in one line, not one per file.
+- `pr-summary` accepts `--base <branch>`, as `scene-diff` and `impact` do.
+
+---
+
 ## 0.28.2 (2026-12-30)
 
 Fixes for the queue of jobs the Unity Editor applies, from a review. Each was reproduced in Unity first.

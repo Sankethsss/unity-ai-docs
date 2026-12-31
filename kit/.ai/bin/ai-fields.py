@@ -9,8 +9,8 @@ Usage: python3 ai-fields.py <project root> check [--staged]    what needs doing 
 Compares the C# at HEAD with the working copy (with --staged: the index). For each serialized field that is gone:
   - nothing saved, or every saved value equals the field's default: fine, it can just go;
   - renamed (a new field of the same type in the same class, or `rename`): the saved values move to the new name.
-    Text (YAML) files are rewritten here. Binary files are queued in .ai/.state/migrations/ and the Unity Editor
-    bridge applies them. Values equal to the old default are left out, so they take the new default. No
+    Text (YAML) files are rewritten here, and so are binary files: only the field's name changes in them. Those that
+    can't be changed safely are queued in .ai/.state/migrations/ and the Unity Editor bridge applies them. Values equal to the old default are left out, so they take the new default. No
     [FormerlySerializedAs] is needed;
   - removed and set somewhere: reported until it is renamed or dropped with the commands above.
 """
@@ -18,7 +18,7 @@ import json, math, os, re, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp, class_ref  # noqa: E402
+from ai_unity_reader import write_atomic, WriteFailed, write_failed_message, is_third_party, to_utf8, read_code, clip_bindings, rebind_clip_text, objects, guid_hex, BUILTIN_GUID, GitFiles, load_checks, save_checks, repo_stamp, upgrades, job_stamp, class_ref, rename_fields, rewrite_strings  # noqa: E402
 
 
 def _one_line_errors(kind, err, tb):
@@ -920,6 +920,9 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
     for p, ren in by_file.items():
         if rewrite_text(p, ren): out.append(p)
     reserialize = sorted({p for p, pid, v in r["defaults"]}) if default_changed else []
+    direct = rename_binary(r, binary, ov_bin, set(reserialize))
+    out += direct
+    binary, ov_bin = [x for x in binary if x[0] not in direct], [x for x in ov_bin if x[0] not in direct]
     if binary or ov_bin or reserialize:
         mig = {"version": 1, "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                "summary": f"{key} → {r['to']}",
@@ -938,6 +941,34 @@ def apply_rename(r, text, binary, ov_text, ov_bin):
                             "`<Scene>Settings.lighting` asset); say so in your changelog entry: " + ", ".join(olds))
         out.append(f".ai/.state/migrations/{name} (for Unity: {len(binary) + len(ov_bin)} value(s) in binary files"
                    + (f", {len(reserialize)} file(s) to re-save with the new default" if reserialize else "") + ")")
+    return out
+
+
+def rename_binary(r, values, overrides, new_default):
+    """Rename the field in binary files here, by changing its name in the file (the values and the Unity version stay as
+    they are) -> the files done. The others are left to the Unity Editor: files where some component must take a new
+    default, that a queued job already changes, or whose bytes can't be rebuilt safely."""
+    out, queued = [], {f for m in map(migration_info, pending_migrations()) for f in m.get("hashes") or {}}
+    for p in sorted({x[0] for x in values} | {x[0] for x in overrides}):
+        if p in new_default or p in queued: continue
+        data = target_file(p)
+        want = {pid: v for q, pid, v, _ in values if q == p}
+        new = rename_fields(data, set(r["guids"]), {r["field"]: r["to"]})   # (the same data when only overrides name the field)
+        if not new: continue
+        if want:
+            sv = Saved(new, set(r["guids"]))
+            if not all(f and equal_saved(x, v, r["field"], r["to"]) for pid, v in want.items() for f, x in [sv.value(pid, r["to"])]): continue
+        paths = {(g, tid, a) for q, g, tid, a, _, _ in overrides if q == p}
+        if paths:
+            def pick(ext, objs):
+                for pid, cid, _, v in objs:
+                    for m in ((v or {}).get("m_Modification") or {}).get("m_Modifications") or [] if cid == 1001 else []:
+                        t = m.get("target") or {}; f = t.get("m_FileID", 0); a = m.get("propertyPath")
+                        if 0 < f <= len(ext) and (ext[f - 1], t.get("m_PathID"), str(a)) in paths:
+                            yield pid, a, r["to"] + a[len(r["field"]):]
+            new = rewrite_strings(new, pick)
+        if not new or new == data: continue
+        write_atomic(os.path.join(ROOT, p), new, ROOT); out.append(p)
     return out
 
 

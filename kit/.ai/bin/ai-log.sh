@@ -989,10 +989,10 @@ evaluate_now() {
     if [ -n "$NEWTEXT" ]; then case "$NEWTEXT" in *"$base"*) ;; *) missing+=("$f") ;; esac; fi
     if [ -e "$ROOT/$f" ]; then
       if [ -n "$FF_OK" ]; then
-        in_map "$f" || case "$FF_NEW" in *$'\n'"$f"$'\n'*) unmapped+=("$f") ;; esac
+        in_map "$f" || is_lighting "$f" || case "$FF_NEW" in *$'\n'"$f"$'\n'*) unmapped+=("$f") ;; esac
         e=""; case "$FF_EOL" in *$'\n'"$f	"*) e="${FF_EOL#*$'\n'"$f	"}"; e="${e%%$'\n'*}" ;; esac
       else
-        in_map "$f" || ! is_new_file "$f" || unmapped+=("$f")
+        in_map "$f" || is_lighting "$f" || ! is_new_file "$f" || unmapped+=("$f")
         e="$(eol_changed "$f")"
       fi
       [ -n "$e" ] && eol+=("$f ($e)")
@@ -1285,6 +1285,11 @@ $(printf '%s\n' "$out" | sed 's/^/  - /')")
     if [ -n "$gh" ]; then echo "::error title=ai-docs::$(printf '%s' "$f" | head -n1)"; fi
     printf '\n%s\n' "$f"
   done
+  return 1
+}
+
+is_lighting() {  # settings and baked data that belong to a scene and aren't listed in the map
+  case "$1" in *.lighting|*/LightingData.asset|*/Lightmap-*|*/ReflectionProbe-*) return 0 ;; esac
   return 1
 }
 
@@ -1783,6 +1788,7 @@ warm)
   ;;
 
 pr-summary)   # Markdown for a pull request: the scenes to retest and what changed inside scenes and prefabs
+  if [ "${2:-}" = "--base" ]; then shift; fi   # as in scene-diff and impact
   pr_summary "${2:-}" || exit 1
   ;;
 
