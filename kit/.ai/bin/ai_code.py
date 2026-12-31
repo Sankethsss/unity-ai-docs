@@ -1,7 +1,6 @@
 """Mistakes in code that compiles in the Unity Editor but fails later. Used by ai-scene.py (S below is that module):
 
   build_checks    (part of the guard) code for the Unity Editor in scripts that go into the game: the player build fails
-  message_checks  (part of the guard) Unity messages (OnTriggerEnter2D, Update, ...) with parameters Unity doesn't accept
   empty_checks    (part of the guard) new Inspector references that are empty on saved objects while the code needs them
   empty           `ai-log.sh empty [<folder | Class>] [--all]`: every such empty reference in the project
 """
@@ -186,58 +185,6 @@ def build_checks(st, staged, code, accepted, moves):
     return problems, []
 
 
-# ================================================================ Unity messages with the wrong parameters
-# Measured in 2022.3 and 6000.0: a message with a parameter type can also have no parameter; for the others Unity looks at the first
-# method of that name in the class. Reset(int) and OnMouseDown(int) are accepted, so they aren't here.
-PARAMS = {}   # message -> the parameter type Unity passes ("": none)
-for _names, _types in (
-        ("OnTriggerEnter OnTriggerStay OnTriggerExit", "Collider"), ("OnTriggerEnter2D OnTriggerStay2D OnTriggerExit2D", "Collider2D"),
-        ("OnCollisionEnter OnCollisionStay OnCollisionExit", "Collision"),
-        ("OnCollisionEnter2D OnCollisionStay2D OnCollisionExit2D", "Collision2D"),
-        ("OnApplicationPause OnApplicationFocus", "bool"),
-        ("Awake Start Update LateUpdate FixedUpdate OnEnable OnDisable OnDestroy OnGUI OnValidate", "")):
-    for _n in _names.split(): PARAMS[_n] = _types
-
-
-def signatures(text):   # {class: {message: [parameter types of each overload]}}
-    t, out = S.blank_strings(text), {}
-    for m in S.CLASS_DECL.finditer(t):
-        body = t[m.end() - 1:S.match_brace(t, m.end() - 1)]
-        depth, flat = 0, []   # only the class's own level: a call `Reset(x)` in a method isn't a method
-        for ch in body:
-            if ch == "{": depth += 1
-            flat.append(ch if depth == 1 or ch == "\n" else " ")
-            if ch == "}": depth -= 1
-        for mm in re.finditer(r"\b(?:void|IEnumerator|Task|UniTask|UniTaskVoid)\s+(\w+)\s*\(([^()]*)\)", "".join(flat)):
-            if mm.group(1) not in PARAMS: continue
-            ps = [re.sub(r"\[[^\]]*\]|=.*$", "", x).split() for x in mm.group(2).split(",") if x.strip()]
-            out.setdefault(m.group(1), {}).setdefault(mm.group(1), []).append(tuple(" ".join(x[:-1]).split(".")[-1] for x in ps))
-    return out
-
-
-def message_checks(st, staged, code, accepted):
-    problems = []
-    for p in sorted(p for p, c in st.items() if p.endswith(".cs") and c in "AM" and not S.third_party(p)):
-        now = signatures((S.target_file(p, staged) or b"").decode("utf-8", "replace"))
-        if not now: continue
-        was = signatures((S.head_file(p) or b"").decode("utf-8", "replace")) if st[p] == "M" else {}
-        for cls, ms in now.items():
-            for m, overloads in ms.items():
-                want = PARAMS[m]
-                right = [o for o in overloads if o == () or (want and o == (want,))]
-                if (right if want else overloads[0] == ()) or overloads == was.get(cls, {}).get(m) or f"{cls}.{m}" in accepted: continue
-                if not {"MonoBehaviour", "NetworkBehaviour"} & set(S.ancestry(cls, code()[2])): continue
-                has = ", ".join(overloads[0]); name = "paused" if want == "bool" else "other"
-                if right:
-                    problems.append(f"`{cls}.{m}({has})` in `{p}` comes before `{m}()`. Unity looks at the first `{m}` of a class only and logs an error: "
-                                    f"give this one another name, or put it after `{m}()`. If intended: `bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
-                    continue
-                problems.append(f"`{cls}.{m}({has})` in `{p}`: Unity calls `{m}` " + (f"with one `{want}`" if want else "without parameters")
-                                + ", so it ignores this method and only logs an error. " + (f"Use `{m}({want} {name})`" if want else f"Use `{m}()`")
-                                + f", or give it another name if your own code calls it. If intended: `bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
-    return problems, []
-
-
 # ================================================================ Inspector references that were never assigned
 UNITY_REFS = set("""GameObject Transform RectTransform Component Behaviour MonoBehaviour ScriptableObject Object Camera Light Animator Animation
 Rigidbody Rigidbody2D Collider Collider2D BoxCollider BoxCollider2D SphereCollider CapsuleCollider CapsuleCollider2D CircleCollider2D MeshCollider
@@ -342,11 +289,11 @@ class Empties:
         gs = {g for g, c in s.by_guid.items() if c in classes}
         return [f for f, sm in sorted(s.summ.items()) if not f.endswith(".meta") and not S.third_party(f) and not gs.isdisjoint(sm.get("g", ()))]
 
-    def of(s, doc, wanted=None, only=None):   # -> [(object id, class, field)]
+    def of(s, doc, wanted=None):   # -> [(object id, class, field)]
         out = []
         for pid in doc.order:
             cid, _, v = doc.obj[pid]
-            if cid != 114 or (only is not None and pid not in only) or doc.is_stub(pid): continue
+            if cid != 114 or doc.is_stub(pid): continue
             cls = s.by_guid.get(S.guid_of(v.get("m_Script") or {}, doc.ext))
             if not cls: continue
             for name, owner in s.code.all_fields(cls).items():
@@ -397,79 +344,35 @@ def _ref_fields(data):   # {(class, field)} a version of a script declares
     return out
 
 
-def empty_checks(st, staged, files_of, code, accepted, moves):
-    """-> (problems, notes): references this change leaves empty: a new field, a component that was added, or a value that got lost."""
+def empty_checks(st, staged, files_of, code, accepted):
+    """-> (problems, notes): new Inspector references that are empty on saved objects while the code needs them."""
     new, old = set(), set()   # over all changed scripts, so a class that moved to another file isn't new
     for p, c in st.items():
         if not p.endswith(".cs"): continue
         if c in "AM" and not S.third_party(p): new |= _ref_fields(S.target_file(p, staged))
         if c in "MD": old |= _ref_fields(S.head_file(p))
-    fresh = new - old
-    # components in changed files that are new, or lost a value: found by comparing the files, before any code is read
-    suspects = {}
-    for p, c in st.items():
-        if c not in "AM" or not p.endswith((".unity", ".prefab", ".asset")) or S.third_party(p): continue
-        before = p if c == "M" else moves().get(p)
-        now = _doc(p, S.target_file(p, staged)); was = _doc(before, S.head_file(before)) if before else None
-        if not now or (before and not was): continue
-        hits = set()
-        for pid in now.order:
-            cid, _, v = now.obj[pid]
-            if cid != 114 or now.is_stub(pid): continue
-            o = was.obj.get(pid, (0, 0, None))[2] if was else None
-            for k, x in v.items():
-                if k.startswith("m_") or not _no_ref(x) or x in (None, ""): continue
-                if o is None or (k in o and not _no_ref(o[k])): hits.add((pid, k))
-        if hits: suspects[p] = (now, hits)
-    if not fresh and not suspects: return [], []
+    if not new - old: return [], []
     src, decl, bases = code(); C = Code(src, decl, bases)
-    fresh = {(c, n) for c, n in fresh if n in C.fields(c) and f"{c}.{n}" not in accepted and C.needs(c, n)
+    fresh = {(c, n) for c, n in new - old if n in C.fields(c) and f"{c}.{n}" not in accepted and C.needs(c, n)
              and not any((c, o) in old for o in C.old_names.get((c, n), ()))}   # renamed with the attribute: as empty as it was before
-    if not fresh and not suspects: return [], []
+    if not fresh: return [], []
     for c, n in fresh:   # a value saved under a field that is gone: a rename, which `fields apply` moves
         C.old_names[(c, n)] = C.old_names.get((c, n), []) + [o for k, o in sorted(old - new) if k == c]
-    E, found, seen = Empties(C, files_of()), [], set()
-    def add(f, doc, rows):
-        for pid, cls, name in rows:
-            if (f, pid, name) not in seen: seen.add((f, pid, name)); found.append((f, doc, pid, cls, name))
-    if fresh:
-        classes = {k for c, _ in fresh for k in [c] + S.descendants(c, bases)}
-        for f in E.holders(classes):
-            doc = _doc(f, S.target_file(f, staged)) if f in st else S.Doc.load(f)
-            if doc: add(f, doc, E.of(doc, fresh))
-    for p, (doc, hits) in suspects.items():
-        rows = [(pid, cls, n) for pid, cls, n in E.of(doc, only={i for i, _ in hits}) if (pid, n) in hits]
-        keep = []
-        for pid, cls, n in rows:
-            owner = C.all_fields(cls)[n]
-            if (owner, n) in fresh or f"{owner}.{n}" in accepted or not C.needs(owner, n): continue
-            if not _usual(E, st, owner, n): keep.append((pid, cls, n))
-        add(p, doc, keep)
+    E, found = Empties(C, files_of()), []
+    for f in E.holders({k for c, _ in fresh for k in [c] + S.descendants(c, bases)}):
+        doc = _doc(f, S.target_file(f, staged)) if f in st else S.Doc.load(f)
+        if doc: found += [(f, doc, pid, cls, n) for pid, cls, n in E.of(doc, fresh)]
     rows, objects = _rows(E, found)
     out = []
     for (c, n), lines in sorted(rows.items()):
         f, i, line = C.needs(c, n); g = [t for t, _ in S.group(lines)]
-        what = (f"The new field `{c}.{n}` ({C.fields(c)[n]}) isn't assigned" if (c, n) in fresh else f"`{c}.{n}` ({C.fields(c)[n]}) is empty")
         cmd = _edit_line(objects[(c, n)], n)
-        text = (f"{what} on {len(lines)} saved object{'s' if len(lines) != 1 else ''}, and the code uses it without checking "
+        text = (f"The new field `{c}.{n}` ({C.fields(c)[n]}) isn't assigned on {len(lines)} saved object{'s' if len(lines) != 1 else ''}, and the code uses it without checking "
                 f"(`{f}:{i}`: `{S.short(line, 80)}`), so it fails when that runs:\n" + "\n".join(f"    - {t}" for t in g[:8])
                 + (f"\n    - …and {len(g) - 8} more" if len(g) > 8 else ""))
         out.append(text if staged else text + ("\n  Assign it" + (f": `{cmd}` (or an asset path as the value)" if cmd else " in the Inspector")
                    + f", get it in code, or check for null. If a person will assign it in the Inspector, tell them, and `bash .ai/bin/ai-log.sh guard accept {c}.{n}`."))
     return ([], out) if staged or S.BASE != "HEAD" else (out, [])   # a commit may come before the scene work: only a note there
-
-
-_usual_of = {}
-
-
-def _usual(E, st, owner, name):
-    """Was the field already empty on another object before this change? Then the game lives with it."""
-    if (owner, name) not in _usual_of:
-        _usual_of[(owner, name)] = False
-        for f in E.holders({k for k in [owner] + S.descendants(owner, E.code.bases)}):
-            doc = S.Doc.load(f) if f not in st else _doc(f, S.head_file(f)) if st[f] == "M" else None
-            if doc and E.of(doc, {(owner, name)}): _usual_of[(owner, name)] = True; break
-    return _usual_of[(owner, name)]
 
 
 def empty(args):

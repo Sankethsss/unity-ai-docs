@@ -2220,7 +2220,7 @@ def chain(doc, n):
 #   - methods renamed or removed while buttons (UnityEvents) or animation events still call them by name.
 # Output: first line OK, ACTION (must be fixed) or UNITY (waiting for the Unity Editor); then the problems; notes
 # (advice only) after a line "--- notes".
-import json, subprocess, time
+import json, subprocess, threading, time
 
 KEYWORDS = {"if", "for", "foreach", "while", "switch", "catch", "using", "lock", "return", "new", "nameof", "typeof",
             "sizeof", "default", "checked", "unchecked", "fixed", "base", "this", "else", "throw", "await", "get", "set"}
@@ -2411,13 +2411,15 @@ def changes(staged):
     index with staged)."""
     st = {}
     args = ["diff", "--name-status", "--no-renames", "--relative"] + (["--cached"] if staged else []) + [BASE, "--", "Assets", TAG_FILE]
+    untracked = []
+    side = threading.Thread(target=lambda: untracked.extend((git_out("ls-files", "--others", "--exclude-standard", "--", "Assets") or "").splitlines()))
+    if not staged: side.start()   # both list the whole of Assets/: at the same time
     out = git_out(*args) or ""
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2: st[parts[1]] = parts[0][0]
-    if not staged:
-        for f in (git_out("ls-files", "--others", "--exclude-standard", "--", "Assets") or "").splitlines():
-            st[f] = "A"
+    if not staged: side.join()
+    for f in untracked: st[f] = "A"
     return st
 
 
@@ -2608,6 +2610,7 @@ def guid_used(g, files):
 def analyse_guard(staged=False):
     """-> (problems [str], notes [str], waiting [str], renames [(cls, old, new, detected)], meta_fixes [paths])."""
     problems, notes, waiting, renames = [], [], [], []
+    harmless = []   # files with a new guid while nothing used the old one
     if git_out("rev-parse", "--verify", "-q", BASE) is None: return problems, notes, waiting, renames
     st = changes(staged)
     if not st: return problems, notes, waiting, renames
@@ -2638,7 +2641,7 @@ def analyse_guard(staged=False):
         cur = meta_guid_of(target_file(new + ".meta", staged))
         verb = "moved" if os.path.basename(old) == os.path.basename(new) else "renamed"
         if not guid_used(head_guid[old], files):   # nothing used the old guid: it may not even be the same file
-            notes.append(f"`{old}` looks {verb} to `{new}` without its .meta, so it has a new guid; nothing used the old one, so no reference breaks.")
+            harmless.append(new)
             continue
         problems.append(f"`{old}` was {verb} to `{new}` without its .meta file, so it " +
                         ("has no .meta yet: Unity will give it a new guid" if not cur else f"got a new guid (`{cur}` instead of `{head_guid[old]}`)") +
@@ -2657,10 +2660,13 @@ def analyse_guard(staged=False):
         elif c == "M" and asset in head_guid and asset not in accepted:
             cur = meta_guid_of(target_file(x, staged))
             if cur and cur != head_guid[asset] and not guid_used(head_guid[asset], files):
-                notes.append(f"The guid of `{asset}` changed (`{head_guid[asset]}` → `{cur}`); nothing used the old one, so no reference breaks.")
+                harmless.append(asset)
             elif cur and cur != head_guid[asset]:
                 problems.append(f"The guid of `{asset}` changed (`{head_guid[asset]}` → `{cur}`), so every scene, prefab and asset "
                                 f"that used it loses the reference. Fix: `bash .ai/bin/ai-log.sh fix-guid {asset}` (puts the old guid back).")
+    if harmless:
+        notes.append((f"`{harmless[0]}` has" if len(harmless) == 1 else f"{len(harmless)} files (`{harmless[0]}`, …) have")
+                     + " a new guid; nothing used the old one, so no reference breaks.")
     for a in sorted(added):
         if a in moved_from or not a.startswith("Assets/") or no_meta_inside(a): continue
         if staged:
@@ -2925,8 +2931,8 @@ def analyse_guard(staged=False):
         if not files: files = project_files()
         problems_, notes_ = names().player_checks(st, staged, files, code, accepted); problems += problems_; notes += notes_
 
-    # ---- code that fails later: Editor code in the game, messages Unity won't call, references nobody assigned
-    if any(c in "AM" and p.endswith((".cs", ".unity", ".prefab", ".asset")) and not third_party(p) for p, c in st.items()):
+    # ---- code that fails later: Editor code in the game, references nobody assigned
+    if any(c in "AM" and p.endswith(".cs") and not third_party(p) for p, c in st.items()):
         def every_file():
             nonlocal files
             if not files: files = project_files()
@@ -2938,8 +2944,7 @@ def analyse_guard(staged=False):
             if "all" not in moved: moved["all"] = review()._moves(st, staged)
             return moved["all"]
         K = later()
-        for problems_, notes_ in (K.build_checks(st, staged, code_now, accepted, moves), K.message_checks(st, staged, code_now, accepted),
-                                  K.empty_checks(st, staged, every_file, code_now, accepted, moves)):
+        for problems_, notes_ in (K.build_checks(st, staged, code_now, accepted, moves), K.empty_checks(st, staged, every_file, code_now, accepted)):
             problems += problems_; notes += notes_
 
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
@@ -3035,18 +3040,12 @@ def analyse_guard(staged=False):
                         problems.append(f"`{cls}.{m}` looks like a misspelt Unity message `{near[0]}`. Unity calls these by their exact "
                                         f"name, so `{m}` never runs. Rename it to `{near[0]}`, or if it's a normal method: "
                                         f"`bash .ai/bin/ai-log.sh guard accept {cls}.{m}`.")
-                for m in old_m.get(cls, {}):
-                    if m in MB_MESSAGES and m not in ms and f"{cls}.{m}" not in accepted:
-                        notes.append(f"`{cls}.{m}` is gone: Unity no longer calls it on `{cls}` components (fine if that's intended).")
 
     # ---- methods renamed or removed while saved data still calls them
     cs = [p for p, c in st.items() if c == "M" and p.endswith(".cs")]
     if cs:
         s_, d_, b_ = code()
-        now_methods = {}
-        for f, t in s_.items():
-            for c, ms in methods_of(t).items(): now_methods.setdefault(c, {}).update(ms)
-        declared_anywhere = {n for ms in now_methods.values() for n in ms}
+        now_methods, declared_anywhere = None, set()   # of every script: only worked out when a method is gone
         by_path = {pp: gg for gg, pp in idx.items()}
         data_changed = any(scannable(p) and not p.endswith(".meta") for p in st)   # saved calls may have changed too
         for f in sorted(cs):
@@ -3054,7 +3053,12 @@ def analyse_guard(staged=False):
             new = methods_of((target_file(f, staged) or b"").decode("utf-8", "replace"))
             for cls in new:
                 oms = old.get(cls, {})
-                if set(oms) == set(new[cls]) and not data_changed: continue   # nothing renamed or removed here
+                if not set(oms) - set(new[cls]) and not data_changed: continue   # nothing renamed or removed here
+                if now_methods is None:
+                    now_methods = {}
+                    for t in s_.values():
+                        for c, ms in methods_of(t).items(): now_methods.setdefault(c, {}).update(ms)
+                    declared_anywhere = {n for ms in now_methods.values() for n in ms}
                 inherited = set()
                 for a in ancestry(cls, b_): inherited |= set(now_methods.get(a, {}))
                 gone = [n for n in oms if n not in new[cls] and n not in inherited]

@@ -6,6 +6,18 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.32.0 (2026-12-31)
+
+A leaner kit: checks were timed and counted on 96 real commits, and what cost more than it gave is gone.
+
+- **Session start is much faster in projects with many scripts** (generating the facts: 5.5 s → 0.8 s with 900 scripts). After a script edit the Unity facts are generated again, and finding unused scripts searched every script once per class. Each script's words are now read once. The facts are the same.
+- **The guard is about 10% faster** when no method was renamed or removed (most edits): it no longer reads the methods of every script. Its two git listings run at the same time.
+- **Removed: Unity messages with the wrong parameters** (new in 0.31.0). It found nothing in those commits, and Unity logs this error itself. Misspelt messages, which Unity says nothing about, are still blocked.
+- **Removed: references that got lost, or are empty on a component that was just added** (new in 0.31.0). It compared whole scenes, and guessed which empty fields matter. `scene-diff` shows lost references and `empty` lists empty ones. New fields that nobody assigned are still blocked.
+- **Fewer notes:** files with a new guid that nothing used get one line together, not one each, and a removed `Start` or `Update` gets none.
+
+---
+
 ## 0.31.0 (2026-12-31)
 
 Three checks for code that compiles in the Unity Editor and fails later, and a command.

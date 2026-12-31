@@ -233,9 +233,8 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
 | A renamed method that code calls by name (`Invoke`, `InvokeRepeating`, `SendMessage`, `SendMessageUpwards`, `BroadcastMessage`, `StartCoroutine("…")`), directly or through a string constant | Change the strings (or use `nameof`) |
 | A misspelt Unity message (`Udpate`, `start`, `OnEnabled`): Unity never calls it | Fix the name, or `guard accept` if it's a normal method |
-| A Unity message with parameters Unity doesn't accept (`OnTriggerEnter2D(Collider c)`, `Update(float dt)`): Unity ignores it | Use the parameters the message names, or give your own method another name |
 | Editor code (`AssetDatabase`, `[MenuItem]`, `UnityEditor.SceneManagement`) in a script that goes into the game: the build fails | `#if UNITY_EDITOR` around it, or an `Editor` folder |
-| A new Inspector reference, or one on a new component, that is empty while the code uses it without checking; a reference that got lost (a note at commit time) | `edit ... set` (the message gives the command), get it in code, or check for null |
+| A new Inspector reference that isn't assigned on saved objects while the code uses it without checking (a note at commit time) | `edit ... set` (the message gives the command), get it in code, or check for null |
 | A GameObject renamed or moved while animation clips address it by path, including clips of the scenes and prefabs that nest its prefab | `anims apply` re-binds the clips (text clips with their path hashes; binary clips through the Unity Editor) |
 | A GameObject renamed while code `Find`s it by the old name, or a PlayMaker `FindChild` / `GetChild` action names it | Change the name in the code or the action |
 | A PlayMaker action class renamed or deleted while state machines use it | Rename it back, or replace the action in PlayMaker |

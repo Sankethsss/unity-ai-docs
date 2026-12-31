@@ -279,12 +279,18 @@ def is_mb(cls, seen=()):
     b = bases.get(cls, (None,))[0]
     if b in ("MonoBehaviour", "NetworkBehaviour"): return True
     return b in bases and b not in seen and is_mb(b, seen + (cls,))
-unattached, code_only = [], []
+unattached, code_only, candidates = [], [], []
 parents = {b for b, _ in bases.values()}   # base classes are "used" by their subclasses
 for cls, (_, p) in sorted(bases.items()):
     if os.path.basename(p)[:-3] != cls or not is_mb(cls) or cls in used_in or cls in parents:
         continue
-    others = [q for q, t in src.items() if q != p and re.search(r"\b%s\b" % re.escape(cls), t)]
+    candidates.append((cls, p))
+# which scripts name them: each script's words are read once (a search per class and script took seconds in a big project)
+names_, named_in = {c for c, _ in candidates}, {}
+for q, t in src.items() if names_ else ():
+    for c in names_.intersection(re.findall(r"\w+", t)): named_in.setdefault(c, []).append(q)
+for cls, p in candidates:
+    others = [q for q in named_in.get(cls, ()) if q != p]
     (code_only if others else unattached).append((p, others))
 
 # ---- scene families (Level1, Level2, ... -> "Level*")

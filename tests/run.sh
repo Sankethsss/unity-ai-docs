@@ -4818,7 +4818,7 @@ if ! skip; then
   equals "...nothing in the project changed"            "$(cd "$P" && git status --porcelain -- Assets ProjectSettings)" ""
 fi
 
-section "later"   # code that compiles in the Editor and fails later: Editor code in the game, wrong message parameters, empty references
+section "later"   # code that compiles in the Editor and fails later: Editor code in the game, empty references
 if ! skip; then
   P=$(new_project later); mkdir -p "$P/Assets/Editor" "$P/Assets/Lib/Editor" "$P/Assets/Tools" "$P/Assets/Prefabs"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
   back() { ( cd "$P" && git reset -q && git checkout -q -- Assets .ai ProjectSettings && git clean -qfd Assets && rm -rf .ai/.state .ai/checks.json ); }; g() { cli "$P" guard 2>&1; }; st() { g | head -1; }
@@ -4864,17 +4864,6 @@ EOF
   ( cd "$P" && git add -A && git commit -qm old --no-verify ); printf '// more\n' >> "$P/Assets/Lib/Editor/A.cs"; equals "what was there before isn't reported" "$(st)" "OK"
   ( cd "$P" && git reset -q --hard HEAD~1 )
 
-  # ---- Unity messages (what Unity accepts was measured with 2022.3 and 6000.0)
-  msg() { new Assets/Scripts/M.cs <<<"using UnityEngine; public class M : MonoBehaviour { $1 }"; g; }
-  has  "a 2D message with a 3D collider"                "$(msg 'void OnTriggerEnter2D(Collider c) { }')" 'Unity calls `OnTriggerEnter2D` with one `Collider2D`'
-  has  "Update with a parameter"                        "$(msg 'void Update(float dt) { }')" 'Unity calls `Update` without parameters'
-  has  "...before the right one"                        "$(msg 'void Update(float dt) { } void Update() { }')" 'comes before `Update()`'
-  has  "OnApplicationPause without a bool"              "$(msg 'void OnApplicationPause(int x) { }')" 'OnApplicationPause(bool paused)'
-  for s in 'void Update() { } void Update(float dt) { }' 'void OnTriggerEnter() { }' 'void OnTriggerEnter(UnityEngine.Collider c) { }' 'void Reset(int x) { }' 'void F() { Update(1); } void Update() { }'; do
-    equals "fine: $s"                                   "$(msg "$s" | head -1)" "OK"
-  done
-  new Assets/Scripts/M.cs <<<'public class M { void Update(float dt) { } }'; equals "fine: a class that isn't a component" "$(st)" "OK"
-
   # ---- references nobody assigned
   back; add() { every "$C" 'public Text title;' "public Text title; $1"; every "$C" 'void Buy() { }' "void Buy() { $2 }"; }
   add 'public GameObject panel;' 'panel.SetActive(true);'; out="$(g)"
@@ -4902,9 +4891,6 @@ EOF
   back; every "$C" 'title' 'heading'; hasnt "a rename is left to fields apply" "$(g)" 'ShopRoot` › Shop.heading'
   back; ( cd "$P" && mkdir -p Assets/Scripts/Ui && git mv Assets/Scripts/Shop.cs Assets/Scripts/Shop.cs.meta Assets/Scripts/Ui/ ); hasnt "a moved script has no new fields" "$(g)" "without checking"
   ( cd "$P" && git reset -q --hard )
-  back; every "$F" 'buy: {fileID: 500}' 'buy: {fileID: 0}'; has "a reference that got lost" "$(g)" '`Shop.buy` (Button) is empty on 1 saved object'
-  back; every "$F" 'title: {fileID: 501}' 'title: {fileID: 0}'; equals "...unless others were empty before" "$(st)" "OK"
-  back; obj 30 Second 'buy: {fileID: 0}' 'title: {fileID: 501}' >> "$L"; has "a new component with an empty reference" "$(g)" '`Second` › Shop.buy'
   back; printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &900\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 102, guid: ae000000000000000000000000000002, type: 3}\n      propertyPath: panel\n      value: \n      objectReference: {fileID: 77}\n  m_SourcePrefab: {fileID: 100100000, guid: ae000000000000000000000000000002, type: 3}\n' > "$P/Assets/Scenes/Inst.unity"; m Assets/Scenes/Inst.unity ae000000000000000000000000000006
   add 'public GameObject panel;' 'panel.SetActive(true);'; out="$(g)"; hasnt "a prefab whose instance sets it" "$out" 'ShopRoot` › Shop.panel'; has "...the other object still counts" "$out" 'on 1 saved object'
   back; out="$(cli "$P" empty 2>&1)"
