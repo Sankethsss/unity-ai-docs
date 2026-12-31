@@ -4103,8 +4103,13 @@ open(P + "Scenes/Level1.unity", "w").write("%YAML 1.1\n--- !u!1001 &50\nPrefabIn
 EOF
   install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify ); echo "$P"
 }
-sub() { python3 - "$1" "$2" "$3" <<'EOF'
+sub() { python3 - "$1" "$2" "$3" <<'EOF' || bad "edit not applied: $3"
 import sys; p, a, b = sys.argv[1:]; a, b = (x.replace("\\n", "\n") for x in (a, b)); s = open(p).read(); assert a in s, "not in file: " + a; open(p, "w").write(s.replace(a, b, 1))
+EOF
+}
+
+every() { python3 - "$1" "$2" "$3" <<'EOF' || bad "edit not applied: $3"
+import sys; p, a, b = sys.argv[1:]; s = open(p).read(); assert a in s, "not in file: " + a; open(p, "w").write(s.replace(a, b))
 EOF
 }
 
@@ -4620,6 +4625,197 @@ EOF
   cli "$P" jobs retry "$id" >/dev/null
   equals "...and a retry drops the old stamp"           "$(jq -c '.head' "$J")" "null"
   unset GIT_CEILING_DIRECTORIES
+fi
+
+section "shadernames"   # shader properties, keywords, kernels and shader names that code and materials use
+if ! skip; then
+  P=$(new_project shadernames); mkdir -p "$P/Assets/Art" "$P/Assets/Other"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  back() { ( cd "$P" && git checkout -q -- Assets && git clean -qfd Assets && rm -rf .ai/.state .ai/checks.json ); }; g() { cli "$P" guard 2>&1; }
+  cat > "$P/Assets/Art/Glow.shader" <<'EOF'
+Shader "Game/Glow" {
+  Properties {
+    _MainTex ("Texture", 2D) = "white" {}
+    [HDR] _Tone ("Tone", Color) = (1,1,1,1)
+    _Power ("Power (1-10)", Range(0, 10)) = 1
+    _Idle ("Idle", Float) = 0
+  }
+  SubShader { Pass { CGPROGRAM
+    #pragma multi_compile _ PULSE_ON // both
+    sampler2D _MainTex; float4 _Tone; float _Power, _Idle; float _Wave;
+    ENDCG } }
+}
+EOF
+  m Assets/Art/Glow.shader ab000000000000000000000000000001
+  mat() { printf '%%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: %s\n  m_Shader: {fileID: 4800000, guid: ab000000000000000000000000000001, type: 3}\n  m_SavedProperties:\n    serializedVersion: 3\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {fileID: 0}\n    m_Floats:\n    - _Power: %s\n    - _Idle: 0\n    m_Colors:\n    - _Tone: {r: %s, g: 1, b: 1, a: 1}\n' "$1" "$2" "$3" > "$P/Assets/Art/$1.mat"; m "Assets/Art/$1.mat" "ab0000000000000000000000000000$4"; }
+  mat Hot 7.5 1 02; mat Plain 1 1 03
+  printf '#pragma kernel Blend\n#pragma kernel Clear\nfloat speed;\nRWStructuredBuffer<float> Result;\n[numthreads(8,1,1)]\nvoid Blend (uint3 id : SV_DispatchThreadID) { float local; Result[id.x] = speed; }\n[numthreads(8,1,1)]\nvoid Clear (uint3 id : SV_DispatchThreadID) { }\n' > "$P/Assets/Art/Mix.compute"; m Assets/Art/Mix.compute ab000000000000000000000000000004
+  cat > "$P/Assets/Scripts/Fx.cs" <<'EOF'
+using UnityEngine;
+public class Fx : MonoBehaviour {
+  const string Tone = "_Tone";
+  static readonly int Wave = Shader.PropertyToID("_Wave");
+  public Material mat; public ComputeShader cs; public Animator anim;
+  void Start() {
+    mat.SetColor(Tone, Color.red);
+    mat.EnableKeyword("PULSE_ON");
+    var s = Shader.Find("Game/Glow");
+    cs.SetFloat("speed", 2f); cs.Dispatch(cs.FindKernel("Blend"), 1, 1, 1);
+    anim.SetFloat("speed", 1f);
+  }
+}
+EOF
+  m Assets/Scripts/Fx.cs ab000000000000000000000000000005
+  printf '%%YAML 1.1\n--- !u!74 &7400000\nAnimationClip:\n  m_Name: Pulse\n  m_FloatCurves:\n  - curve:\n      m_Curve: []\n    attribute: material._Power\n    path: \n    classID: 23\n    script: {fileID: 0}\n' > "$P/Assets/Art/Pulse.anim"; m Assets/Art/Pulse.anim ab000000000000000000000000000006
+  graph() { printf '{\n    "m_SGVersion": 3,\n    "m_Type": "UnityEditor.ShaderGraph.GraphData",\n    "m_Path": "Shader Graphs"\n}\n\n{\n    "m_Type": "UnityEditor.ShaderGraph.Internal.Vector1ShaderProperty",\n    "m_Name": "Fill",\n    "m_DefaultReferenceName": "%s",\n    "m_OverrideReferenceName": "",\n    "m_Value": 0.5,\n    "m_FloatType": 0\n}\n' "$1" > "$P/Assets/Art/Bar.shadergraph"; }
+  graph _Fill; m Assets/Art/Bar.shadergraph ab000000000000000000000000000007
+  printf 'public class BarView { UnityEngine.Material m; void Set() { m.SetFloat("_Fill", 1); } }\n' > "$P/Assets/Scripts/BarView.cs"; m Assets/Scripts/BarView.cs ab000000000000000000000000000008
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify ); SH="$P/Assets/Art/Glow.shader"
+  every "$SH" "_Tone" "_Tint2"; out="$(g)"
+  has  "a renamed shader property code sets"            "$out" 'The shader property `_Tone` in `Assets/Art/Glow.shader` was renamed to `_Tint2`'
+  has  "...found through a constant"                    "$out" 'Assets/Scripts/Fx.cs:7'
+  hasnt "...materials at the default lose nothing"      "$out" "Hot.mat"
+  cli "$P" guard accept "Assets/Art/Glow.shader:_Tone" >/dev/null
+  equals "...accepted"                                  "$(g | head -1)" "OK"
+  back; every "$SH" "_Power" "_Strength"; out="$(g)"
+  has  "a material's own value is lost by a rename"     "$out" '`Assets/Art/Hot.mat`: 7.5'
+  hasnt "...the one at the default isn't listed"        "$out" "Plain.mat"
+  has  "...a clip animates it"                          "$out" '`Assets/Art/Pulse.anim` animates it'
+  every "$P/Assets/Art/Hot.mat" "_Power" "_Strength"; every "$P/Assets/Art/Pulse.anim" "_Power" "_Strength"
+  equals "...renamed there too: nothing left"           "$(g | head -1)" "OK"
+  back; every "$SH" "_Idle" "_Rest"
+  equals "a property nobody uses can be renamed"        "$(g)" "OK"
+  back; every "$SH" " float _Wave;" ""; has "a uniform outside Properties" "$(g)" '`_Wave` in `Assets/Art/Glow.shader` was removed or renamed'
+  back; every "$SH" "PULSE_ON" "BEAT_ON"; has "a renamed keyword" "$(g)" 'The shader keyword `PULSE_ON`'
+  back; every "$SH" '"Game/Glow"' '"Game/Shine"'; has "a renamed shader that code finds by name" "$(g)" 'The shader name `Game/Glow` in `Assets/Art/Glow.shader` was renamed to `Game/Shine`'
+  back; every "$P/Assets/Art/Mix.compute" "Blend" "Mix"; has "a renamed compute kernel" "$(g)" 'The compute shader kernel `Blend`'
+  back; every "$P/Assets/Art/Mix.compute" "float local" "float other"; equals "a local variable of a kernel isn't a property" "$(g)" "OK"
+  back; graph _Amount; has "a renamed Shader Graph property" "$(g)" '`_Fill` in `Assets/Art/Bar.shadergraph` was renamed to `_Amount`'
+  cat > "$P/../oldgraph.py" <<'EOF'
+import sys, os; sys.path.insert(0, sys.argv[1]); import ai_names as N
+class S: stem = staticmethod(lambda p: os.path.splitext(os.path.basename(p))[0])
+N.S = S; q = chr(92) + '"'
+t = '{"m_SerializedProperties": [{"typeInfo": {"fullName": "UnityEditor.ShaderGraph.ColorShaderProperty"}, "JSONnodeData": "{' + chr(92) + 'n "m_DefaultReferenceName": "Color_1A", "m_OverrideReferenceName": "_Glow", "m_Value": {"r": 1.0, "g": 0.5} }"}], "m_Path": "FX"}'
+a, b = t.split('"JSONnodeData": "', 1); body, c = b.split('}"}', 1); t = a + '"JSONnodeData": "' + body.replace('"', q) + '}"}' + c
+r = N.shader_names(t.encode(), "Assets/Old.shadergraph"); print(r["property"], list(r["shader"]))
+EOF
+  out="$(python3 -B "$P/../oldgraph.py" "$ROOT/kit/.ai/bin" 2>&1)"; want="{'_Glow': ('Color', (1.0, 0.5))} ['FX/Old']"
+  equals "a Shader Graph from before version 10"        "$out" "$want"
+  back; mkdir -p "$P/Assets/Other"; ( cd "$P" && git mv Assets/Art/Glow.shader Assets/Other/Glow.shader && git mv Assets/Art/Glow.shader.meta Assets/Other/Glow.shader.meta ); out="$(g)"
+  equals "a moved shader is fine"                       "$out" "OK"
+  equals "...(it did move)"                             "$(cd "$P" && git status --porcelain -- Assets | grep -c '^R')" "2"
+  ( cd "$P" && git reset -q && git checkout -q -- Assets && git clean -qfd Assets )
+  mkdir -p "$P/Assets/Other"; sed 's#Game/Glow#Game/Copy#' "$SH" > "$P/Assets/Other/Copy.shader"; m Assets/Other/Copy.shader ab000000000000000000000000000009; every "$SH" "_Tone" "_Tint2"; out="$(g)"
+  equals "another shader has the name: a note"          "$(printf '%s' "$out" | head -1)" "OK"
+  has  "...that names it"                               "$out" '`Assets/Other/Copy.shader` still has it'
+  back; every "$P/Assets/Scripts/Fx.cs" 'mat.EnableKeyword' 'mat.SetFloat("_Pwer", 1); mat.SetFloat("_BaseColour", 1); mat.EnableKeyword'; out="$(g)"
+  has  "a misspelt property in new code"                "$out" '`_Pwer`, but no shader in the project has it; `_Power` exists'
+  hasnt "...a name like no other isn't mentioned"       "$out" "_BaseColour"
+  back; out="$(cli "$P" refs _Power 2>&1)"
+  has  "refs: a shader property"                        "$out" 'What uses `_Power` (shader property)'
+  has  "...with the materials that set it"              "$out" '`Assets/Art/Hot.mat`: 7.5'
+fi
+
+section "playerdata"   # names of data that players have on their devices
+if ! skip; then
+  P=$(new_project playerdata); mkdir -p "$P/Assets/Data"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  back() { ( cd "$P" && git checkout -q -- Assets .ai && git clean -qfd Assets && rm -rf .ai/.state .ai/checks.json ); }; g() { cli "$P" guard 2>&1; }
+  C="$P/Assets/Scripts/Save.cs"; D="$P/Assets/Scripts/SaveData.cs"; Q="$P/Assets/Scripts/Keys.cs"
+  printf 'public static class Keys { public const string Gems = "gems"; }\n' > "$Q"; m Assets/Scripts/Keys.cs ac000000000000000000000000000001
+  cat > "$C" <<'EOF'
+using System.IO; using UnityEngine;
+public class Save : MonoBehaviour {
+  int level;
+  void Store() {
+    PlayerPrefs.SetInt("coins", 5); PlayerPrefs.SetInt(Keys.Gems, 1);
+    PlayerPrefs.SetFloat($"best_{level}", 1f); PlayerPrefs.SetInt("star_" + level, 3);
+    // PlayerPrefs.SetInt("commented", 1);
+    File.WriteAllText(Path.Combine(Application.persistentDataPath, "save.json"), JsonUtility.ToJson(new SaveData()));
+  }
+  void Read() {
+    var c = PlayerPrefs.GetInt("coins", 0); var b = PlayerPrefs.GetFloat("best_" + level);
+    var d = Load<SaveData>(Application.persistentDataPath + "/save.json");
+  }
+  static T Load<T>(string path) { return JsonUtility.FromJson<T>(File.ReadAllText(path)); }
+}
+EOF
+  m Assets/Scripts/Save.cs ac000000000000000000000000000002
+  cat > "$D" <<'EOF'
+using System; using System.Collections.Generic; using UnityEngine;
+[Serializable] public class SaveData { public int gold, stars; public string playerName = "x"; [SerializeField] float seconds; public List<Item> items = new List<Item>(); [NonSerialized] public int cache; int hidden; public int Sum() { int gone = 1; return gone; } }
+[Serializable] public class Item { public string id; public int amount; }
+public class Runtime { public int hp; }
+EOF
+  m Assets/Scripts/SaveData.cs ac000000000000000000000000000003
+  printf '{"gold": 5, "items": []}\n' > "$P/Assets/Data/start.json"; m Assets/Data/start.json ac000000000000000000000000000004
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+  every "$C" '"coins"' '"money"'; out="$(g)"
+  equals "a renamed PlayerPrefs key blocks"             "$(printf '%s' "$out" | head -1)" "ACTION"
+  has  "...with both names"                             "$out" 'the PlayerPrefs key `coins` is gone from the code; `money` is new'
+  every "$C" 'void Read() {' 'void Read() { if (PlayerPrefs.HasKey("coins")) { Move("coins"); }'
+  equals "...unless the old one is still read"          "$(g)" "OK"
+  back; every "$C" '"coins"' '"money"'; cli "$P" guard accept "key:coins" >/dev/null; equals "...or it's accepted" "$(g)" "OK"
+  back; every "$C" '"coins"' '"money"'; printf '\nPLAYER_DATA=off\n' >> "$P/.ai/config"; equals "...or turned off" "$(g)" "OK"
+  back; every "$Q" '"gems"' '"diamonds"'; has "a key in a constant of another file" "$(g)" 'the PlayerPrefs key `gems` is gone from the code; `diamonds` is new'
+  back; every "$C" '"star_"' '"medal_"'; has "a key built at runtime" "$(g)" '`star_…` is gone from the code; `medal_…` is new'
+  back; every "$C" '$"best_{level}"' '"best_" + level.ToString()'; equals "the same key built another way" "$(g)" "OK"
+  back; every "$C" 'PlayerPrefs.SetInt("coins", 5)' 'PlayerPrefs.SetFloat("coins", 5)'; every "$C" 'PlayerPrefs.GetInt("coins", 0)' 'PlayerPrefs.GetFloat("coins", 0)'
+  has  "a key read as another type"                     "$(g)" '`coins` was saved with SetInt and is now read with GetFloat'
+  back; every "$C" 'save.json' 'progress.json'; has "a renamed save file" "$(g)" 'the save file `save.json` is gone from the code; `progress.json` is new'
+  back; every "$C" ' PlayerPrefs.SetInt("star_" + level, 3);' ''; out="$(g)"
+  equals "a removed key only gets a note"               "$(printf '%s' "$out" | head -1)" "OK"
+  has  "...a note"                                      "$out" '`star_…` is no longer used'
+  back; every "$D" 'gold, stars' 'cash, stars'; out="$(g)"
+  has  "a renamed field of a saved class (through Load<T>)" "$out" '`SaveData.gold` in `Assets/Scripts/SaveData.cs` was renamed to `cash`'
+  has  "...with the JSON files that have it"            "$out" '(also in `Assets/Data/start.json`)'
+  back; every "$D" 'float seconds' 'float time'; has "...a private [SerializeField] one" "$(g)" '`SaveData.seconds`'
+  back; every "$D" 'int amount' 'int count'; has "...of a class inside it" "$(g)" '`Item.amount` in `Assets/Scripts/SaveData.cs` was renamed to `count`'
+  back; every "$D" 'public int gold, stars' '[JsonProperty("gold")] public int cash; public int stars'; equals "...the saved name kept with an attribute" "$(g)" "OK"
+  back; every "$D" 'int hp' 'int health'; every "$D" 'int cache' 'int temp'; every "$D" 'int hidden' 'int secret'; every "$D" 'gone' 'left'; equals "fields that aren't saved" "$(g)" "OK"
+  back; every "$D" ' [SerializeField] float seconds;' ''; out="$(g)"; equals "a removed field doesn't block" "$(printf '%s' "$out" | head -1)" "OK"
+  has  "...and gets a note"                             "$out" '`SaveData.seconds` is gone'
+  back; has "refs: a PlayerPrefs key"                   "$(cli "$P" refs coins 2>&1)" 'What uses `coins` (PlayerPrefs key)'
+  has  "...one built at runtime"                        "$(cli "$P" refs 'best_{}' 2>&1)" 'saved as Float, read as Float'
+fi
+
+section "unused"   # assets and scripts the build doesn't reach
+if ! skip; then
+  P=$(new_project unused); mkdir -p "$P/Assets/Art/Icons" "$P/Assets/Resources" "$P/Assets/Editor" "$P/Assets/Plugins/Sdk" "$P/Assets/Bundled"; n=10
+  m() { n=$((n + 1)); printf 'fileFormatVersion: 2\nguid: ad0000000000000000000000000000%s\n%s' "$n" "${2:-}" > "$P/$1.meta"; G="ad0000000000000000000000000000$n"; }
+  pic() { head -c "${2:-2000}" /dev/zero > "$P/$1"; m "$1"; }
+  holds() { printf '%%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  m_Script: {fileID: 11500000, guid: %s, type: 3}\n' "$2" > "$P/$1"; shift 2; f="$P/$HOLD"; for x in "$@"; do printf '  pic%s: {fileID: 21300000, guid: %s, type: 3}\n' "${x#ad}" "$x" >> "$f"; done; }
+  pic Assets/Art/used.png; a=$G; pic Assets/Art/orphan.png 300000; pic Assets/Art/old.png; o=$G; pic Assets/Art/chain.png; c=$G; pic Assets/Art/named.png; pic Assets/Resources/loaded.png; pic Assets/Bundled/b.png
+  pic Assets/Plugins/Sdk/logo.png; pic Assets/Art/settings.png; s=$G; pic Assets/Art/Icons/i1.png; m Assets/Art/Icons; ic=$G; pic Assets/Art/atlased.png; at=$G
+  m Assets/Bundled "AssetImporter:
+  assetBundleName: extra
+"
+  HOLD=Assets/Scenes/Level1.unity; holds $HOLD 11111111111111111111111111111111 "$a" "$ic"; m $HOLD
+  HOLD=Assets/Scenes/Level2.unity; holds $HOLD 22222222222222222222222222222222 "$o"; m $HOLD
+  HOLD=Assets/Art/Dead.prefab; holds $HOLD 11111111111111111111111111111111 "$c"; m $HOLD
+  printf '%%YAML 1.1\n--- !u!687078895 &4343727234628468602\nSpriteAtlas:\n  m_EditorData:\n    packables:\n    - {fileID: 2800000, guid: %s, type: 3}\n' "$at" > "$P/Assets/Art/Ui.spriteatlas"; m Assets/Art/Ui.spriteatlas
+  printf '%%YAML 1.1\nPlayerSettings:\n  icon: {fileID: 2800000, guid: %s, type: 3}\n' "$s" > "$P/ProjectSettings/ProjectSettings.asset"
+  printf 'using UnityEngine;\npublic class Player : MonoBehaviour { Helper h; void A() { 5.Twice(); Open("named"); } void Open(string s) {} }\n' > "$P/Assets/Scripts/Player/Player.cs"
+  printf 'public class Helper { Mode m; }\n' > "$P/Assets/Scripts/Helper.cs"; m Assets/Scripts/Helper.cs; printf 'public enum Mode { A }\n' > "$P/Assets/Scripts/Mode.cs"; m Assets/Scripts/Mode.cs
+  printf 'public static class NumberTools { public static int Twice(this int x) { return x * 2; } }\n' > "$P/Assets/Scripts/NumberTools.cs"; m Assets/Scripts/NumberTools.cs
+  printf 'using UnityEngine;\nstatic class Boot { [RuntimeInitializeOnLoadMethod] static void Go() {} }\n' > "$P/Assets/Scripts/Boot.cs"; m Assets/Scripts/Boot.cs
+  printf 'class Tool { string s = "orphan"; }\n' > "$P/Assets/Editor/Tool.cs"; m Assets/Editor/Tool.cs
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify ); out="$(cli "$P" unused 2>&1)"
+  part() { printf '%s\n' "$out" | awk -v h="## $1" 'index($0, "## ") == 1 { on = index($0, h) == 1 } on'; }
+  has  "unused: says nothing was deleted"               "$out" "Nothing was deleted."
+  has  "...an image nothing uses, with its size"        "$(part "Nothing in the game")" '`Assets/Art/orphan.png`, 0.3 MB'
+  has  "...a script nothing uses"                       "$(part "Nothing in the game")" 'Assets/Scripts/Unused.cs'
+  has  "...one used only by another unused asset"       "$(part "Nothing in the game")" '`Assets/Art/chain.png`, 2 KB: only used by `Assets/Art/Dead.prefab`, unused too'
+  has  "...one that is only in an atlas"                "$(part "Nothing in the game")" 'packed in the atlas `Assets/Art/Ui.spriteatlas`'
+  has  "...one whose name code has in a string"         "$(part "A string in code")" '`Assets/Art/named.png`, 2 KB: `Assets/Scripts/Player/Player.cs`'
+  has  "...a scene that isn't in the build"             "$(part "Scenes that aren't")" 'Assets/Scenes/Level2.unity'
+  has  "...what only that scene uses"                   "$(part "Used only by scenes")" 'Assets/Art/old.png'
+  has  "...its script too"                              "$(part "Used only by scenes")" 'Assets/Scripts/Player/Enemy.cs'
+  for x in Art/used.png Resources/loaded.png Bundled/b.png Plugins/Sdk/logo.png Art/settings.png Art/Icons/i1.png Scripts/Player/Player.cs Scripts/Helper.cs Scripts/Mode.cs Scripts/NumberTools.cs Scripts/Boot.cs Editor/Tool.cs Scenes/Level1.unity; do
+    hasnt "...$x is used"                               "$out" "\`Assets/$x\`,"
+  done
+  has  "unused <folder>"                                "$(cli "$P" unused Assets/Scripts 2>&1)" 'files under `Assets/Scripts`'
+  hasnt "...only that folder"                           "$(cli "$P" unused Assets/Scripts 2>&1)" "orphan.png"
+  has  "unused with a wrong folder"                     "$(cli "$P" unused Assets/Nope 2>&1)" 'No folder `Assets/Nope`'
+  equals "...nothing in the project changed"            "$(cd "$P" && git status --porcelain -- Assets ProjectSettings)" ""
 fi
 
 # ---------------------------------------------------------------- summary

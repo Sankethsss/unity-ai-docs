@@ -29,6 +29,8 @@
 #                what changed inside scenes and prefabs (binary too): objects, components, values, button calls
 #   impact [--base <branch or commit>] [--staged] [--all]
 #                the scenes the change can affect, as a checklist to retest
+#   unused [<folder>] [--all]
+#                assets and scripts the build doesn't reach, with their size (nothing is deleted)
 #   guard [accept <path or Class.Method>]
 #                what the change broke (the Stop hook, verify and pre-commit run it): .meta files deleted or given a
 #                new guid, assets moved without their .meta, deleted assets still in use, renamed or removed methods
@@ -83,7 +85,7 @@ if [ -n "$HOOK_CWD" ] && [ -d "$HOOK_CWD" ]; then
   done
 fi
 # "log" and "fields" work on the project the script was run from (also right in a worktree or a subfolder project)
-case "$MODE" in log|fields|scene|refs|guard|calls|anims|fix-guid|edit|jobs|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
+case "$MODE" in log|fields|scene|unused|refs|guard|calls|anims|fix-guid|edit|jobs|ci|stats|warm|merge-facts) ROOT="$(cd "$(dirname "$0")/../.." 2>/dev/null && pwd)" ;; esac
 ROOT="${ROOT%/}"
 ROOT_REAL="$(cd "$ROOT" 2>/dev/null && pwd -P)"
 AI="$ROOT/.ai"
@@ -1738,7 +1740,7 @@ verify)
   verify || exit 1
   ;;
 
-scene|scene-diff|impact|refs|guard|calls|anims|fix-guid|edit|jobs)
+scene|scene-diff|impact|unused|refs|guard|calls|anims|fix-guid|edit|jobs)
   cmd="$MODE"; [ "$cmd" = scene ] && cmd=outline
   shift
   py="$(python_cmd)" || { echo "$MODE needs python3"; exit 1; }
@@ -1850,7 +1852,7 @@ split-map)
   ;;
 
 *)
-  echo "usage: ai-log.sh brief|find|facts|verify|log|fields|scene|scene-diff|impact|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|pr-summary|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
+  echo "usage: ai-log.sh brief|find|facts|verify|log|fields|scene|scene-diff|impact|unused|refs|guard|calls|anims|fix-guid|edit|lint|unity-facts|stale|coverage|stats|ci|pr-summary|warm|git-hooks|archive|split-map (hooks: session|start|track|check|cursor-*|gemini-*|antigravity-*|pre-commit|commit-msg)" >&2
   exit 0
   ;;
 esac

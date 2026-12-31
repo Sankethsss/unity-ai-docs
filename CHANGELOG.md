@@ -6,6 +6,16 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.30.0 (2026-12-31)
+
+- **Shader names:** the guard blocks renaming or removing a shader property, keyword, compute kernel or shader name that code still uses (`SetFloat("_Glow", …)`, `EnableKeyword`, `FindKernel`, `Shader.Find`), or that an animation clip animates. When a property is renamed, it also lists the materials that lose the value they saved for it. Reads `.shader`, `.shadergraph` (old and new formats), `.compute`, `.hlsl` and `.cginc`. New code with a property name one letter off gets a note.
+- **Players' saved data:** the guard blocks changes after which the game no longer finds what players already have: a PlayerPrefs or Easy Save key, or a file under `persistentDataPath`, that got a new name; a PlayerPrefs key read as another type; a renamed field of a class read back from JSON (`JsonUtility`, Newtonsoft and others, through your own `Load<T>()` too). A key or field that is only removed gets a note. Not released yet? Set `PLAYER_DATA=off` in `.ai/config`.
+- **`unused [<folder>]`:** lists the assets and scripts the build doesn't reach, with their size: what nothing uses, what only a string in code names, scenes that aren't in the build, and what only those scenes use. It deletes nothing.
+- `refs` answers for shader names and PlayerPrefs keys.
+- The test suite fails a test whose edit didn't apply; before, a check that expects no finding could pass without testing anything.
+
+---
+
 ## 0.29.0 (2026-12-30)
 
 - **`fields apply` renames fields in binary scenes, prefabs and assets itself,** without the Unity Editor. A binary file describes its own layout, field names included, so only the name changes there (and in prefab overrides): the values and the Unity version stay as they are, and old scenes are no longer rewritten whole for a rename. A file is written only if rebuilding it unchanged gives the same bytes and the result reads back with nothing else changed. Still done by Unity: files where a component takes a new default value, files a queued job already changes, layouts the kit doesn't understand, and `fields convert`.

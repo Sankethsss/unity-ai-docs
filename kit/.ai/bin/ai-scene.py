@@ -11,6 +11,8 @@
       What changed inside scenes and prefabs, object by object (ai_review.py).
   ai-scene.py <project> impact [--base <rev>] [--staged] [--all]
       The scenes a change can affect, as a checklist to retest (ai_review.py).
+  ai-scene.py <project> unused [<folder>] [--all]
+      Assets and scripts the build doesn't reach (ai_unused.py).
 
 Run through `bash .ai/bin/ai-log.sh scene ...` / `... refs ...`.
 """
@@ -2097,7 +2099,8 @@ def refs(args):
         elif len(hits) > 1:
             print(f"`{q}` matches {len(hits)} files; give one of these paths:"); [print(f"- `{f}`") for f in hits[:40]]; return 1
         elif q in decl: cls = q
-        elif input_refs(q, files, src) or ui_refs(q, files, src) or loc_refs(q, files, src) or settings_refs(q, files, src): return 0
+        elif input_refs(q, files, src) or ui_refs(q, files, src) or loc_refs(q, files, src) or settings_refs(q, files, src) \
+                or names().shader_refs(q, files, src) or names().player_refs(q, files, src): return 0
         else:
             print(f"Nothing named `{q}`: no asset, script or class with that name under Assets/."); return 1
     if (target_path or cls) and not member and "/" not in q:
@@ -2914,6 +2917,14 @@ def analyse_guard(staged=False):
         problems_, notes_ = settings_checks(st, staged, files, code, deleted, head_guid, idx, cs_touched)
         problems += problems_; notes += notes_
 
+    # ---- shader properties, keywords and names; data that players already have
+    if cs_touched or any(p.endswith(names().SHADER_EXT) for p in st):
+        if not files: files = project_files()
+        problems_, notes_ = names().shader_checks(st, staged, files, code, idx, head_guid, cs_touched, accepted); problems += problems_; notes += notes_
+    if any(p.endswith(".cs") and c in "MD" for p, c in st.items()):
+        if not files: files = project_files()
+        problems_, notes_ = names().player_checks(st, staged, files, code, accepted); problems += problems_; notes += notes_
+
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
     cs_any = [p for p, c in st.items() if p.endswith(".cs")]
     if cs_any:
@@ -3099,6 +3110,18 @@ def review():   # ai_review.py: enum numbers, scene-diff, impact (loaded only wh
     import ai_review
     ai_review.S = sys.modules[__name__]
     return ai_review
+
+
+def names():   # ai_names.py: shader names, players' saved data
+    import ai_names
+    ai_names.S = sys.modules[__name__]
+    return ai_names
+
+
+def unused(args):
+    import ai_unused
+    ai_unused.S = sys.modules[__name__]
+    return ai_unused.unused(args)
 
 
 def take_base(args):   # "--base <rev>" -> BASE; returns the other arguments
@@ -3697,6 +3720,7 @@ def _main():
     if cmd == "scene-diff": sys.exit(review().scene_diff(rest))
     if cmd == "convert": sys.exit(review().convert_fields(rest))
     if cmd == "impact": sys.exit(review().impact(rest))
+    if cmd == "unused": sys.exit(unused(rest))
     if cmd == "checks": sys.exit(checks(rest))
     if cmd == "jobs": sys.exit(jobs(rest))
     if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast

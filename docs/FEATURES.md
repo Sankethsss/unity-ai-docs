@@ -178,6 +178,14 @@ Only files whose bytes contain the asset's guid are parsed, so it's quick even o
 
 # Safe changes and refactoring
 
+It also answers for a shader property, keyword or shader name (with the materials that set their own value) and a PlayerPrefs key.
+
+### What nothing uses: `unused`
+```bash
+bash .ai/bin/ai-log.sh unused [<folder>] [--all]
+```
+Lists the assets and scripts the build doesn't reach, largest first, with their size. It starts from the scenes enabled in Build Settings, `Resources/`, `StreamingAssets/`, Addressables, asset bundles, project settings, Editor code and third-party folders, and follows saved references, class and extension method names, and shader names. Four groups: nothing uses it; only a string in code has its name (it may be loaded by name); scenes that aren't in the build; used only by those scenes. A sprite that is only in an atlas is marked, since the atlas ships it. Nothing is deleted: check each with `refs` first, because names built while the game runs and types found through reflection can't be seen.
+
 ## 11b. PlayMaker state machines
 For projects built with PlayMaker (visual scripting), whose logic lives in state machines saved inside scenes and prefabs (text or binary):
 - `scene <file>` shows each state machine: its states with their actions, the strings they use (scene names, events, object names) and transitions, plus its events and variables;
@@ -230,6 +238,8 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A scene renamed or moved (with its `.meta`) while code loads it by its old name or path (`LoadScene("Title")`, `LoadSceneAsync("Assets/Levels/Cave.unity")`, through a string constant too), or saved data names it (a button's string argument, a `sceneName` field) | Use the new name there too |
 | An Addressables address renamed or removed in a group while code loads it (`Addressables.LoadAssetAsync<T>("Enemies/Boss")`, `InstantiateAsync`, `LoadSceneAsync`, ...), directly or through a field or constant, whose saved values count too; a label removed or renamed (in the label list or on its entries) while code loads it, an AssetLabelReference saves it, or Unity's Localization package needs it | Load it by the new address, or put it back |
 | A tag renamed or removed while code uses it (`CompareTag`, `FindWithTag`, `.tag == "…"`) or objects are saved with it; a layer renamed or removed while `LayerMask.NameToLayer` or `GetMask` names it (a note when objects are still on a removed layer); a sorting layer renamed or removed while code sets it by name (a note for renderers still on a removed one). Text or binary `TagManager.asset` | Use the new name there too |
+| A shader property, keyword, compute kernel or shader name renamed or removed while code uses it (`SetColor("_Tint", …)`, `PropertyToID`, `EnableKeyword`, `FindKernel`, `Shader.Find`), a component saves it for such code, or a clip animates it; a renamed property that materials saved their own value for | Use the new name in the code and in the materials |
+| A PlayerPrefs or Easy Save key, or a file under `persistentDataPath`, renamed, or a PlayerPrefs key read as another type; a field renamed in a class the game reads back from JSON (`PLAYER_DATA=off` in `.ai/config` if the game isn't released) | Keep the saved name, or read the old one once and save it under the new one |
 | A Localization key renamed or removed while a component saves it or code names it; a table renamed while code loads it by name | Use the new name there too |
 | A method, field, property or class renamed or removed while Visual Scripting graphs use it | Rename it back, or add `[RenamedFrom("Old")]` |
 | A class renamed or moved to another namespace while `[SerializeReference]` data names it (text or binary; nested classes, several or file-scoped namespaces) | `[MovedFrom(...)]` on the class (the message gives it) |
@@ -327,7 +337,7 @@ Installed in each tool's own format (Claude Code, Cursor, Gemini CLI, Antigravit
 - It never overwrites your map or changelog, replaces only its own rules block and hook entries, and keeps your own hooks and command files. Git hooks it shares with other tools (Git LFS's `post-merge`) keep running as before, and uninstall gives files back as they were.
 - On the first install it finds folders that look like Asset Store packs or SDKs (a readme, changelog, docs or demo) and lists them in `THIRD_PARTY=`, so their scripts and prefabs aren't counted as yours.
 - Works with a Unity project in a subfolder of a bigger repository, symlinked paths, git worktrees, Windows (Git Bash) and projects without git.
-- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`, `UNITY_START_WAIT`, `COMMIT_CHECK_BUDGET`, `JOB_MAX_DAYS`, `THIRD_PARTY`.
+- **Settings** (`.ai/config`, kept on re-install): `AGENTS`, `REQUIRE_LOG_FOR`, `IGNORE_CHANGES` (files Unity or SDKs rewrite on their own, which never need a log), `UNITY_BRIDGE`, `UNITY_COMPILE_WAIT`, `UNITY_START_WAIT`, `COMMIT_CHECK_BUDGET`, `JOB_MAX_DAYS`, `PLAYER_DATA`, `THIRD_PARTY`.
 
 ## 21. Fail-safe design
 - Every hook has a timeout and can't fail a session; hooks are silent in a project without `.ai/`.
