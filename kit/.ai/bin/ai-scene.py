@@ -2925,6 +2925,23 @@ def analyse_guard(staged=False):
         if not files: files = project_files()
         problems_, notes_ = names().player_checks(st, staged, files, code, accepted); problems += problems_; notes += notes_
 
+    # ---- code that fails later: Editor code in the game, messages Unity won't call, references nobody assigned
+    if any(c in "AM" and p.endswith((".cs", ".unity", ".prefab", ".asset")) and not third_party(p) for p, c in st.items()):
+        def every_file():
+            nonlocal files
+            if not files: files = project_files()
+            return files
+        def code_now():
+            every_file(); return code()
+        moved = {}
+        def moves():   # {path now: path before}, worked out once
+            if "all" not in moved: moved["all"] = review()._moves(st, staged)
+            return moved["all"]
+        K = later()
+        for problems_, notes_ in (K.build_checks(st, staged, code_now, accepted, moves), K.message_checks(st, staged, code_now, accepted),
+                                  K.empty_checks(st, staged, every_file, code_now, accepted, moves)):
+            problems += problems_; notes += notes_
+
     # ---- PlayMaker actions: state machines name their action classes; a renamed or deleted one is a missing action
     cs_any = [p for p, c in st.items() if p.endswith(".cs")]
     if cs_any:
@@ -3116,6 +3133,12 @@ def names():   # ai_names.py: shader names, players' saved data
     import ai_names
     ai_names.S = sys.modules[__name__]
     return ai_names
+
+
+def later():   # ai_code.py: code that compiles in the Editor but fails later
+    import ai_code
+    ai_code.S = sys.modules[__name__]
+    return ai_code
 
 
 def unused(args):
@@ -3721,6 +3744,7 @@ def _main():
     if cmd == "convert": sys.exit(review().convert_fields(rest))
     if cmd == "impact": sys.exit(review().impact(rest))
     if cmd == "unused": sys.exit(unused(rest))
+    if cmd == "empty": sys.exit(later().empty(rest))
     if cmd == "checks": sys.exit(checks(rest))
     if cmd == "jobs": sys.exit(jobs(rest))
     if cmd == "warm":   # build the caches (asset index, scene/prefab scan) so the first check is fast

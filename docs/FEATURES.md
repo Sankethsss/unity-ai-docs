@@ -186,6 +186,12 @@ bash .ai/bin/ai-log.sh unused [<folder>] [--all]
 ```
 Lists the assets and scripts the build doesn't reach, largest first, with their size. It starts from the scenes enabled in Build Settings, `Resources/`, `StreamingAssets/`, Addressables, asset bundles, project settings, Editor code and third-party folders, and follows saved references, class and extension method names, and shader names. Four groups: nothing uses it; only a string in code has its name (it may be loaded by name); scenes that aren't in the build; used only by those scenes. A sprite that is only in an atlas is marked, since the atlas ships it. Nothing is deleted: check each with `refs` first, because names built while the game runs and types found through reflection can't be seen.
 
+### References nobody assigned: `empty`
+```bash
+bash .ai/bin/ai-log.sh empty [<folder> | <Class>] [--all]
+```
+Lists the Inspector references that are empty on saved objects while the code uses them without checking for null, with the object, the field and the line of code. Fields the code checks, fills itself or gets from another script are left out. A help when looking for a NullReferenceException; some objects never get to that code.
+
 ## 11b. PlayMaker state machines
 For projects built with PlayMaker (visual scripting), whose logic lives in state machines saved inside scenes and prefabs (text or binary):
 - `scene <file>` shows each state machine: its states with their actions, the strings they use (scene names, events, object names) and transitions, plus its events and variables;
@@ -227,6 +233,9 @@ Unity connects assets through the guid in each `.meta` file, and buttons and ani
 | A renamed or removed method that buttons or animation events still call | `calls apply` (rename detected) or `calls rename <Class.Old> <New>` first |
 | A renamed method that code calls by name (`Invoke`, `InvokeRepeating`, `SendMessage`, `SendMessageUpwards`, `BroadcastMessage`, `StartCoroutine("…")`), directly or through a string constant | Change the strings (or use `nameof`) |
 | A misspelt Unity message (`Udpate`, `start`, `OnEnabled`): Unity never calls it | Fix the name, or `guard accept` if it's a normal method |
+| A Unity message with parameters Unity doesn't accept (`OnTriggerEnter2D(Collider c)`, `Update(float dt)`): Unity ignores it | Use the parameters the message names, or give your own method another name |
+| Editor code (`AssetDatabase`, `[MenuItem]`, `UnityEditor.SceneManagement`) in a script that goes into the game: the build fails | `#if UNITY_EDITOR` around it, or an `Editor` folder |
+| A new Inspector reference, or one on a new component, that is empty while the code uses it without checking; a reference that got lost (a note at commit time) | `edit ... set` (the message gives the command), get it in code, or check for null |
 | A GameObject renamed or moved while animation clips address it by path, including clips of the scenes and prefabs that nest its prefab | `anims apply` re-binds the clips (text clips with their path hashes; binary clips through the Unity Editor) |
 | A GameObject renamed while code `Find`s it by the old name, or a PlayMaker `FindChild` / `GetChild` action names it | Change the name in the code or the action |
 | A PlayMaker action class renamed or deleted while state machines use it | Rename it back, or replace the action in PlayMaker |

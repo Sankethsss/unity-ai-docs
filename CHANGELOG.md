@@ -6,6 +6,17 @@ What changed in each version of the Agentic Documentation kit, newest first. The
 
 ---
 
+## 0.31.0 (2026-12-31)
+
+Three checks for code that compiles in the Unity Editor and fails later, and a command.
+
+- **Editor code in the game:** the guard blocks a script that goes into the game and uses the Unity Editor outside `#if UNITY_EDITOR` (`AssetDatabase`, `EditorUtility`, `[MenuItem]`, `UnityEditor.SceneManagement`), since the player build then fails. It follows `#if` conditions, the project's own defines, `Editor` folders and assembly definitions, and knows that `using UnityEditor;` alone does build (tried with the player libraries of 2022.3, 6000.0 and 6000.3).
+- **Unity messages with the wrong parameters:** `OnTriggerEnter2D(Collider c)` or `Update(float dt)` compiles, but Unity ignores it and only logs an error. The guard blocks new ones. What Unity accepts was measured in 2022.3 and 6000.0.
+- **Empty references:** when a new Inspector field isn't assigned on saved objects and the code uses it without checking for null, the guard names the objects and the `edit` command that assigns it. Also for a component that was just added, and a reference that got lost. At commit time it's only a note, since the scene work may come later.
+- **`empty [<folder> | <Class>]`:** lists every such empty reference in the project.
+
+---
+
 ## 0.30.0 (2026-12-31)
 
 - **Shader names:** the guard blocks renaming or removing a shader property, keyword, compute kernel or shader name that code still uses (`SetFloat("_Glow", …)`, `EnableKeyword`, `FindKernel`, `Shader.Find`), or that an animation clip animates. When a property is renamed, it also lists the materials that lose the value they saved for it. Reads `.shader`, `.shadergraph` (old and new formats), `.compute`, `.hlsl` and `.cginc`. New code with a property name one letter off gets a note.

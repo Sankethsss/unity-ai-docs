@@ -4818,6 +4818,105 @@ if ! skip; then
   equals "...nothing in the project changed"            "$(cd "$P" && git status --porcelain -- Assets ProjectSettings)" ""
 fi
 
+section "later"   # code that compiles in the Editor and fails later: Editor code in the game, wrong message parameters, empty references
+if ! skip; then
+  P=$(new_project later); mkdir -p "$P/Assets/Editor" "$P/Assets/Lib/Editor" "$P/Assets/Tools" "$P/Assets/Prefabs"; m() { printf 'fileFormatVersion: 2\nguid: %s\n' "$2" > "$P/$1.meta"; }
+  back() { ( cd "$P" && git reset -q && git checkout -q -- Assets .ai ProjectSettings && git clean -qfd Assets && rm -rf .ai/.state .ai/checks.json ); }; g() { cli "$P" guard 2>&1; }; st() { g | head -1; }
+  C="$P/Assets/Scripts/Shop.cs"; F="$P/Assets/Prefabs/Shop.prefab"; L="$P/Assets/Scenes/Shop.unity"
+  cat > "$C" <<'EOF'
+using UnityEngine; using UnityEngine.UI;
+public class Shop : MonoBehaviour {
+  public Button buy; public Text title;
+  void Start() { buy.onClick.AddListener(Buy); title.text = "Shop"; }
+  void Buy() { }
+}
+EOF
+  m Assets/Scripts/Shop.cs ae000000000000000000000000000001
+  obj() { printf -- '--- !u!1 &%s0\nGameObject:\n  m_Component:\n  - component: {fileID: %s1}\n  - component: {fileID: %s2}\n  m_Name: %s\n  m_IsActive: 1\n--- !u!4 &%s1\nTransform:\n  m_GameObject: {fileID: %s0}\n  m_Father: {fileID: 0}\n--- !u!114 &%s2\nMonoBehaviour:\n  m_GameObject: {fileID: %s0}\n  m_Enabled: 1\n  m_Script: {fileID: 11500000, guid: ae000000000000000000000000000001, type: 3}\n  m_Name: \n' "$1" "$1" "$1" "$2" "$1" "$1" "$1" "$1"; printf '  %s\n' "${@:3}"; }
+  { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n'; obj 10 ShopRoot 'buy: {fileID: 500}' 'title: {fileID: 501}'; } > "$F"; m Assets/Prefabs/Shop.prefab ae000000000000000000000000000002
+  { printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n'; obj 20 Counter 'buy: {fileID: 500}' 'title: {fileID: 0}'; } > "$L"; m Assets/Scenes/Shop.unity ae000000000000000000000000000003
+  printf '{ "name": "Lib" }\n' > "$P/Assets/Lib/Lib.asmdef"; m Assets/Lib/Lib.asmdef ae000000000000000000000000000004
+  printf '{ "name": "Tools", "includePlatforms": ["Editor"] }\n' > "$P/Assets/Tools/Tools.asmdef"; m Assets/Tools/Tools.asmdef ae000000000000000000000000000005
+  printf '%%YAML 1.1\nPlayerSettings:\n  scriptingDefineSymbols:\n    Android: MY_ADS\n' > "$P/ProjectSettings/ProjectSettings.asset"
+  install_kit "$P"; ( cd "$P" && git add -A && git commit -qm base --no-verify )
+
+  # ---- Editor code in the game
+  new() { mkdir -p "$(dirname "$P/$1")"; cat > "$P/$1"; m "$1" ae0000000000000000000000000000ff; }
+  new Assets/Scripts/A.cs <<<'using UnityEditor; class A { void F() { AssetDatabase.Refresh(); } }'; out="$(g)"
+  equals "Editor code in a game script blocks"          "$(printf '%s' "$out" | head -1)" "ACTION"
+  has  "...with the line and the type"                  "$out" '(`AssetDatabase`)'
+  cli "$P" guard accept Assets/Scripts/A.cs >/dev/null; equals "...or it's accepted" "$(st)" "OK"
+  back; new Assets/Scripts/A.cs <<<'using UnityEditor; class A { }'; equals "using UnityEditor alone builds" "$(st)" "OK"
+  new Assets/Scripts/A.cs <<<'using UnityEditor.SceneManagement; class A { }'; has "a namespace below it doesn't" "$(g)" '`UnityEditor.SceneManagement`'
+  new Assets/Scripts/A.cs <<<'class A { [UnityEditor.MenuItem("x")] static void F() { } }'; has "an attribute with the full name" "$(g)" '`UnityEditor.MenuItem`'
+  new Assets/Scripts/A.cs <<<'using UnityEditor; class A { Undo Undo; void Selection() { } string s = "AssetDatabase.x"; /* AssetDatabase.Refresh(); */ void F() { Selection(); } }'
+  equals "own names, strings and comments"              "$(st)" "OK"
+  printf '#if UNITY_EDITOR\nusing UnityEditor;\n#endif\nclass A {\n#if UNITY_EDITOR && UNITY_ANDROID\n void F() { AssetDatabase.Refresh(); }\n#endif\n#if !UNITY_EDITOR\n#else\n void G() { AssetDatabase.Refresh(); }\n#endif\n#if NOT_SET_ANYWHERE\n void H() { AssetDatabase.Refresh(); }\n#endif\n}\n' | new Assets/Scripts/A.cs
+  equals "code in #if UNITY_EDITOR"                     "$(st)" "OK"
+  printf '#if UNITY_EDITOR\nusing UnityEditor;\n#endif\nclass A {\n void F() { EditorUtility.SetDirty(null); }\n}\n' | new Assets/Scripts/A.cs
+  has  "only the using line is inside #if"              "$(g)" 'line 5: `void F() { EditorUtility.SetDirty(null); }`'
+  for s in '!UNITY_EDITOR' 'UNITY_EDITOR || UNITY_IOS' 'MY_ADS' 'UNITY_ANDROID'; do
+    printf 'class A {\n#if %s\n void F() { UnityEditor.AssetDatabase.Refresh(); }\n#endif\n}\n' "$s" | new Assets/Scripts/A.cs; equals "...inside #if $s" "$(st)" "ACTION"
+  done
+  back; new Assets/Editor/A.cs <<<'using UnityEditor; class A { void F() { AssetDatabase.Refresh(); } }'; equals "in an Editor folder" "$(st)" "OK"
+  back; new Assets/Tools/A.cs <<<'using UnityEditor; class A { void F() { AssetDatabase.Refresh(); } }'; equals "in an Editor-only assembly" "$(st)" "OK"
+  back; new Assets/Lib/Editor/A.cs <<<'using UnityEditor; class A { void F() { AssetDatabase.Refresh(); } }'; has "an Editor folder inside a game assembly" "$(g)" "is covered by an assembly definition that isn't Editor-only"
+  ( cd "$P" && git add -A && git commit -qm old --no-verify ); printf '// more\n' >> "$P/Assets/Lib/Editor/A.cs"; equals "what was there before isn't reported" "$(st)" "OK"
+  ( cd "$P" && git reset -q --hard HEAD~1 )
+
+  # ---- Unity messages (what Unity accepts was measured with 2022.3 and 6000.0)
+  msg() { new Assets/Scripts/M.cs <<<"using UnityEngine; public class M : MonoBehaviour { $1 }"; g; }
+  has  "a 2D message with a 3D collider"                "$(msg 'void OnTriggerEnter2D(Collider c) { }')" 'Unity calls `OnTriggerEnter2D` with one `Collider2D`'
+  has  "Update with a parameter"                        "$(msg 'void Update(float dt) { }')" 'Unity calls `Update` without parameters'
+  has  "...before the right one"                        "$(msg 'void Update(float dt) { } void Update() { }')" 'comes before `Update()`'
+  has  "OnApplicationPause without a bool"              "$(msg 'void OnApplicationPause(int x) { }')" 'OnApplicationPause(bool paused)'
+  for s in 'void Update() { } void Update(float dt) { }' 'void OnTriggerEnter() { }' 'void OnTriggerEnter(UnityEngine.Collider c) { }' 'void Reset(int x) { }' 'void F() { Update(1); } void Update() { }'; do
+    equals "fine: $s"                                   "$(msg "$s" | head -1)" "OK"
+  done
+  new Assets/Scripts/M.cs <<<'public class M { void Update(float dt) { } }'; equals "fine: a class that isn't a component" "$(st)" "OK"
+
+  # ---- references nobody assigned
+  back; add() { every "$C" 'public Text title;' "public Text title; $1"; every "$C" 'void Buy() { }' "void Buy() { $2 }"; }
+  add 'public GameObject panel;' 'panel.SetActive(true);'; out="$(g)"
+  equals "a new empty field that code needs blocks"     "$(printf '%s' "$out" | head -1)" "ACTION"
+  has  "...with every object"                           "$out" "isn't assigned on 2 saved objects"
+  has  "...the prefab"                                  "$out" '`Assets/Prefabs/Shop.prefab`: `ShopRoot` › Shop.panel'
+  has  "...the scene"                                   "$out" '`Assets/Scenes/Shop.unity`: `Counter` › Shop.panel'
+  has  "...and the command"                             "$out" 'edit Assets/Prefabs/Shop.prefab set "ShopRoot" Shop.panel'
+  ( cd "$P" && git add -A ); out="$(cli "$P" guard --staged 2>&1)"; equals "...a commit isn't blocked" "$(printf '%s' "$out" | head -1)" "OK"; has "...it gets a note" "$out" 'The new field `Shop.panel`'
+  cli "$P" guard accept Shop.panel >/dev/null; hasnt "...or it's accepted" "$(g)" "Shop.panel"
+  back; add 'public GameObject panel;' 'panel.SetActive(true);'
+  cli "$P" edit Assets/Prefabs/Shop.prefab set ShopRoot Shop.panel scene:ShopRoot >/dev/null 2>&1; out="$(g)"
+  has  "...an object whose edit is queued is left out"  "$out" "isn't assigned on 1 saved object"; hasnt "...(the prefab)" "$out" 'ShopRoot` › Shop.panel'
+  for s in 'if (panel != null) panel.SetActive(true);' 'if (panel) panel.SetActive(true);' 'panel?.SetActive(true);' 'panel = gameObject; panel.SetActive(true);' 'Debug.Log(panel);' ''; do
+    back; add 'public GameObject panel;' "$s"; equals "fine: ${s:-not used}" "$(st)" "OK"
+  done
+  for s in 'public System.Collections.Generic.List<GameObject> panel;' '[HideInInspector] public GameObject panel;' 'public string panel;' 'GameObject panel;' '[System.NonSerialized] public GameObject panel;'; do
+    back; add "$s" 'panel.ToString();'; equals "fine: $s" "$(st)" "OK"
+  done
+  back; add 'public GameObject panel;' 'panel.SetActive(true);'; new Assets/Scripts/Other.cs <<<'class Other { void F(Shop s) { s.panel = null; } }'; equals "fine: another script sets it" "$(st)" "OK"
+  back; add 'public GameObject panel;' 'panel.SetActive(true);'; printf '  panel: {fileID: 100}\n' >> "$F"; printf '  panel: {fileID: 200}\n' >> "$L"; equals "fine: assigned everywhere" "$(st)" "OK"
+  back; every "$C" 'public Text title;' '[UnityEngine.Serialization.FormerlySerializedAs("title")] public Text heading;'; every "$C" 'title.text' 'heading.text'
+  hasnt "a value saved under a former name counts"      "$(g)" 'ShopRoot` › Shop.heading'
+  hasnt "...one that was empty before isn't new"        "$(g)" 'Counter` › Shop.heading'
+  back; every "$C" 'title' 'heading'; hasnt "a rename is left to fields apply" "$(g)" 'ShopRoot` › Shop.heading'
+  back; ( cd "$P" && mkdir -p Assets/Scripts/Ui && git mv Assets/Scripts/Shop.cs Assets/Scripts/Shop.cs.meta Assets/Scripts/Ui/ ); hasnt "a moved script has no new fields" "$(g)" "without checking"
+  ( cd "$P" && git reset -q --hard )
+  back; every "$F" 'buy: {fileID: 500}' 'buy: {fileID: 0}'; has "a reference that got lost" "$(g)" '`Shop.buy` (Button) is empty on 1 saved object'
+  back; every "$F" 'title: {fileID: 501}' 'title: {fileID: 0}'; equals "...unless others were empty before" "$(st)" "OK"
+  back; obj 30 Second 'buy: {fileID: 0}' 'title: {fileID: 501}' >> "$L"; has "a new component with an empty reference" "$(g)" '`Second` › Shop.buy'
+  back; printf '%%YAML 1.1\n%%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &900\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {fileID: 0}\n    m_Modifications:\n    - target: {fileID: 102, guid: ae000000000000000000000000000002, type: 3}\n      propertyPath: panel\n      value: \n      objectReference: {fileID: 77}\n  m_SourcePrefab: {fileID: 100100000, guid: ae000000000000000000000000000002, type: 3}\n' > "$P/Assets/Scenes/Inst.unity"; m Assets/Scenes/Inst.unity ae000000000000000000000000000006
+  add 'public GameObject panel;' 'panel.SetActive(true);'; out="$(g)"; hasnt "a prefab whose instance sets it" "$out" 'ShopRoot` › Shop.panel'; has "...the other object still counts" "$out" 'on 1 saved object'
+  back; out="$(cli "$P" empty 2>&1)"
+  has  "empty: lists what was empty before"             "$out" '**`Shop.title`** (Text), used at `Assets/Scripts/Shop.cs:4`'
+  has  "...with the object"                             "$out" '`Assets/Scenes/Shop.unity`: `Counter` › Shop.title'
+  hasnt "...not what is assigned"                       "$out" 'Shop.buy'
+  has  "...scenes outside the build come apart"         "$out" "## Only in scenes that aren't in the build"
+  has  "empty <Class>"                                  "$(cli "$P" empty Shop 2>&1)" 'Shop.title'
+  has  "empty <folder>"                                 "$(cli "$P" empty Assets/Prefabs 2>&1)" 'No empty references'
+  has  "empty with a wrong name"                        "$(cli "$P" empty Nope 2>&1)" 'No class or folder `Nope`'
+fi
+
 # ---------------------------------------------------------------- summary
 
 echo
